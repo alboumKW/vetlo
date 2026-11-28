@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a crash, incorrect behavior, or CLI issue in vetlo.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "For security vulnerabilities or scanner bypasses, please use Private Vulnerability Reporting in the Security tab instead."
+  - type: input
+    id: version
+    attributes:
+      label: vetlo version & OS
+      placeholder: "e.g. vetlo 0.1.0, Ubuntu 24.04 / macOS 15 / Windows 11"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Command run and minimal sample file or repo if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual output
+    validations:
+      required: true

@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a new lockfile parser, rule, output format, or workflow improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or supply-chain gap
+      description: What attack surface or workflow should vetlo cover?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true

@@ -1,0 +1,662 @@
+package registry
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/alboumKW/vetlo/internal/finding"
+	"github.com/alboumKW/vetlo/internal/lockfile"
+)
+
+type Client struct {
+	HTTPClient *http.Client
+	Cache      *PublishCache
+	DepsDevURL string
+	OSVURL     string
+	NPMURL     string
+	CratesURL  string
+	PyPIURL    string
+	GoProxyURL string
+	Now        func() time.Time
+}
+
+func NewClient(cache *PublishCache) *Client {
+	if cache == nil {
+		cache = NewMemoryCache()
+	}
+	return &Client{
+		HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		Cache:      cache,
+		DepsDevURL: defaultDepsDevURL,
+		OSVURL:     defaultOSVURL,
+		NPMURL:     defaultNPMURL,
+		CratesURL:  defaultCratesURL,
+		PyPIURL:    defaultPyPIURL,
+		GoProxyURL: defaultGoProxyURL,
+		Now:        func() time.Time { return time.Now().UTC() },
+	}
+}
+
+type CheckOptions struct {
+	MinAge        time.Duration
+	Offline       bool
+	SkipOSV       bool
+	IsPrivate     func(ecosystem, name string) bool
+	OnPrivateSkip func(lockfile.Package)
+}
+
+func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opts CheckOptions) []finding.Finding {
+	var findings []finding.Finding
+
+	// Rule VLT004: non-standard registry / tarball / git source / spoofed URL / source swap works even offline.
+	for _, p := range pkgs {
+		safeName := redactVersionOrURL(p.Name)
+		safeVer := redactVersionOrURL(p.Version)
+		effectiveNew := strings.TrimSpace(p.SourceURL)
+		if effectiveNew == "" {
+			effectiveNew = lockfile.ImplicitDefaultSource(p.Ecosystem)
+		}
+		sameVer := p.MatchedBaseSameVersion || (p.PrevVersion != "" && p.PrevVersion == p.Version)
+		hasSwap := p.PrevSourceURL != "" && p.PrevSourceURL != effectiveNew
+		oldOrigin := ""
+		newOrigin := lockfile.SourceOriginLabel(effectiveNew)
+		oldHost := ""
+		newHost := lockfile.SourceHostLabel(effectiveNew)
+		if hasSwap {
+			oldOrigin = lockfile.SourceOriginLabel(p.PrevSourceURL)
+			oldHost = lockfile.SourceHostLabel(p.PrevSourceURL)
+		}
+
+		if p.SourceMismatch {
+			detail := fmt.Sprintf("declared %s@%s resolves to mismatched origin %s", safeName, safeVer, newOrigin)
+			if hasSwap {
+				detail = fmt.Sprintf("declared %s@%s changed source origin from %s to mismatched origin %s", safeName, safeVer, oldOrigin, newOrigin)
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT004",
+				Severity:  finding.SeverityCritical,
+				Title:     fmt.Sprintf("Lockfile URL mismatch for %s@%s", safeName, safeVer),
+				Detail:    detail,
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				Source:    newOrigin,
+				RawSource: p.SourceURL,
+			})
+			continue
+		}
+
+		if sameVer && p.PrevIntegrity != "" && p.Integrity != "" && p.PrevIntegrity != p.Integrity {
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT004",
+				Severity:  finding.SeverityCritical,
+				Title:     fmt.Sprintf("Package integrity hash changed for %s@%s (version unchanged)", safeName, safeVer),
+				Detail:    fmt.Sprintf("lockfile integrity/checksum changed while version stayed %s", safeVer),
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				Source:    newOrigin,
+				RawSource: p.SourceURL,
+			})
+		}
+
+		// Inspect declared source changes independently (e.g. uv.lock source.registry edited
+		// while a non-standard wheel remained unchanged).
+		if p.PrevDeclaredSource != "" {
+			effDecl := strings.TrimSpace(p.DeclaredSource)
+			if effDecl == "" {
+				effDecl = lockfile.ImplicitDefaultSource(p.Ecosystem)
+			}
+			if p.PrevDeclaredSource != effDecl && sameVer {
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT004",
+					Severity:  finding.SeverityCritical,
+					Title:     fmt.Sprintf("Package declared registry changed for %s@%s (version unchanged): %s -> %s", safeName, safeVer, lockfile.SourceHostLabel(p.PrevDeclaredSource), lockfile.SourceHostLabel(effDecl)),
+					Detail:    fmt.Sprintf("declared source origin changed from %s to %s while version stayed %s", lockfile.SourceOriginLabel(p.PrevDeclaredSource), lockfile.SourceOriginLabel(effDecl), safeVer),
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+					Source:    lockfile.SourceOriginLabel(effDecl),
+					RawSource: p.DeclaredSource,
+				})
+			}
+		}
+
+		// Inspect individual artifact URLs (e.g. multiple uv.lock wheels/sdist) so an
+		// approved host on one wheel can NEVER hide an unapproved, added, or removed wheel
+		// (including the first explicit artifact added to an existing same-version package).
+		if len(p.ArtifactURLs) > 0 || (sameVer && len(p.PrevArtifactURLs) > 0) {
+			prevArts := make(map[string]bool, len(p.PrevArtifactURLs))
+			for _, u := range p.PrevArtifactURLs {
+				prevArts[u] = true
+			}
+			headArts := make(map[string]bool, len(p.ArtifactURLs))
+			for _, u := range p.ArtifactURLs {
+				headArts[u] = true
+			}
+			seenArt := map[string]bool{}
+			emittedArt := false
+			emittedSameVerSwap := false
+			for _, artURL := range p.ArtifactURLs {
+				if artURL == "" || seenArt[artURL] {
+					continue
+				}
+				seenArt[artURL] = true
+				artOrigin := lockfile.SourceOriginLabel(artURL)
+				artChangedSameVer := sameVer && !prevArts[artURL]
+				if artChangedSameVer {
+					emittedArt = true
+					emittedSameVerSwap = true
+					findings = append(findings, finding.Finding{
+						RuleID:    "VLT004",
+						Severity:  finding.SeverityCritical,
+						Title:     fmt.Sprintf("Package artifact changed for %s@%s (version unchanged): %s", safeName, safeVer, lockfile.SourceHostLabel(artURL)),
+						Detail:    fmt.Sprintf("new artifact origin %s added/swapped while version stayed %s", artOrigin, safeVer),
+						File:      p.File,
+						Ecosystem: string(p.Ecosystem),
+						Package:   safeName,
+						Version:   safeVer,
+						Source:    artOrigin,
+						RawSource: artURL,
+					})
+					continue
+				}
+				if p.Ecosystem == lockfile.EcosystemPyPI && lockfile.IsNonStandardPyPISource(artURL) {
+					emittedArt = true
+					findings = append(findings, finding.Finding{
+						RuleID:    "VLT004",
+						Severity:  finding.SeverityHigh,
+						Title:     fmt.Sprintf("Non-standard artifact source for %s@%s", safeName, safeVer),
+						Detail:    fmt.Sprintf("artifact resolved from origin %s instead of the default %s registry", artOrigin, p.Ecosystem),
+						File:      p.File,
+						Ecosystem: string(p.Ecosystem),
+						Package:   safeName,
+						Version:   safeVer,
+						Source:    artOrigin,
+						RawSource: artURL,
+					})
+				}
+			}
+			// Detect removed artifacts on the same version (removing a compatible wheel can
+			// fall back to an existing sdist and execute build code).
+			if sameVer && len(p.PrevArtifactURLs) > 0 {
+				seenRemoved := map[string]bool{}
+				for _, prevURL := range p.PrevArtifactURLs {
+					if prevURL == "" || headArts[prevURL] || seenRemoved[prevURL] {
+						continue
+					}
+					seenRemoved[prevURL] = true
+					emittedArt = true
+					emittedSameVerSwap = true
+					prevOrigin := lockfile.SourceOriginLabel(prevURL)
+					findings = append(findings, finding.Finding{
+						RuleID:    "VLT004",
+						Severity:  finding.SeverityCritical,
+						Title:     fmt.Sprintf("Package artifact removed for %s@%s (version unchanged): %s", safeName, safeVer, lockfile.SourceHostLabel(prevURL)),
+						Detail:    fmt.Sprintf("artifact from origin %s was removed while version stayed %s (may change selected wheel or sdist)", prevOrigin, safeVer),
+						File:      p.File,
+						Ecosystem: string(p.Ecosystem),
+						Package:   safeName,
+						Version:   safeVer,
+						Source:    prevOrigin,
+						RawSource: prevURL,
+					})
+				}
+			}
+			// Also check non-standard DeclaredSource (e.g. custom registry index) when distinct from artifacts.
+			if p.DeclaredSource != "" && !seenArt[p.DeclaredSource] && p.Ecosystem == lockfile.EcosystemPyPI && lockfile.IsNonStandardPyPISource(p.DeclaredSource) {
+				emittedArt = true
+				declOrigin := lockfile.SourceOriginLabel(p.DeclaredSource)
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT004",
+					Severity:  finding.SeverityHigh,
+					Title:     fmt.Sprintf("Non-standard package source for %s@%s", safeName, safeVer),
+					Detail:    fmt.Sprintf("resolved from origin %s instead of the default %s registry", declOrigin, p.Ecosystem),
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+					Source:    declOrigin,
+					RawSource: p.DeclaredSource,
+				})
+			}
+			// Only skip the generic source check below when no unemitted same-version declared-source swap remains.
+			declSwapped := p.PrevDeclaredSource != "" && strings.TrimSpace(p.PrevDeclaredSource) != strings.TrimSpace(p.DeclaredSource)
+			if emittedArt && (!hasSwap || emittedSameVerSwap || !declSwapped) && (p.SourceURL == "" || seenArt[p.SourceURL] || p.SourceURL == p.DeclaredSource) {
+				continue
+			}
+		}
+
+		if hasSwap && sameVer {
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT004",
+				Severity:  finding.SeverityCritical,
+				Title:     fmt.Sprintf("Package source changed for %s@%s (version unchanged): %s -> %s", safeName, safeVer, oldHost, newHost),
+				Detail:    fmt.Sprintf("source origin changed from %s to %s while version stayed %s", oldOrigin, newOrigin, safeVer),
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				Source:    newOrigin,
+				RawSource: p.SourceURL,
+			})
+			continue
+		}
+		if p.NonStandardSource {
+			title := fmt.Sprintf("Non-standard package source for %s@%s", safeName, safeVer)
+			detail := fmt.Sprintf("resolved from origin %s instead of the default %s registry", newOrigin, p.Ecosystem)
+			if hasSwap {
+				title = fmt.Sprintf("Non-standard package source for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost)
+				detail = fmt.Sprintf("source origin changed from %s (%s) to %s", oldOrigin, redactVersionOrURL(p.PrevVersion), newOrigin)
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT004",
+				Severity:  finding.SeverityHigh,
+				Title:     title,
+				Detail:    detail,
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				Source:    newOrigin,
+				RawSource: p.SourceURL,
+			})
+		} else if hasSwap && !sameVer && p.PrevSourceURL != "" {
+			// Compare only confirmed, explicitly recorded origins so regenerating an npm
+			// lockfile with `resolved` added or omitted (unknown configured registry) never
+			// fabricates a host change against the default public registry.
+			oldKnown := isConfirmedRegistryURL(p.Ecosystem, p.PrevSourceURL)
+			newKnown := isConfirmedRegistryURL(p.Ecosystem, p.SourceURL)
+			if oldKnown && newKnown && oldOrigin != newOrigin {
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT004",
+					Severity:  finding.SeverityHigh,
+					Title:     fmt.Sprintf("Package source changed to default registry for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost),
+					Detail:    fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersionOrURL(p.PrevVersion), newOrigin),
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+					Source:    newOrigin,
+					RawSource: p.SourceURL,
+				})
+			}
+		}
+	}
+
+	if opts.Offline || len(pkgs) == 0 {
+		return findings
+	}
+
+	// Exclude private_packages BEFORE making any public deps.dev, registry, or OSV request
+	// so internal package names and versions never leave the network. Deduplicate identical
+	// (file, ecosystem, name, version) entries (e.g. multiple nested node_modules copies in
+	// package-lock.json) so VLT001/VLT002/VLT003/VLT015 emit one clean finding per lockfile
+	// while VLT004 above still checks every individual entry's resolved URL.
+	lookupPkgs := make([]lockfile.Package, 0, len(pkgs))
+	seenLookup := make(map[string]int, len(pkgs))
+	for _, p := range pkgs {
+		dedupKey := p.File + "\x00" + p.Key()
+		if idx, seen := seenLookup[dedupKey]; seen {
+			// If a duplicate entry uses the default registry while the earlier copy was
+			// non-standard, keep the default-registry copy so cooldown still runs.
+			if idx >= 0 && !p.NonStandardSource && lookupPkgs[idx].NonStandardSource {
+				lookupPkgs[idx] = p
+			}
+			continue
+		}
+		if opts.IsPrivate != nil && opts.IsPrivate(string(p.Ecosystem), p.Name) {
+			seenLookup[dedupKey] = -1
+			if opts.OnPrivateSkip != nil {
+				opts.OnPrivateSkip(p)
+			}
+			continue
+		}
+		seenLookup[dedupKey] = len(lookupPkgs)
+		lookupPkgs = append(lookupPkgs, p)
+	}
+	if len(lookupPkgs) == 0 {
+		return findings
+	}
+
+	var (
+		pubTimes map[string]time.Time
+		osvHits  map[string][]string
+		osvErr   error
+		wg       sync.WaitGroup
+	)
+
+	if opts.MinAge > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pubTimes = c.fetchPublishTimes(ctx, lookupPkgs)
+		}()
+	}
+	if !opts.SkipOSV {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			osvHits, osvErr = c.queryOSV(ctx, lookupPkgs)
+		}()
+	}
+	wg.Wait()
+
+	now := c.Now()
+
+	if opts.MinAge > 0 {
+		var unverified []lockfile.Package
+		type freshItem struct {
+			pkg lockfile.Package
+			pub time.Time
+			age time.Duration
+		}
+		var freshItems []freshItem
+		var freshPkgs []lockfile.Package
+		for _, p := range lookupPkgs {
+			if p.NonStandardSource && !p.VerifyPublicIdentity {
+				continue
+			}
+			pub, ok := pubTimes[p.Key()]
+			if !ok {
+				unverified = append(unverified, p)
+				continue
+			}
+			age := now.Sub(pub)
+			if age < 0 {
+				age = 0
+			}
+			if age < opts.MinAge {
+				freshItems = append(freshItems, freshItem{pkg: p, pub: pub, age: age})
+				freshPkgs = append(freshPkgs, p)
+			}
+		}
+
+		riskByKey := c.inspectRecentPackages(ctx, freshPkgs, opts.MinAge, now)
+		for _, item := range freshItems {
+			p := item.pkg
+			safeName := redactVersionOrURL(p.Name)
+			safeVer := redactVersionOrURL(p.Version)
+			risk := riskByKey[p.Key()]
+			reasons := append([]string(nil), risk.Reasons...)
+			isHigh := risk.HighRisk
+			if ids := osvHits[p.Key()]; len(ids) > 0 {
+				isHigh = true
+				reasons = append(reasons, fmt.Sprintf("also flagged in OSV (%s)", ids[0]))
+			}
+			sev := finding.SeverityMedium
+			cat := "notice"
+			title := fmt.Sprintf("Recent release notice: %s@%s published within cooldown (%s)", safeName, safeVer, formatAge(opts.MinAge))
+			note := "double-check release manually"
+			if risk.Inspected && risk.SummaryNote != "" {
+				note = risk.SummaryNote + "; double-check release"
+			} else if !risk.Inspected {
+				note = "could not inspect registry metadata; double-check release manually"
+			}
+			if isHigh {
+				sev = finding.SeverityHigh
+				cat = ""
+				title = fmt.Sprintf("High-risk recent release %s@%s (newer than %s cooldown)", safeName, safeVer, formatAge(opts.MinAge))
+				note = strings.Join(reasons, "; ")
+			} else if risk.LowRisk {
+				sev = finding.SeverityLow
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT002",
+				Severity:  sev,
+				Category:  cat,
+				Title:     title,
+				Detail:    fmt.Sprintf("published %s ago on %s (min-age: %s; %s)", formatAge(item.age), item.pub.Format("2006-01-02 15:04 UTC"), formatAge(opts.MinAge), note),
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+			})
+		}
+
+		// Fail closed when publish timestamps cannot be verified. Group per lockfile
+		// so path-based policy exceptions on one lockfile never suppress unverified
+		// packages from another lockfile.
+		if len(unverified) > 0 {
+			byFile := make(map[string][]lockfile.Package)
+			for _, p := range unverified {
+				byFile[p.File] = append(byFile[p.File], p)
+			}
+			files := make([]string, 0, len(byFile))
+			for f := range byFile {
+				files = append(files, f)
+			}
+			sort.Strings(files)
+			for _, file := range files {
+				group := byFile[file]
+				if len(group) <= 5 {
+					for _, p := range group {
+						safeName := redactVersionOrURL(p.Name)
+						safeVer := redactVersionOrURL(p.Version)
+						findings = append(findings, finding.Finding{
+							RuleID:    "VLT015",
+							Severity:  finding.SeverityHigh,
+							Category:  "verification",
+							Title:     fmt.Sprintf("Could not verify release age for %s@%s", safeName, safeVer),
+							Detail:    fmt.Sprintf("publish timestamp unavailable from deps.dev and %s registry (fail-closed)", p.Ecosystem),
+							File:      p.File,
+							Ecosystem: string(p.Ecosystem),
+							Package:   safeName,
+							Version:   safeVer,
+						})
+					}
+					continue
+				}
+				examples := make([]string, 0, 5)
+				for _, p := range group[:5] {
+					examples = append(examples, fmt.Sprintf("%s@%s", redactVersionOrURL(p.Name), redactVersionOrURL(p.Version)))
+				}
+				findings = append(findings, finding.Finding{
+					RuleID:   "VLT015",
+					Severity: finding.SeverityHigh,
+					Category: "verification",
+					Title:    fmt.Sprintf("Could not verify release age for %d package(s)", len(group)),
+					Detail:   fmt.Sprintf("examples: %s (+%d more); registry or deps.dev unavailable or packages unindexed (use --offline to skip network checks explicitly)", strings.Join(examples, ", "), len(group)-5),
+					File:     file,
+				})
+			}
+		}
+	}
+
+	if osvErr != nil {
+		findings = append(findings, finding.Finding{
+			RuleID:   "VLT015",
+			Severity: finding.SeverityHigh,
+			Category: "verification",
+			Title:    "OSV malware and vulnerability verification failed",
+			Detail:   fmt.Sprintf("%s (use --skip-osv or --offline to skip explicitly)", lockfile.RedactErrorText(osvErr.Error())),
+		})
+	}
+
+	for _, p := range lookupPkgs {
+		ids := osvHits[p.Key()]
+		if len(ids) == 0 {
+			continue
+		}
+		var malware []string
+		var vulns []string
+		for _, id := range ids {
+			if strings.HasPrefix(strings.ToUpper(id), "MAL-") {
+				malware = append(malware, id)
+			} else {
+				vulns = append(vulns, id)
+			}
+		}
+		safeName := redactVersionOrURL(p.Name)
+		safeVer := redactVersionOrURL(p.Version)
+		if len(malware) > 0 {
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT001",
+				Severity:  finding.SeverityCritical,
+				Title:     fmt.Sprintf("Known malicious package %s@%s", safeName, safeVer),
+				Detail:    fmt.Sprintf("flagged in OpenSSF Malicious Packages database: %s", strings.Join(malware, ", ")),
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				HelpURL:   "https://osv.dev/vulnerability/" + malware[0],
+			})
+		}
+		if len(vulns) > 0 {
+			display := vulns
+			suffix := ""
+			if len(display) > 3 {
+				suffix = fmt.Sprintf(" (+%d more)", len(display)-3)
+				display = display[:3]
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT003",
+				Severity:  finding.SeverityMedium,
+				Title:     fmt.Sprintf("Known vulnerability in %s@%s", safeName, safeVer),
+				Detail:    fmt.Sprintf("OSV advisories: %s%s", strings.Join(display, ", "), suffix),
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				HelpURL:   "https://osv.dev/vulnerability/" + vulns[0],
+			})
+		}
+	}
+
+	_ = c.Cache.Save()
+	return findings
+}
+
+func formatAge(d time.Duration) string {
+	if d < time.Hour {
+		mins := int(d.Minutes())
+		if mins < 1 {
+			return "<1m"
+		}
+		return fmt.Sprintf("%dm", mins)
+	}
+	if d < 48*time.Hour {
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	days := d.Hours() / 24
+	if days == float64(int(days)) {
+		return fmt.Sprintf("%dd", int(days))
+	}
+	return fmt.Sprintf("%.1fd", days)
+}
+
+// isURLReference reports whether s looks like a URL or RFC 3986 scheme-prefixed URI.
+func isURLReference(s string) bool {
+	return lockfile.IsURIReference(s) || strings.ContainsAny(s, "?#")
+}
+
+// redactVersionOrURL returns an origin-only label (or "(unparsed source)") whenever
+// a package name or version carries a URL/URI reference so credentials and token-bearing
+// URL paths never leak through Title, Version, or Detail fields.
+func redactVersionOrURL(v string) string {
+	if isURLReference(v) {
+		return lockfile.SourceOriginLabel(v)
+	}
+	return v
+}
+
+// redactSourceText redacts URL userinfo, query values, and fragments inside source strings
+// so private registry tokens and signed URL parameters never leak into reports or job summaries.
+func redactSourceText(s string) string {
+	if !strings.ContainsAny(s, " \t\n\r") {
+		if isURLReference(s) {
+			return redactURL(s)
+		}
+		return s
+	}
+	fields := strings.Fields(s)
+	changed := false
+	for i, tok := range fields {
+		if isURLReference(tok) {
+			fields[i] = redactURL(tok)
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(fields, " ")
+}
+
+func redactURL(raw string) string {
+	prefix := ""
+	target := raw
+	for _, p := range []string{"git+", "registry+"} {
+		if strings.HasPrefix(strings.ToLower(target), p) {
+			prefix = target[:len(p)]
+			target = target[len(p):]
+			break
+		}
+	}
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme == "" && !(strings.HasPrefix(target, "//") && u.Host != "")) {
+		// Strip anything between "://" (or leading "//") and "@" and everything after "?" or "#" as fallback.
+		qAll := strings.IndexAny(raw, "?#")
+		start := -1
+		if idx := strings.Index(raw, "://"); idx >= 0 && (qAll < 0 || idx < qAll) {
+			start = idx + 3
+		} else if strings.HasPrefix(raw, "//") {
+			start = 2
+		}
+		if start >= 0 {
+			rest := raw[start:]
+			authEnd := strings.IndexAny(rest, "/?#")
+			if authEnd < 0 {
+				authEnd = len(rest)
+			}
+			if at := strings.LastIndexByte(rest[:authEnd], '@'); at >= 0 {
+				rest = "REDACTED@" + rest[at+1:]
+			}
+			if q := strings.IndexAny(rest, "?#"); q >= 0 {
+				rest = rest[:q] + "?REDACTED"
+			}
+			return raw[:start] + rest
+		}
+		if qAll >= 0 {
+			return raw[:qAll] + "?REDACTED"
+		}
+		return raw
+	}
+	if u.Opaque != "" {
+		if strings.Contains(u.Opaque, "://") || strings.HasPrefix(u.Opaque, "//") {
+			u.Opaque = lockfile.RedactErrorText(u.Opaque)
+		} else if at := strings.LastIndexByte(u.Opaque, '@'); at >= 0 {
+			u.Opaque = "REDACTED@" + u.Opaque[at+1:]
+		}
+	}
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "REDACTED"
+	}
+	if u.Fragment != "" {
+		u.Fragment = "REDACTED"
+	}
+	return prefix + u.String()
+}
+
+// isConfirmedRegistryURL reports whether raw is an explicit registry/artifact URL rather
+// than an omitted or implicit default label (which leaves the configured registry unknown
+// when a lockfile omits resolved URLs, e.g. npm omit-lockfile-registry-resolved).
+func isConfirmedRegistryURL(eco lockfile.Ecosystem, raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == lockfile.ImplicitDefaultSource(eco) {
+		return false
+	}
+	return strings.Contains(s, "://") || strings.HasPrefix(s, "//")
+}

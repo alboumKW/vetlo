@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability or scanner bypass
+    url: https://github.com/alboumKW/vetlo/security/advisories/new
+    about: Please report security bypasses and vulnerabilities privately rather than opening a public issue.

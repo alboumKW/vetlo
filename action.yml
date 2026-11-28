@@ -1,0 +1,166 @@
+name: "vetlo Supply-Chain Guard"
+description: "Audit PR lockfile diffs (cooldown + OSV malware) and auto-execution traps before code runs."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Command to run: diff or check"
+    required: false
+    default: "diff"
+  base-ref:
+    description: "Base git ref for diff mode (defaults to pull request base SHA)"
+    required: false
+    default: ""
+  head-ref:
+    description: "Head git ref for diff mode (defaults to HEAD)"
+    required: false
+    default: "HEAD"
+  min-age:
+    description: "Minimum package release age / cooldown (e.g. 7d, 48h, 0; defaults to base .vetlo.json or 7d)"
+    required: false
+    default: ""
+  fail-on:
+    description: "Fail workflow at or above severity (critical, high, medium, low, none; defaults to base .vetlo.json or high)"
+    required: false
+    default: ""
+  min-severity:
+    description: "Minimum severity to include in reports (critical, high, medium, low)"
+    required: false
+    default: "low"
+  offline:
+    description: "Skip network checks (registry cooldown and OSV)"
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Optional path to write SARIF 2.1.0 output"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Go
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version: "1.27"
+        cache: false
+
+    - name: Build vetlo
+      shell: bash
+      run: |
+        cd "${{ github.action_path }}"
+        go build -o "${{ runner.temp }}/vetlo" ./cmd/vetlo
+
+    - name: Run vetlo
+      shell: bash
+      env:
+        VETLO_MODE: ${{ inputs.mode }}
+        VETLO_BASE: ${{ inputs.base-ref }}
+        VETLO_HEAD: ${{ inputs.head-ref }}
+        VETLO_MIN_AGE: ${{ inputs.min-age }}
+        VETLO_FAIL_ON: ${{ inputs.fail-on }}
+        VETLO_MIN_SEV: ${{ inputs.min-severity }}
+        VETLO_OFFLINE: ${{ inputs.offline }}
+        VETLO_SARIF: ${{ inputs.sarif-file }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE_SHA: ${{ github.event.before }}
+      run: |
+        case "$VETLO_MODE" in
+          diff|check) ;;
+          *)
+            echo "::error::Invalid vetlo mode '$VETLO_MODE' (must be 'diff' or 'check')"
+            exit 2
+            ;;
+        esac
+
+        BIN="${{ runner.temp }}/vetlo"
+        SUMMARY_MD="$(mktemp "${{ runner.temp }}/vetlo-summary-XXXXXX")"
+        STOP_TOKEN=""
+        COMMANDS_STOPPED=0
+        cleanup() {
+          if [ "$COMMANDS_STOPPED" = "1" ] && [ -n "$STOP_TOKEN" ]; then
+            echo "::${STOP_TOKEN}::"
+            COMMANDS_STOPPED=0
+          fi
+          rm -f "$SUMMARY_MD"
+        }
+        trap cleanup EXIT
+
+        COMMON_ARGS=(
+          --min-severity "$VETLO_MIN_SEV"
+          --no-color
+          --markdown-out "$SUMMARY_MD"
+        )
+        if [ -n "$VETLO_MIN_AGE" ]; then
+          COMMON_ARGS+=(--min-age "$VETLO_MIN_AGE")
+        fi
+        if [ -n "$VETLO_FAIL_ON" ]; then
+          COMMON_ARGS+=(--fail-on "$VETLO_FAIL_ON")
+        fi
+        if [ "$VETLO_OFFLINE" = "true" ]; then
+          COMMON_ARGS+=(--offline)
+        fi
+        if [ -n "$VETLO_SARIF" ]; then
+          COMMON_ARGS+=(--sarif-out "$VETLO_SARIF")
+        fi
+
+        RUN_MODE="$VETLO_MODE"
+        if [ "$VETLO_MODE" = "diff" ]; then
+          if [ -n "$VETLO_BASE" ]; then
+            TARGET="${VETLO_BASE}...${VETLO_HEAD}"
+          elif [ -n "$PR_BASE_SHA" ]; then
+            TARGET="${PR_BASE_SHA}...${VETLO_HEAD}"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            # Compare exact before and after trees on push events so non-fast-forward
+            # pushes do not fall back to an older merge-base. If a force-push rewrote
+            # history and the old tip is absent locally, try fetching it; fail closed
+            # if a nonzero baseline cannot be recovered.
+            if ! git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PUSH_BEFORE_SHA" 2>/dev/null || true
+            fi
+            if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              TARGET="${PUSH_BEFORE_SHA}..${VETLO_HEAD}"
+            else
+              echo "::error::Base commit ${PUSH_BEFORE_SHA} is unavailable after branch rewrite; cannot compute diff or evaluate prior policy"
+              exit 2
+            fi
+          else
+            # Initial branch push (zero SHA) or event with no base commit: scan the full tree.
+            RUN_MODE="check"
+            TARGET="."
+          fi
+          if [ "$RUN_MODE" = "check" ]; then
+            HEAD_SHA="$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)"
+            REQ_HEAD_SHA="$(git rev-parse --verify "${VETLO_HEAD}^{commit}" 2>/dev/null || true)"
+            if [ -z "$HEAD_SHA" ] || [ -z "$REQ_HEAD_SHA" ] || [ "$HEAD_SHA" != "$REQ_HEAD_SHA" ]; then
+              echo "::error::Cannot fall back to full repository check when head-ref (${VETLO_HEAD}) differs from checked-out HEAD"
+              exit 2
+            fi
+          fi
+        else
+          TARGET="."
+        fi
+
+        STOP_TOKEN="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+        if [ -z "$STOP_TOKEN" ] && command -v openssl >/dev/null 2>&1; then
+          STOP_TOKEN="$(openssl rand -hex 16 2>/dev/null || true)"
+        fi
+        if [ -z "$STOP_TOKEN" ]; then
+          echo "::error::Failed to generate random stop-commands token"
+          exit 2
+        fi
+        echo "::stop-commands::${STOP_TOKEN}"
+        COMMANDS_STOPPED=1
+        set +e
+        "$BIN" "$RUN_MODE" "${COMMON_ARGS[@]}" -- "$TARGET"
+        STATUS=$?
+        set -e
+        echo "::${STOP_TOKEN}::"
+        COMMANDS_STOPPED=0
+
+        if [ -s "$SUMMARY_MD" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$SUMMARY_MD" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit $STATUS

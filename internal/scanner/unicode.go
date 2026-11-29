@@ -9,9 +9,27 @@ import (
 	"github.com/alboumKW/vetlo/internal/finding"
 )
 
+// ScanHiddenUnicode scans text bytes for hidden bidirectional override, tag,
+// zero-width, and variation-selector characters (VLT005).
+func ScanHiddenUnicode(relPath string, data []byte) []finding.Finding {
+	return scanHiddenUnicode(relPath, data)
+}
+
 func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 	// Strip legitimate leading UTF-8 BOM.
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+
+	// Fast path: pure ASCII inputs cannot contain any non-ASCII hidden Unicode code points.
+	hasNonASCII := false
+	for _, b := range data {
+		if b >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return nil
+	}
 
 	// Decode byte-by-byte via utf8.DecodeRune so a single invalid UTF-8 byte
 	// cannot disable scanning for the rest of the file.

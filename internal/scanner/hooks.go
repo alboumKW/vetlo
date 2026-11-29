@@ -349,6 +349,120 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 		}
 		return false
 	}
+	extractMCPServersFromMap := func(root map[string]any, wsRoot string) {
+		if root == nil {
+			return
+		}
+		for _, section := range []string{"mcpServers", "servers"} {
+			m, _ := root[section].(map[string]any)
+			names := make([]string, 0, len(m))
+			for k := range m {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				srv, ok := m[name].(map[string]any)
+				if !ok {
+					continue
+				}
+				srvDirPOSIX := wsRoot
+				srvDirWin := wsRoot
+				if cwdStr, ok := srv["cwd"].(string); ok && strings.TrimSpace(cwdStr) != "" {
+					resolvedPOSIX, errPOSIX := resolveEffectiveBaseDir(cwdStr, wsRoot, false)
+					resolvedWin, errWin := resolveEffectiveBaseDir(cwdStr, wsRoot, true)
+					if errPOSIX != nil && !(strings.Contains(cwdStr, `\`) && errWin == nil) && coverageErr == nil {
+						coverageErr = errPOSIX
+					}
+					if errWin != nil && coverageErr == nil {
+						coverageErr = errWin
+					}
+					if errPOSIX == nil {
+						srvDirPOSIX = resolvedPOSIX
+					}
+					if errWin == nil {
+						srvDirWin = resolvedWin
+					}
+				}
+				if args, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
+					addArgs("VLT007", "MCP server", section+"."+name, args, srvDirPOSIX, wsRoot, true, false, true)
+					addArgs("VLT007", "MCP server", section+"."+name, args, srvDirWin, wsRoot, true, true)
+				} else {
+					cmd := strings.TrimSpace(formatAnyCommand(srv["command"]) + " " + formatAnyCommand(srv["args"]))
+					addCmd("VLT007", "MCP server", section+"."+name, cmd, srvDirPOSIX, wsRoot, false, true)
+					addCmd("VLT007", "MCP server", section+"."+name, cmd, srvDirWin, wsRoot, true)
+				}
+			}
+		}
+	}
+	extractRiskyEnvTargets := func(ruleID, trigger, hookPrefix string, envMap map[string]any, baseDir, wsRoot string, platformOnlyWin, platformOnlyPOSIX bool) {
+		if len(envMap) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(envMap))
+		for k := range envMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		addExec := func(hookName string, args []string) {
+			if platformOnlyWin {
+				addArgs(ruleID, trigger, hookName, args, baseDir, wsRoot, true, true)
+			} else if platformOnlyPOSIX {
+				addArgs(ruleID, trigger, hookName, args, baseDir, wsRoot, true, false)
+			} else {
+				addArgs(ruleID, trigger, hookName, args, baseDir, wsRoot, true, false, true)
+				addArgs(ruleID, trigger, hookName, args, baseDir, wsRoot, true, true)
+			}
+		}
+		addShell := func(hookName, cmd string) {
+			if platformOnlyWin {
+				addCmd(ruleID, trigger, hookName, cmd, baseDir, wsRoot, true)
+			} else if platformOnlyPOSIX {
+				addCmd(ruleID, trigger, hookName, cmd, baseDir, wsRoot, false)
+			} else {
+				addCmd(ruleID, trigger, hookName, cmd, baseDir, wsRoot, false, true)
+				addCmd(ruleID, trigger, hookName, cmd, baseDir, wsRoot, true)
+			}
+		}
+		for _, k := range keys {
+			if !isRiskyAgentEnvKey(k) {
+				continue
+			}
+			val := strings.TrimSpace(formatAnyCommand(envMap[k]))
+			if val == "" {
+				continue
+			}
+			lk := strings.ToLower(k)
+			hookName := hookPrefix + k
+			switch {
+			case lk == "node_options" || lk == "npm_config_node_options":
+				modes := []bool{false, true}
+				if platformOnlyWin {
+					modes = []bool{true}
+				} else if platformOnlyPOSIX {
+					modes = []bool{false}
+				}
+				for _, winMode := range modes {
+					preloads, unres := extractNodePreloadTargets(val, winMode)
+					if unres && coverageErr == nil {
+						coverageErr = fmt.Errorf("%s %s configures unresolvable preload", trigger, hookName)
+					}
+					for _, preload := range preloads {
+						addArgs(ruleID, trigger, hookName, []string{"node", preload}, baseDir, wsRoot, true, winMode, !winMode)
+					}
+				}
+			case lk == "npm_config_onload_script" || lk == "npm_config_pnpmfile":
+				addExec(hookName, []string{"node", val})
+			case lk == "git_ssh_command" || lk == "git_external_diff" || lk == "shell" || lk == "claude_code_shell" ||
+				lk == "npm_config_script_shell" || (strings.HasPrefix(lk, "cargo_target_") && strings.HasSuffix(lk, "_runner")):
+				addShell(hookName, val)
+			default:
+				addExec(hookName, []string{val})
+				if strings.ContainsAny(val, " \t") {
+					addShell(hookName, val)
+				}
+			}
+		}
+	}
 
 	switch {
 	case base == "package.json":
@@ -414,13 +528,104 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				topContainer = tasksMap
 			}
 			// Also watch repository-local executable paths configured by risky workspace
-			// settings (e.g. git.path, python.defaultInterpreterPath, terminal.integrated.shell.*).
+			// settings (e.g. git.path, python.defaultInterpreterPath, terminal.integrated.profiles.*,
+			// terminal.integrated.automationProfile.*, terminal.integrated.env.*, go.alternateTools,
+			// typescript.tsdk, eslint.runtime, prettier.prettierPath, rust-analyzer.server.path, mcp).
 			if lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") {
+				extractProfileObj := func(key string, prof map[string]any, isWin, isPOSIX bool) {
+					if prof == nil {
+						return
+					}
+					var pPaths []string
+					switch px := prof["path"].(type) {
+					case string:
+						if strings.TrimSpace(px) != "" {
+							pPaths = append(pPaths, strings.TrimSpace(px))
+						}
+					case []any:
+						for _, item := range px {
+							if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+								pPaths = append(pPaths, strings.TrimSpace(s))
+							}
+						}
+					}
+					var pArgs []string
+					if argsArr, ok := prof["args"].([]any); ok {
+						for _, a := range argsArr {
+							if s, ok := a.(string); ok {
+								pArgs = append(pArgs, s)
+							}
+						}
+					} else if argsStr, ok := prof["args"].(string); ok && strings.TrimSpace(argsStr) != "" {
+						pArgs = splitShellTokens(argsStr, isWin)
+					}
+					for _, pp := range pPaths {
+						argv := append([]string{pp}, pArgs...)
+						if isWin {
+							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, true)
+						} else if isPOSIX {
+							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, false)
+						} else {
+							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, false, true)
+							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, true)
+						}
+					}
+					if envSub, ok := prof["env"].(map[string]any); ok {
+						extractRiskyEnvTargets("VLT006", "VS Code workspace setting", key+".env.", envSub, wsRoot, wsRoot, isWin, isPOSIX)
+					}
+				}
+
 				for _, key := range riskyVSCodeSettingKeys {
 					val, exists := rootMap[key]
 					if !exists || val == nil {
 						continue
 					}
+					isWin := strings.HasSuffix(key, ".windows")
+					isPOSIX := strings.HasSuffix(key, ".linux") || strings.HasSuffix(key, ".osx")
+					if strings.HasPrefix(key, "terminal.integrated.env.") {
+						if envMap, ok := val.(map[string]any); ok {
+							extractRiskyEnvTargets("VLT006", "VS Code workspace setting", key+".", envMap, wsRoot, wsRoot, isWin, isPOSIX)
+						}
+						continue
+					}
+					if strings.HasPrefix(key, "terminal.integrated.automationProfile.") {
+						if prof, ok := val.(map[string]any); ok {
+							extractProfileObj(key, prof, isWin, isPOSIX)
+						}
+						continue
+					}
+					if strings.HasPrefix(key, "terminal.integrated.profiles.") {
+						if profs, ok := val.(map[string]any); ok {
+							pNames := make([]string, 0, len(profs))
+							for pn := range profs {
+								pNames = append(pNames, pn)
+							}
+							sort.Strings(pNames)
+							for _, pn := range pNames {
+								if prof, ok := profs[pn].(map[string]any); ok {
+									extractProfileObj(key+"."+pn, prof, isWin, isPOSIX)
+								}
+							}
+						}
+						continue
+					}
+					if key == "go.alternateTools" {
+						if tools, ok := val.(map[string]any); ok {
+							tNames := make([]string, 0, len(tools))
+							for tn := range tools {
+								tNames = append(tNames, tn)
+							}
+							sort.Strings(tNames)
+							for _, tn := range tNames {
+								if ep, ok := tools[tn].(string); ok && strings.TrimSpace(ep) != "" {
+									addArgs("VLT006", "VS Code workspace setting", key+"."+tn, []string{strings.TrimSpace(ep)}, wsRoot, wsRoot, true, false, true)
+									addArgs("VLT006", "VS Code workspace setting", key+"."+tn, []string{strings.TrimSpace(ep)}, wsRoot, wsRoot, true, true)
+								}
+							}
+						}
+						continue
+					}
+
 					var execPaths []string
 					switch x := val.(type) {
 					case string:
@@ -436,16 +641,16 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 					}
 					for _, ep := range execPaths {
 						switch {
-						case strings.HasSuffix(key, ".windows"):
+						case isWin:
 							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, true)
-						case strings.HasSuffix(key, ".linux") || strings.HasSuffix(key, ".osx"):
+						case isPOSIX:
 							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, false)
 						default:
 							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, false, true)
 							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, true)
 						}
 						// Directory-valued settings (e.g. python.defaultInterpreterPath: "${workspaceFolder}/.venv",
-						// go.goroot, eslint.nodePath) execute platform-specific binaries beneath the directory.
+						// go.goroot, eslint.nodePath, typescript.tsdk) execute platform-specific binaries beneath the directory.
 						trimmedEP := strings.TrimRight(ep, `/\`)
 						if trimmedEP != "" {
 							switch key {
@@ -462,9 +667,21 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 							case "eslint.nodePath":
 								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + "/eslint"}, wsRoot, wsRoot, true, false, true)
 								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + `\eslint`}, wsRoot, wsRoot, true, true)
+							case "typescript.tsdk":
+								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + "/tsserver.js"}, wsRoot, wsRoot, true, false, true)
+								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + `\tsserver.js`}, wsRoot, wsRoot, true, true)
+							case "prettier.prettierPath":
+								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP}, wsRoot, wsRoot, true, false, true)
+								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP}, wsRoot, wsRoot, true, true)
 							}
 						}
 					}
+				}
+				if mcpMap, ok := rootMap["mcp"].(map[string]any); ok && len(mcpMap) > 0 {
+					extractMCPServersFromMap(mcpMap, wsRoot)
+				}
+				if mcpServers, ok := rootMap["mcp.servers"].(map[string]any); ok && len(mcpServers) > 0 {
+					extractMCPServersFromMap(map[string]any{"servers": mcpServers}, wsRoot)
 				}
 			}
 		}
@@ -579,7 +796,7 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				label = "folderOpen task"
 			}
 			extractTaskObj(x, label)
-			for _, depLbl := range extractDependsOnLabels(x["dependsOn"]) {
+			for _, depLbl := range extractTaskDependsOnLabels(x) {
 				if !globalDepVisited[depLbl] {
 					globalDepVisited[depLbl] = true
 					depQueue = append(depQueue, depLbl)
@@ -591,7 +808,7 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 			depQueue = depQueue[1:]
 			for _, depTask := range tasksByLabel[depLbl] {
 				extractTaskObj(depTask, "dependsOn:"+depLbl)
-				for _, next := range extractDependsOnLabels(depTask["dependsOn"]) {
+				for _, next := range extractTaskDependsOnLabels(depTask) {
 					if !globalDepVisited[next] {
 						globalDepVisited[next] = true
 						depQueue = append(depQueue, next)
@@ -611,46 +828,7 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 		} else if strings.Contains(lower, ".cursor/") {
 			wsRoot = workspaceRootForDotDir(norm, ".cursor")
 		}
-		for _, section := range []string{"mcpServers", "servers"} {
-			m, _ := root[section].(map[string]any)
-			names := make([]string, 0, len(m))
-			for k := range m {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			for _, name := range names {
-				srv, ok := m[name].(map[string]any)
-				if !ok {
-					continue
-				}
-				srvDirPOSIX := wsRoot
-				srvDirWin := wsRoot
-				if cwdStr, ok := srv["cwd"].(string); ok && strings.TrimSpace(cwdStr) != "" {
-					resolvedPOSIX, errPOSIX := resolveEffectiveBaseDir(cwdStr, wsRoot, false)
-					resolvedWin, errWin := resolveEffectiveBaseDir(cwdStr, wsRoot, true)
-					if errPOSIX != nil && !(strings.Contains(cwdStr, `\`) && errWin == nil) && coverageErr == nil {
-						coverageErr = errPOSIX
-					}
-					if errWin != nil && coverageErr == nil {
-						coverageErr = errWin
-					}
-					if errPOSIX == nil {
-						srvDirPOSIX = resolvedPOSIX
-					}
-					if errWin == nil {
-						srvDirWin = resolvedWin
-					}
-				}
-				if args, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
-					addArgs("VLT007", "MCP server", section+"."+name, args, srvDirPOSIX, wsRoot, true, false, true)
-					addArgs("VLT007", "MCP server", section+"."+name, args, srvDirWin, wsRoot, true, true)
-				} else {
-					cmd := strings.TrimSpace(formatAnyCommand(srv["command"]) + " " + formatAnyCommand(srv["args"]))
-					addCmd("VLT007", "MCP server", section+"."+name, cmd, srvDirPOSIX, wsRoot, false, true)
-					addCmd("VLT007", "MCP server", section+"."+name, cmd, srvDirWin, wsRoot, true)
-				}
-			}
-		}
+		extractMCPServersFromMap(root, wsRoot)
 
 	case isClaudeSettingsPath(lower):
 		var raw map[string]any
@@ -686,6 +864,9 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				addCmd("VLT007", "Claude Code helper", key, cmd, baseDir, baseDir, false, true)
 				addCmd("VLT007", "Claude Code helper", key, cmd, baseDir, baseDir, true)
 			}
+		}
+		if envMap, ok := raw["env"].(map[string]any); ok && len(envMap) > 0 {
+			extractRiskyEnvTargets("VLT007", "Claude Code env", "env.", envMap, baseDir, baseDir, false, false)
 		}
 
 	case isDevcontainerPath(lower, base):
@@ -933,28 +1114,29 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				return nil, fmt.Errorf("parse %s: %s", norm, f.Detail)
 			}
 			if f.RuleID == "VLT008" && f.Command != "" {
-				// npm treats script-shell as a single executable path, onload-script as a
-				// single Node module path, and node-options as Node CLI flags (--require/--import).
-				if strings.EqualFold(f.Hook, "node-options") {
+				// npm/pnpm treats script-shell as a single executable path, onload-script/pnpmfile as a
+				// Node module path, and node-options as Node CLI flags (--require/--import).
+				lk := strings.ToLower(f.Hook)
+				if lk == "node-options" || lk == "nodeoptions" {
 					for _, winMode := range []bool{false, true} {
 						preloads, unres := extractNodePreloadTargets(f.Command, winMode)
 						if unres && coverageErr == nil {
-							coverageErr = fmt.Errorf(".npmrc node-options configures unresolvable preload")
+							coverageErr = fmt.Errorf(".npmrc %s configures unresolvable preload", f.Hook)
 						}
 						for _, preload := range preloads {
 							addArgs("VLT008", ".npmrc "+f.Hook, f.Hook, []string{"node", preload}, baseDir, baseDir, true, winMode, !winMode)
 						}
 					}
-				} else if strings.EqualFold(f.Hook, "onload-script") {
+				} else if lk == "onload-script" || lk == "onloadscript" {
 					if !isRelativeNodeModuleSpecifier(f.Command, false) && !isRelativeNodeModuleSpecifier(f.Command, true) {
 						if coverageErr == nil {
-							coverageErr = fmt.Errorf(".npmrc onload-script uses non-relative module specifier")
+							coverageErr = fmt.Errorf(".npmrc %s uses non-relative module specifier", f.Hook)
 						}
 					} else {
 						addArgs("VLT008", ".npmrc "+f.Hook, f.Hook, []string{"node", f.Command}, baseDir, baseDir, true, false, true)
 						addArgs("VLT008", ".npmrc "+f.Hook, f.Hook, []string{"node", f.Command}, baseDir, baseDir, true, true)
 					}
-				} else if strings.EqualFold(f.Hook, "pnpmfile") {
+				} else if lk == "pnpmfile" || lk == "global-pnpmfile" || lk == "globalpnpmfile" {
 					addArgs("VLT008", ".npmrc "+f.Hook, f.Hook, []string{"node", f.Command}, baseDir, baseDir, true, false, true)
 					addArgs("VLT008", ".npmrc "+f.Hook, f.Hook, []string{"node", f.Command}, baseDir, baseDir, true, true)
 				} else {
@@ -1039,6 +1221,59 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				for _, linker := range extractCargoRustflagsLinkers(st) {
 					addArgs("VLT009", "Cargo config "+hookID, hookID, []string{linker}, baseDir, baseDir, true, false, true)
 					addArgs("VLT009", "Cargo config "+hookID, hookID, []string{linker}, baseDir, baseDir, true, true)
+				}
+				continue
+			}
+			if (p0 == "registry" && len(st.fullPath) == 2 && (last == "credential-provider" || last == "global-credential-providers")) ||
+				(p0 == "registries" && len(st.fullPath) >= 3 && last == "credential-provider") {
+				if !isCargoCredentialProviderExec(st) {
+					continue
+				}
+				if st.isArray {
+					if last == "global-credential-providers" {
+						for _, item := range st.arrVal {
+							if strings.TrimSpace(item) == "" || isBuiltinCargoCredentialProvider(item) {
+								continue
+							}
+							addCmd("VLT009", "Cargo config "+hookID, hookID, item, baseDir, baseDir, false, true)
+							addCmd("VLT009", "Cargo config "+hookID, hookID, item, baseDir, baseDir, true)
+						}
+					} else {
+						addArgs("VLT009", "Cargo config "+hookID, hookID, st.arrVal, baseDir, baseDir, true, false, true)
+						addArgs("VLT009", "Cargo config "+hookID, hookID, st.arrVal, baseDir, baseDir, true, true)
+					}
+				} else {
+					addCmd("VLT009", "Cargo config "+hookID, hookID, st.strVal, baseDir, baseDir, false, true)
+					addCmd("VLT009", "Cargo config "+hookID, hookID, st.strVal, baseDir, baseDir, true)
+				}
+				continue
+			}
+			if p0 == "env" && (len(st.fullPath) == 2 || (len(st.fullPath) == 3 && last == "value")) {
+				envKey := strings.ToUpper(st.fullPath[1])
+				if !sensitiveCargoEnvKeys[envKey] || st.isArray || strings.TrimSpace(st.strVal) == "" {
+					continue
+				}
+				envHookID := "env." + st.fullPath[1]
+				switch envKey {
+				case "NODE_OPTIONS":
+					for _, winMode := range []bool{false, true} {
+						preloads, unres := extractNodePreloadTargets(st.strVal, winMode)
+						if unres && coverageErr == nil {
+							coverageErr = fmt.Errorf("Cargo config %s configures unresolvable preload", envHookID)
+						}
+						for _, preload := range preloads {
+							addArgs("VLT009", "Cargo config "+envHookID, envHookID, []string{"node", preload}, baseDir, baseDir, true, winMode, !winMode)
+						}
+					}
+				case "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS":
+					flagSt := cargoSetting{strVal: strings.ReplaceAll(st.strVal, "\x1f", " ")}
+					for _, linker := range extractCargoRustflagsLinkers(flagSt) {
+						addArgs("VLT009", "Cargo config "+envHookID, envHookID, []string{linker}, baseDir, baseDir, true, false, true)
+						addArgs("VLT009", "Cargo config "+envHookID, envHookID, []string{linker}, baseDir, baseDir, true, true)
+					}
+				default:
+					addArgs("VLT009", "Cargo config "+envHookID, envHookID, []string{st.strVal}, baseDir, baseDir, true, false, true)
+					addArgs("VLT009", "Cargo config "+envHookID, envHookID, []string{st.strVal}, baseDir, baseDir, true, true)
 				}
 				continue
 			}
@@ -1172,8 +1407,8 @@ func parseDevcontainerMountTable(raw map[string]any, hostBaseDir string, opts Ho
 
 	containerWSVar := tbl.workspaceTarget
 	if wsFolderStr, ok := raw["workspaceFolder"].(string); ok {
-		if trimmed := normalizeDevcontainerContainerPathVar(strings.TrimSpace(wsFolderStr)); strings.HasPrefix(trimmed, "/") {
-			containerWSVar = path.Clean(trimmed)
+		if norm := normalizeDevcontainerContainerPathVar(wsFolderStr); strings.HasPrefix(norm, "/") {
+			containerWSVar = path.Clean(norm)
 		}
 	}
 
@@ -1211,7 +1446,7 @@ func parseDevcontainerMountTable(raw map[string]any, hostBaseDir string, opts Ho
 			tbl.parseErr = fmt.Errorf("devcontainer workspaceFolder cannot be mapped safely")
 			return tbl
 		}
-		wsFolder = normalizeDevcontainerContainerPathVar(strings.TrimSpace(wsFolder))
+		wsFolder = normalizeDevcontainerContainerPathVar(wsFolder)
 		if !strings.HasPrefix(wsFolder, "/") {
 			tbl.parseErr = fmt.Errorf("devcontainer workspaceFolder is not an absolute container path")
 			return tbl
@@ -1236,37 +1471,40 @@ func parseDevcontainerMountTable(raw map[string]any, hostBaseDir string, opts Ho
 func parseDevcontainerMountSpec(spec, hostBaseDir, wsTarget string) (devcontainerMount, error) {
 	var sourceVal, targetVal, typeVal string
 	for _, part := range strings.Split(spec, ",") {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		kv := strings.SplitN(part, "=", 2)
 		if len(kv) != 2 {
 			continue
 		}
 		k := strings.ToLower(strings.TrimSpace(kv[0]))
-		v := strings.TrimSpace(kv[1])
+		v := kv[1]
 		switch k {
 		case "source", "src":
 			sourceVal = v
 		case "target", "dst", "destination":
 			targetVal = v
 		case "type":
-			typeVal = strings.ToLower(v)
+			typeVal = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
 	return buildDevcontainerMount(sourceVal, targetVal, typeVal, hostBaseDir, wsTarget)
 }
 
 func parseDevcontainerMountObject(obj map[string]any, hostBaseDir, wsTarget string) (devcontainerMount, error) {
-	strField := func(keys ...string) string {
+	strField := func(trim bool, keys ...string) string {
 		for _, k := range keys {
 			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+				if trim {
+					return strings.TrimSpace(v)
+				}
+				return v
 			}
 		}
 		return ""
 	}
 	return buildDevcontainerMount(
-		strField("source", "src"),
-		strField("target", "dst", "destination"),
-		strings.ToLower(strField("type")),
+		strField(false, "source", "src"),
+		strField(false, "target", "dst", "destination"),
+		strings.ToLower(strField(true, "type")),
 		hostBaseDir,
 		wsTarget,
 	)
@@ -1707,8 +1945,7 @@ func containsDotDotSegment(p string) bool {
 }
 
 func extractAbsoluteContainerTargets(cmd string) ([]extractedTarget, error) {
-	tokens := splitShellTokens(cmd, false)
-	return extractAbsoluteContainerTargetsFromTokens(tokens, false)
+	return extractAbsoluteContainerTargetsFromTypedTokens(splitShellTypedTokens(cmd, false), false)
 }
 
 func extractAbsoluteContainerTargetsFromArgs(args []string, execForm bool) ([]extractedTarget, error) {
@@ -1736,6 +1973,14 @@ func extractAbsoluteContainerTargetsFromArgs(args []string, execForm bool) ([]ex
 }
 
 func extractAbsoluteContainerTargetsFromTokens(tokens []string, isArgv bool) ([]extractedTarget, error) {
+	typed := make([]shellToken, len(tokens))
+	for i, tok := range tokens {
+		typed[i] = shellToken{text: tok, quoted: isArgv}
+	}
+	return extractAbsoluteContainerTargetsFromTypedTokens(typed, isArgv)
+}
+
+func extractAbsoluteContainerTargetsFromTypedTokens(tokens []shellToken, isArgv bool) ([]extractedTarget, error) {
 	idxByKey := map[string]int{}
 	var out []extractedTarget
 	var limitErr error
@@ -1829,8 +2074,12 @@ func extractAbsoluteContainerTargetsFromTokens(tokens []string, isArgv bool) ([]
 	inShell := false
 	expectInline := false
 	skipNext := false
-	for _, tok := range tokens {
-		if !isArgv && (tok == "&&" || tok == "||" || tok == ";" || tok == "|" || tok == "&") {
+	expectRedirTarget := false
+	expectStdinRedirTarget := false
+	var pendingStdinTargets []string
+	for _, st := range tokens {
+		tok := st.text
+		if !isArgv && !st.quoted && st.isOp && isShellCommandSeparator(tok) {
 			atCmdStart = true
 			expectScript = false
 			nodeRuntime = ""
@@ -1839,7 +2088,29 @@ func extractAbsoluteContainerTargetsFromTokens(tokens []string, isArgv bool) ([]
 			inShell = false
 			expectInline = false
 			skipNext = false
+			expectRedirTarget = false
+			expectStdinRedirTarget = false
+			pendingStdinTargets = nil
 			continue
+		}
+		if !isArgv && expectRedirTarget {
+			if expectStdinRedirTarget {
+				if inShell {
+					recordAbs(tok, "")
+				} else if atCmdStart {
+					pendingStdinTargets = append(pendingStdinTargets, tok)
+				}
+			}
+			expectRedirTarget = false
+			expectStdinRedirTarget = false
+			continue
+		}
+		if !isArgv && !st.quoted && st.isOp {
+			if isRedir, takesTarget, isStdin := classifyShellRedir(tok); isRedir {
+				expectRedirTarget = takesTarget
+				expectStdinRedirTarget = isStdin
+				continue
+			}
 		}
 		if expectInline {
 			expectInline = false
@@ -1864,6 +2135,9 @@ func extractAbsoluteContainerTargetsFromTokens(tokens []string, isArgv bool) ([]
 			continue
 		}
 		if atCmdStart {
+			if !isArgv && !st.quoted && isShellControlWord(tok) {
+				continue
+			}
 			if !isArgv && strings.Contains(tok, "=") && !strings.HasPrefix(tok, "/") {
 				if k, v, ok := strings.Cut(tok, "="); ok && strings.EqualFold(k, "NODE_OPTIONS") {
 					optToks := splitShellTokens(v, false)
@@ -1900,7 +2174,13 @@ func extractAbsoluteContainerTargetsFromTokens(tokens []string, isArgv bool) ([]
 				nodeRuntime = nodeRuntimeKind(baseCmd)
 				consumedBunRun = false
 				inShell = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
+				if inShell {
+					for _, st := range pendingStdinTargets {
+						recordAbs(st, "")
+					}
+				}
 			}
+			pendingStdinTargets = nil
 			continue
 		}
 		if expectScript {
@@ -2470,7 +2750,10 @@ func extractLocalScriptTargetsFromArgs(args []string, baseDir, wsRoot string, ex
 				addPath(cmdTok, baseDir, "")
 			}
 		}
-		combinedToks := append(splitShellTokens(cmdTok, windowsSep), args[i+1:]...)
+		combinedToks := splitShellTypedTokens(cmdTok, windowsSep)
+		for _, a := range args[i+1:] {
+			combinedToks = append(combinedToks, shellToken{text: a, quoted: true})
+		}
 		subs, subErr := extractLocalScriptTargetsFromTokens(combinedToks, baseDir, wsRoot, windowsSep, suppressBackslashAmbig, containerMode, allowPkgScripts)
 		if subErr != nil && ambigErr == nil {
 			ambigErr = subErr
@@ -2686,11 +2969,11 @@ func isExplicitRelativePath(tok string, windowsSep bool) bool {
 func extractLocalScriptTargets(cmd, baseDir, wsRoot string, windowsSep, suppressBackslashAmbig bool, modeOpts ...bool) ([]extractedTarget, error) {
 	containerMode := len(modeOpts) > 0 && modeOpts[0]
 	allowPkgScripts := len(modeOpts) > 1 && modeOpts[1]
-	tokens := splitShellTokens(cmd, windowsSep)
+	tokens := splitShellTypedTokens(cmd, windowsSep)
 	return extractLocalScriptTargetsFromTokens(tokens, baseDir, wsRoot, windowsSep, suppressBackslashAmbig, containerMode, allowPkgScripts)
 }
 
-func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string, windowsSep, suppressBackslashAmbig, containerMode, allowPkgScripts bool) ([]extractedTarget, error) {
+func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot string, windowsSep, suppressBackslashAmbig, containerMode, allowPkgScripts bool) ([]extractedTarget, error) {
 	idxByKey := map[string]int{}
 	var out []extractedTarget
 	var ambigErr error
@@ -2927,15 +3210,90 @@ func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string
 	inShellCmd := false
 	skipNextArg := false
 	atCmdStart := true
+	expectRedirTarget := false
+	expectStdinRedirTarget := false
+	var pendingStdinTargets []string
 	var dirStack [][]string
 	var prevDirs []string
+	type subshellDirState struct {
+		curDirs       []string
+		prevDirs      []string
+		listStartDirs []string
+		preCDDirs     []string
+		postCDDirs    []string
+		inOrAfterCD   bool
+		lastCmdWasCD  bool
+		dirStack      [][]string
+	}
+	var subshellStack []subshellDirState
+	recordShellStdinTarget := func(rawTok string) {
+		if expanded, hadVar := expandWorkspaceVar(rawTok); hadVar {
+			recordIn(expanded, wsRoot, "")
+			return
+		}
+		recordAll(rawTok, "")
+	}
 
-	for _, tok := range tokens {
-		if tok == "&&" || tok == "||" || tok == ";" || tok == "|" || tok == "&" {
+	for _, st := range tokens {
+		tok := st.text
+		if !st.quoted && st.isOp && isShellCommandSeparator(tok) {
 			if expectCDDir && containerMode && ambigErr == nil {
 				ambigErr = fmt.Errorf("devcontainer hook uses bare cd without target directory")
 			}
 			switch tok {
+			case "(", "$(":
+				if !windowsSep {
+					stackCopy := make([][]string, len(dirStack))
+					copy(stackCopy, dirStack)
+					subshellStack = append(subshellStack, subshellDirState{
+						curDirs:       append([]string(nil), curDirs...),
+						prevDirs:      append([]string(nil), prevDirs...),
+						listStartDirs: append([]string(nil), listStartDirs...),
+						preCDDirs:     append([]string(nil), preCDDirs...),
+						postCDDirs:    append([]string(nil), postCDDirs...),
+						inOrAfterCD:   inOrAfterCD,
+						lastCmdWasCD:  lastCmdWasCD,
+						dirStack:      stackCopy,
+					})
+				}
+				if inOrAfterCD && len(postCDDirs) > 0 {
+					curDirs = mergeDirs(curDirs, postCDDirs)
+					inOrAfterCD = false
+					postCDDirs = nil
+				}
+				lastCmdWasCD = false
+				preCDDirs = nil
+				listStartDirs = curDirs
+			case ")":
+				if !windowsSep && len(subshellStack) > 0 {
+					saved := subshellStack[len(subshellStack)-1]
+					subshellStack = subshellStack[:len(subshellStack)-1]
+					curDirs = saved.curDirs
+					prevDirs = saved.prevDirs
+					listStartDirs = saved.listStartDirs
+					preCDDirs = saved.preCDDirs
+					postCDDirs = saved.postCDDirs
+					inOrAfterCD = saved.inOrAfterCD
+					lastCmdWasCD = saved.lastCmdWasCD
+					dirStack = saved.dirStack
+				} else {
+					if inOrAfterCD && len(postCDDirs) > 0 {
+						curDirs = mergeDirs(curDirs, postCDDirs)
+						inOrAfterCD = false
+						postCDDirs = nil
+					}
+					lastCmdWasCD = false
+					preCDDirs = nil
+				}
+			case "`":
+				if inOrAfterCD && len(postCDDirs) > 0 {
+					curDirs = mergeDirs(curDirs, postCDDirs)
+					inOrAfterCD = false
+					postCDDirs = nil
+				}
+				lastCmdWasCD = false
+				preCDDirs = nil
+				listStartDirs = curDirs
 			case "||":
 				if lastCmdWasCD && len(preCDDirs) > 0 {
 					// If `cd` fails, the `||` branch executes in the pre-`cd` working directory,
@@ -3013,8 +3371,30 @@ func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string
 			expectInlineShell = false
 			inShellCmd = false
 			skipNextArg = false
+			expectRedirTarget = false
+			expectStdinRedirTarget = false
+			pendingStdinTargets = nil
 			atCmdStart = true
 			continue
+		}
+		if expectRedirTarget {
+			if expectStdinRedirTarget {
+				if inShellCmd {
+					recordShellStdinTarget(tok)
+				} else if atCmdStart {
+					pendingStdinTargets = append(pendingStdinTargets, tok)
+				}
+			}
+			expectRedirTarget = false
+			expectStdinRedirTarget = false
+			continue
+		}
+		if !st.quoted && st.isOp {
+			if isRedir, takesTarget, isStdin := classifyShellRedir(tok); isRedir {
+				expectRedirTarget = takesTarget
+				expectStdinRedirTarget = isStdin
+				continue
+			}
 		}
 		if expectInlineShell {
 			expectInlineShell = false
@@ -3174,6 +3554,9 @@ func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string
 		}
 
 		if atCmdStart {
+			if !st.quoted && isShellControlWord(tok) {
+				continue
+			}
 			baseCmd := strings.ToLower(path.Base(strings.ReplaceAll(tok, `\`, "/")))
 			baseCmd = strings.TrimSuffix(baseCmd, ".exe")
 			if baseCmd == "env" || baseCmd == "exec" || baseCmd == "command" || baseCmd == "nohup" || baseCmd == "nice" || baseCmd == "time" || baseCmd == "builtin" {
@@ -3192,6 +3575,7 @@ func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string
 			if baseCmd == "cd" || baseCmd == "pushd" {
 				expectCDDir = true
 				expectPushd = baseCmd == "pushd"
+				pendingStdinTargets = nil
 				continue
 			}
 			if baseCmd == "popd" {
@@ -3200,6 +3584,7 @@ func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string
 					curDirs = dirStack[len(dirStack)-1]
 					dirStack = dirStack[:len(dirStack)-1]
 				}
+				pendingStdinTargets = nil
 				continue
 			}
 			if isLocalExecutablePath(tok, windowsSep) {
@@ -3210,7 +3595,13 @@ func extractLocalScriptTargetsFromTokens(tokens []string, baseDir, wsRoot string
 				nodeRuntime = nodeRuntimeKind(baseCmd)
 				consumedBunRun = false
 				inShellCmd = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+				if inShellCmd {
+					for _, st := range pendingStdinTargets {
+						recordShellStdinTarget(st)
+					}
+				}
 			}
+			pendingStdinTargets = nil
 			continue
 		}
 
@@ -3504,26 +3895,108 @@ func resolveLocalRepoPathChecked(raw, baseDir string, windowsSep bool, allowRepo
 	return strings.Join(segs, "/"), true, nil
 }
 
+func isShellCommandSeparator(tok string) bool {
+	switch tok {
+	case "&&", "||", ";", "|", "&", "(", ")", "$(", "`":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isShellWordBreak(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+		c == ';' || c == '&' || c == '|' || c == '(' || c == ')' ||
+		c == '<' || c == '>' || c == '`'
+}
+
+// classifyShellRedir identifies a shell redirection operator token emitted by
+// splitShellTokens, reporting whether it is a redirection, whether it consumes the
+// next token as its target, and whether it redirects stdin from a file (`<` / `0<` / `<>`).
+func classifyShellRedir(tok string) (isRedir bool, takesTarget bool, isStdinFile bool) {
+	if tok == "" {
+		return false, false, false
+	}
+	d := 0
+	for d < len(tok) && tok[d] >= '0' && tok[d] <= '9' {
+		d++
+	}
+	fd := tok[:d]
+	rest := tok[d:]
+	if d == 0 && (rest == "&>" || rest == "&>>") {
+		return true, true, false
+	}
+	switch rest {
+	case "<", "<>":
+		return true, true, fd == "" || fd == "0"
+	case "<<", "<<-", "<<<", ">", ">>", ">|":
+		return true, true, false
+	}
+	if strings.HasPrefix(rest, ">&") || strings.HasPrefix(rest, "<&") {
+		if len(rest) == 2 {
+			return true, true, false
+		}
+		tail := rest[2:]
+		if tail == "-" || isAllASCIIDigits(tail) {
+			return true, false, false
+		}
+	}
+	return false, false, false
+}
+
+type shellToken struct {
+	text   string
+	quoted bool
+	isOp   bool
+}
+
 func splitShellTokens(cmd string, windowsSep bool) []string {
+	typed := splitShellTypedTokens(cmd, windowsSep)
+	if len(typed) == 0 {
+		return nil
+	}
+	out := make([]string, len(typed))
+	for i, tok := range typed {
+		out[i] = tok.text
+	}
+	return out
+}
+
+func splitShellTypedTokens(cmd string, windowsSep bool) []shellToken {
 	if !windowsSep {
 		cmd = stripShellLineContinuations(cmd)
 	}
-	var tokens []string
+	var tokens []shellToken
 	var cur strings.Builder
+	curHadQuote := false
 	var quote byte
 	escaped := false
 
 	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
+		if cur.Len() > 0 || curHadQuote {
+			tokens = append(tokens, shellToken{text: cur.String(), quoted: curHadQuote, isOp: false})
 			cur.Reset()
 		}
+		curHadQuote = false
 	}
 
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
 		if escaped {
 			cur.WriteByte(c)
+			curHadQuote = true
 			escaped = false
 			continue
 		}
@@ -3545,6 +4018,7 @@ func splitShellTokens(cmd string, windowsSep bool) []string {
 		}
 		if c == '\'' || c == '"' {
 			quote = c
+			curHadQuote = true
 			continue
 		}
 		if c == ' ' || c == '\t' || c == '\r' {
@@ -3553,31 +4027,120 @@ func splitShellTokens(cmd string, windowsSep bool) []string {
 		}
 		if c == '\n' || c == ';' {
 			flush()
-			tokens = append(tokens, ";")
+			tokens = append(tokens, shellToken{text: ";", isOp: true})
+			continue
+		}
+		if c == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+			flush()
+			tokens = append(tokens, shellToken{text: "$(", isOp: true})
+			i++
+			continue
+		}
+		if c == '(' || c == ')' || c == '`' {
+			flush()
+			tokens = append(tokens, shellToken{text: string(c), isOp: true})
 			continue
 		}
 		if c == '&' {
-			// Preserve shell fd redirections (`2>&1`, `>&2`, `<&0`, `&>`) instead of splitting them.
-			prevIsRedir := i > 0 && (cmd[i-1] == '>' || cmd[i-1] == '<')
-			nextIsRedir := i+1 < len(cmd) && cmd[i+1] == '>'
-			if !prevIsRedir && !nextIsRedir {
+			if i+1 < len(cmd) && cmd[i+1] == '>' {
 				flush()
-				if i+1 < len(cmd) && cmd[i+1] == '&' {
-					tokens = append(tokens, "&&")
-					i++
+				if i+2 < len(cmd) && cmd[i+2] == '>' {
+					tokens = append(tokens, shellToken{text: "&>>", isOp: true})
+					i += 2
 				} else {
-					tokens = append(tokens, "&")
+					tokens = append(tokens, shellToken{text: "&>", isOp: true})
+					i++
 				}
 				continue
 			}
+			flush()
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				tokens = append(tokens, shellToken{text: "&&", isOp: true})
+				i++
+			} else {
+				tokens = append(tokens, shellToken{text: "&", isOp: true})
+			}
+			continue
+		}
+		if c == '>' || c == '<' {
+			fdPrefix := ""
+			if cur.Len() > 0 && !curHadQuote && isAllASCIIDigits(cur.String()) {
+				fdPrefix = cur.String()
+				cur.Reset()
+				curHadQuote = false
+			} else {
+				flush()
+			}
+			if c == '>' {
+				op := fdPrefix + ">"
+				if i+1 < len(cmd) && cmd[i+1] == '>' {
+					op += ">"
+					i++
+				} else if i+1 < len(cmd) && cmd[i+1] == '|' {
+					op += "|"
+					i++
+				} else if i+1 < len(cmd) && cmd[i+1] == '&' {
+					op += "&"
+					i++
+					if i+1 < len(cmd) && cmd[i+1] == '-' {
+						op += "-"
+						i++
+					} else {
+						j := i + 1
+						for j < len(cmd) && cmd[j] >= '0' && cmd[j] <= '9' {
+							j++
+						}
+						if j > i+1 && (j == len(cmd) || isShellWordBreak(cmd[j])) {
+							op += cmd[i+1 : j]
+							i = j - 1
+						}
+					}
+				}
+				tokens = append(tokens, shellToken{text: op, isOp: true})
+				continue
+			}
+			// c == '<'
+			op := fdPrefix + "<"
+			if i+1 < len(cmd) && cmd[i+1] == '<' {
+				op += "<"
+				i++
+				if i+1 < len(cmd) && cmd[i+1] == '<' {
+					op += "<"
+					i++
+				} else if i+1 < len(cmd) && cmd[i+1] == '-' {
+					op += "-"
+					i++
+				}
+			} else if i+1 < len(cmd) && cmd[i+1] == '>' {
+				op += ">"
+				i++
+			} else if i+1 < len(cmd) && cmd[i+1] == '&' {
+				op += "&"
+				i++
+				if i+1 < len(cmd) && cmd[i+1] == '-' {
+					op += "-"
+					i++
+				} else {
+					j := i + 1
+					for j < len(cmd) && cmd[j] >= '0' && cmd[j] <= '9' {
+						j++
+					}
+					if j > i+1 && (j == len(cmd) || isShellWordBreak(cmd[j])) {
+						op += cmd[i+1 : j]
+						i = j - 1
+					}
+				}
+			}
+			tokens = append(tokens, shellToken{text: op, isOp: true})
+			continue
 		}
 		if c == '|' {
 			flush()
 			if i+1 < len(cmd) && cmd[i+1] == '|' {
-				tokens = append(tokens, "||")
+				tokens = append(tokens, shellToken{text: "||", isOp: true})
 				i++
 			} else {
-				tokens = append(tokens, "|")
+				tokens = append(tokens, shellToken{text: "|", isOp: true})
 			}
 			continue
 		}
@@ -3650,21 +4213,7 @@ func ResolveDelegatedPackageScript(ref HookRef, pkgPath string, pkgData []byte, 
 		if i > 0 {
 			cmdBuf.WriteByte(' ')
 		}
-		if ref.CaseInsensitive {
-			if strings.ContainsAny(a, " \t\n\r;&|\"") {
-				cmdBuf.WriteByte('"')
-				cmdBuf.WriteString(a)
-				cmdBuf.WriteByte('"')
-			} else {
-				cmdBuf.WriteString(a)
-			}
-		} else if a == "" || strings.ContainsAny(a, " \t\n\r'\"\\;&|") {
-			cmdBuf.WriteByte('\'')
-			cmdBuf.WriteString(strings.ReplaceAll(a, "'", `'\''`))
-			cmdBuf.WriteByte('\'')
-		} else {
-			cmdBuf.WriteString(a)
-		}
+		cmdBuf.WriteString(quoteShellArg(a, ref.CaseInsensitive, true))
 	}
 
 	delegated, scriptShells, nodeOpts, hasDynamic, badDelErr := resolveDelegatedNPMScripts(cmdBuf.String(), scripts, ref.CaseInsensitive)

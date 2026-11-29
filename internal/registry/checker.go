@@ -24,7 +24,22 @@ type Client struct {
 	CratesURL    string
 	PyPIURL      string
 	GoProxyURL   string
+	GoIndexURL   string
+	GoSumDBURL   string
+	GoSumDBKey   string
 	Now          func() time.Time
+
+	cratesMu    sync.Mutex
+	cratesNext  time.Time
+	goSumTileMu sync.Mutex
+	goSumTiles  map[string][][32]byte
+}
+
+func (c *Client) now() time.Time {
+	if c != nil && c.Now != nil {
+		return c.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func NewClient(cache *PublishCache) *Client {
@@ -41,6 +56,9 @@ func NewClient(cache *PublishCache) *Client {
 		CratesURL:    defaultCratesURL,
 		PyPIURL:      defaultPyPIURL,
 		GoProxyURL:   defaultGoProxyURL,
+		GoIndexURL:   defaultGoIndexURL,
+		GoSumDBURL:   defaultGoSumDBURL,
+		GoSumDBKey:   defaultGoSumDBKey,
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -59,7 +77,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 	// Rule VLT004: non-standard registry / tarball / git source / spoofed URL / source swap works even offline.
 	for _, p := range pkgs {
 		safeName := redactVersionOrURL(p.Name)
-		safeVer := redactVersionOrURL(p.Version)
+		safeVer := redactVersion(p.Version)
 		effectiveNew := strings.TrimSpace(p.SourceURL)
 		if effectiveNew == "" {
 			effectiveNew = lockfile.ImplicitDefaultSource(p.Ecosystem)
@@ -95,19 +113,36 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			continue
 		}
 
-		if sameVer && p.PrevIntegrity != "" && p.Integrity != "" && p.PrevIntegrity != p.Integrity {
-			findings = append(findings, finding.Finding{
-				RuleID:    "VLT004",
-				Severity:  finding.SeverityCritical,
-				Title:     fmt.Sprintf("Package integrity hash changed for %s@%s (version unchanged)", safeName, safeVer),
-				Detail:    fmt.Sprintf("lockfile integrity/checksum changed while version stayed %s", safeVer),
-				File:      p.File,
-				Ecosystem: string(p.Ecosystem),
-				Package:   safeName,
-				Version:   safeVer,
-				Source:    newOrigin,
-				RawSource: p.SourceURL,
-			})
+		prevInt := strings.TrimSpace(p.PrevIntegrity)
+		newInt := strings.TrimSpace(p.Integrity)
+		if sameVer && prevInt != "" {
+			if newInt == "" {
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT004",
+					Severity:  finding.SeverityCritical,
+					Title:     fmt.Sprintf("Package integrity hash removed for %s@%s (version unchanged)", safeName, safeVer),
+					Detail:    fmt.Sprintf("integrity digest was removed while version stayed %s", safeVer),
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+					Source:    newOrigin,
+					RawSource: p.SourceURL,
+				})
+			} else if prevInt != newInt {
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT004",
+					Severity:  finding.SeverityCritical,
+					Title:     fmt.Sprintf("Package integrity hash changed for %s@%s (version unchanged)", safeName, safeVer),
+					Detail:    fmt.Sprintf("lockfile integrity/checksum changed while version stayed %s", safeVer),
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+					Source:    newOrigin,
+					RawSource: p.SourceURL,
+				})
+			}
 		}
 
 		// Inspect declared source changes independently (e.g. uv.lock source.registry edited
@@ -258,7 +293,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			detail := fmt.Sprintf("resolved from origin %s instead of the default %s registry", newOrigin, p.Ecosystem)
 			if hasSwap {
 				title = fmt.Sprintf("Non-standard package source for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost)
-				detail = fmt.Sprintf("source origin changed from %s (%s) to %s", oldOrigin, redactVersionOrURL(p.PrevVersion), newOrigin)
+				detail = fmt.Sprintf("source origin changed from %s (%s) to %s", oldOrigin, redactVersion(p.PrevVersion), newOrigin)
 			}
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT004",
@@ -283,7 +318,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 					RuleID:    "VLT004",
 					Severity:  finding.SeverityHigh,
 					Title:     fmt.Sprintf("Package source changed to default registry for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost),
-					Detail:    fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersionOrURL(p.PrevVersion), newOrigin),
+					Detail:    fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersion(p.PrevVersion), newOrigin),
 					File:      p.File,
 					Ecosystem: string(p.Ecosystem),
 					Package:   safeName,
@@ -309,10 +344,26 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 	for _, p := range pkgs {
 		dedupKey := p.File + "\x00" + p.Key()
 		if idx, seen := seenLookup[dedupKey]; seen {
-			// If a duplicate entry uses the default registry while the earlier copy was
-			// non-standard, keep the default-registry copy so cooldown still runs.
-			if idx >= 0 && !p.NonStandardSource && lookupPkgs[idx].NonStandardSource {
-				lookupPkgs[idx] = p
+			if idx >= 0 {
+				// If a duplicate entry uses the default registry while the earlier copy was
+				// non-standard, keep the default-registry copy so cooldown and OSV still run,
+				// and always preserve VerifyPublicIdentity if any copy requested it.
+				verifyPublic := lookupPkgs[idx].VerifyPublicIdentity || p.VerifyPublicIdentity
+				if !p.NonStandardSource && lookupPkgs[idx].NonStandardSource {
+					lookupPkgs[idx] = p
+				} else if !p.NonStandardSource && !lookupPkgs[idx].NonStandardSource && len(p.ArtifactURLs) > 0 {
+					mergedArts := append([]string(nil), lookupPkgs[idx].ArtifactURLs...)
+					mergedArts = append(mergedArts, p.ArtifactURLs...)
+					lookupPkgs[idx].ArtifactURLs = mergedArts
+					if p.Integrity != "" {
+						if lookupPkgs[idx].Integrity == "" {
+							lookupPkgs[idx].Integrity = p.Integrity
+						} else if !strings.Contains(lookupPkgs[idx].Integrity, p.Integrity) {
+							lookupPkgs[idx].Integrity += ";" + p.Integrity
+						}
+					}
+				}
+				lookupPkgs[idx].VerifyPublicIdentity = verifyPublic
 			}
 			continue
 		}
@@ -330,18 +381,23 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 		return findings
 	}
 
+	now := c.Now()
+
 	var (
-		pubTimes map[string]time.Time
-		osvHits  map[string][]string
-		osvErr   error
-		wg       sync.WaitGroup
+		pubInfos     map[string]publishTimeInfo
+		goCutoff     goSumCutoff
+		osvHits      map[string][]string
+		osvErr       error
+		osvRecords   map[string]osvSeverityRecord
+		osvSevFailed int
+		wg           sync.WaitGroup
 	)
 
 	if opts.MinAge > 0 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pubTimes = c.fetchPublishTimes(ctx, lookupPkgs)
+			pubInfos, goCutoff = c.fetchPublishTimes(ctx, lookupPkgs, opts.MinAge, now)
 		}()
 	}
 	if !opts.SkipOSV {
@@ -349,18 +405,31 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 		go func() {
 			defer wg.Done()
 			osvHits, osvErr = c.queryOSV(ctx, lookupPkgs)
+			var allVulnIDs []string
+			for _, p := range lookupPkgs {
+				for _, id := range osvHits[p.Key()] {
+					if !strings.HasPrefix(strings.ToUpper(id), "MAL-") {
+						allVulnIDs = append(allVulnIDs, id)
+					}
+				}
+			}
+			if len(allVulnIDs) > 0 {
+				osvRecords, osvSevFailed = c.fetchOSVSeverities(ctx, allVulnIDs)
+			}
 		}()
 	}
 	wg.Wait()
 
-	now := c.Now()
-
 	if opts.MinAge > 0 {
 		var unverified []lockfile.Package
 		type freshItem struct {
-			pkg lockfile.Package
-			pub time.Time
-			age time.Duration
+			pkg             lockfile.Package
+			pub             time.Time
+			age             time.Duration
+			yankedArtifacts []string
+			verifiedByGoSum bool
+			goSumRecord     int64
+			goSumCutoff     int64
 		}
 		var freshItems []freshItem
 		var freshPkgs []lockfile.Package
@@ -368,29 +437,98 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			if p.NonStandardSource && !p.VerifyPublicIdentity {
 				continue
 			}
-			pub, ok := pubTimes[p.Key()]
-			if !ok {
+			info := pubInfos[c.publishLookupKey(p)]
+			if len(info.YankedArtifacts) > 0 {
+				if info.UnverifiedCause != "" {
+					unverified = append(unverified, p)
+				}
+				if info.Found && !info.PublishedAt.IsZero() {
+					age := now.Sub(info.PublishedAt)
+					if age < 0 {
+						age = 0
+					}
+					if age < opts.MinAge {
+						freshItems = append(freshItems, freshItem{
+							pkg:             p,
+							pub:             info.PublishedAt,
+							age:             age,
+							yankedArtifacts: info.YankedArtifacts,
+						})
+						freshPkgs = append(freshPkgs, p)
+						continue
+					}
+				}
+				safeName := redactVersionOrURL(p.Name)
+				safeVer := redactVersion(p.Version)
+				detail := fmt.Sprintf("locked PyPI artifact(s) yanked on PyPI: %s", strings.Join(info.YankedArtifacts, ", "))
+				if info.Found && !info.PublishedAt.IsZero() {
+					age := now.Sub(info.PublishedAt)
+					if age < 0 {
+						age = 0
+					}
+					detail = fmt.Sprintf("locked PyPI artifact(s) yanked on PyPI: %s (uploaded %s ago on %s)", strings.Join(info.YankedArtifacts, ", "), formatAge(age), info.PublishedAt.Format("2006-01-02 15:04 UTC"))
+				}
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT002",
+					Severity:  finding.SeverityHigh,
+					Title:     fmt.Sprintf("High-risk yanked artifact for %s@%s", safeName, safeVer),
+					Detail:    detail,
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+				})
+				continue
+			}
+			if !info.Found {
 				unverified = append(unverified, p)
 				continue
 			}
-			age := now.Sub(pub)
+			if info.VerifiedByGoSum {
+				if info.WithinCooldown {
+					freshItems = append(freshItems, freshItem{
+						pkg:             p,
+						verifiedByGoSum: true,
+						goSumRecord:     info.GoSumRecord,
+						goSumCutoff:     info.GoSumCutoff,
+					})
+					freshPkgs = append(freshPkgs, p)
+				}
+				continue
+			}
+			age := now.Sub(info.PublishedAt)
 			if age < 0 {
 				age = 0
 			}
-			if age < opts.MinAge {
-				freshItems = append(freshItems, freshItem{pkg: p, pub: pub, age: age})
+			if info.WithinCooldown || age < opts.MinAge {
+				freshItems = append(freshItems, freshItem{pkg: p, pub: info.PublishedAt, age: age})
 				freshPkgs = append(freshPkgs, p)
 			}
 		}
 
-		riskByKey := c.inspectRecentPackages(ctx, freshPkgs, opts.MinAge, now)
+		riskByKey := c.inspectRecentPackages(ctx, freshPkgs, opts.MinAge, now, goCutoff)
 		for _, item := range freshItems {
 			p := item.pkg
 			safeName := redactVersionOrURL(p.Name)
-			safeVer := redactVersionOrURL(p.Version)
-			risk := riskByKey[p.Key()]
-			reasons := append([]string(nil), risk.Reasons...)
-			isHigh := risk.HighRisk
+			safeVer := redactVersion(p.Version)
+			risk := riskByKey[c.publishLookupKey(p)]
+			var reasons []string
+			if len(item.yankedArtifacts) > 0 {
+				for _, r := range risk.Reasons {
+					if r == "locked artifact yanked on PyPI" {
+						continue
+					}
+					reasons = append(reasons, r)
+				}
+				reasons = append(reasons, fmt.Sprintf("locked PyPI artifact(s) yanked on PyPI: %s", strings.Join(item.yankedArtifacts, ", ")))
+			} else {
+				reasons = append(reasons, risk.Reasons...)
+			}
+			isHigh := risk.HighRisk || len(item.yankedArtifacts) > 0
+			if !risk.Inspected && !isHigh {
+				isHigh = true
+				reasons = append(reasons, "could not inspect registry metadata (fail-closed)")
+			}
 			if ids := osvHits[p.Key()]; len(ids) > 0 {
 				isHigh = true
 				reasons = append(reasons, fmt.Sprintf("also flagged in OSV (%s)", ids[0]))
@@ -401,8 +539,6 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			note := "double-check release manually"
 			if risk.Inspected && risk.SummaryNote != "" {
 				note = risk.SummaryNote + "; double-check release"
-			} else if !risk.Inspected {
-				note = "could not inspect registry metadata; double-check release manually"
 			}
 			if isHigh {
 				sev = finding.SeverityHigh
@@ -412,12 +548,16 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			} else if risk.LowRisk {
 				sev = finding.SeverityLow
 			}
+			detail := fmt.Sprintf("published %s ago on %s (min-age: %s; %s)", formatAge(item.age), item.pub.Format("2006-01-02 15:04 UTC"), formatAge(opts.MinAge), note)
+			if item.verifiedByGoSum {
+				detail = fmt.Sprintf("first recorded in Go checksum database within cooldown (sumdb record %d >= cutoff %d; min-age: %s; %s)", item.goSumRecord, item.goSumCutoff, formatAge(opts.MinAge), note)
+			}
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT002",
 				Severity:  sev,
 				Category:  cat,
 				Title:     title,
-				Detail:    fmt.Sprintf("published %s ago on %s (min-age: %s; %s)", formatAge(item.age), item.pub.Format("2006-01-02 15:04 UTC"), formatAge(opts.MinAge), note),
+				Detail:    detail,
 				File:      p.File,
 				Ecosystem: string(p.Ecosystem),
 				Package:   safeName,
@@ -425,9 +565,9 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			})
 		}
 
-		// Fail closed when publish timestamps cannot be verified. Group per lockfile
-		// so path-based policy exceptions on one lockfile never suppress unverified
-		// packages from another lockfile.
+		// Fail closed when publish timestamps cannot be verified. Emit one per-package
+		// finding (sorted deterministically by lockfile) so both ignore_paths and
+		// allow_packages in .vetlo.json keep working consistently at any package count.
 		if len(unverified) > 0 {
 			byFile := make(map[string][]lockfile.Package)
 			for _, p := range unverified {
@@ -439,60 +579,86 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			}
 			sort.Strings(files)
 			for _, file := range files {
-				group := byFile[file]
-				if len(group) <= 5 {
-					for _, p := range group {
-						safeName := redactVersionOrURL(p.Name)
-						safeVer := redactVersionOrURL(p.Version)
-						findings = append(findings, finding.Finding{
-							RuleID:    "VLT015",
-							Severity:  finding.SeverityHigh,
-							Category:  "verification",
-							Title:     fmt.Sprintf("Could not verify release age for %s@%s", safeName, safeVer),
-							Detail:    fmt.Sprintf("publish timestamp unavailable from deps.dev and %s registry (fail-closed)", p.Ecosystem),
-							File:      p.File,
-							Ecosystem: string(p.Ecosystem),
-							Package:   safeName,
-							Version:   safeVer,
-						})
+				for _, p := range byFile[file] {
+					safeName := redactVersionOrURL(p.Name)
+					safeVer := redactVersion(p.Version)
+					detail := fmt.Sprintf("publish timestamp unavailable from deps.dev and %s registry (fail-closed; use --offline to skip network checks explicitly)", p.Ecosystem)
+					if cause := pubInfos[c.publishLookupKey(p)].UnverifiedCause; cause != "" {
+						detail = fmt.Sprintf("%s (fail-closed; use --offline to skip network checks explicitly)", cause)
 					}
-					continue
+					findings = append(findings, finding.Finding{
+						RuleID:      "VLT015",
+						Severity:    finding.SeverityHigh,
+						Category:    "verification",
+						Fingerprint: "vlt015:age",
+						Title:       fmt.Sprintf("Could not verify release age for %s@%s", safeName, safeVer),
+						Detail:      detail,
+						File:        p.File,
+						Ecosystem:   string(p.Ecosystem),
+						Package:     safeName,
+						Version:     safeVer,
+					})
 				}
-				examples := make([]string, 0, 5)
-				for _, p := range group[:5] {
-					examples = append(examples, fmt.Sprintf("%s@%s", redactVersionOrURL(p.Name), redactVersionOrURL(p.Version)))
-				}
-				findings = append(findings, finding.Finding{
-					RuleID:   "VLT015",
-					Severity: finding.SeverityHigh,
-					Category: "verification",
-					Title:    fmt.Sprintf("Could not verify release age for %d package(s)", len(group)),
-					Detail:   fmt.Sprintf("examples: %s (+%d more); registry or deps.dev unavailable or packages unindexed (use --offline to skip network checks explicitly)", strings.Join(examples, ", "), len(group)-5),
-					File:     file,
-				})
 			}
+		}
+	}
+
+	if !opts.SkipOSV {
+		// Fail closed for packages eligible for public OSV lookup that could not be safely queried
+		// (unsafe name/version characters or unsupported ecosystem), including when MinAge == 0.
+		for _, p := range lookupPkgs {
+			if p.NonStandardSource && !p.VerifyPublicIdentity {
+				continue
+			}
+			unsafe := isUnsafePublicLookup(p)
+			unsupportedEco := osvEcosystem(p.Ecosystem) == ""
+			if !unsafe && !unsupportedEco {
+				continue
+			}
+			safeName := redactVersionOrURL(p.Name)
+			safeVer := redactVersion(p.Version)
+			reason := fmt.Sprintf("ecosystem %q is not supported for public OSV lookup (fail-closed)", p.Ecosystem)
+			if unsafe {
+				reason = "package identity is not safe for public OSV lookup (fail-closed)"
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:      "VLT015",
+				Severity:    finding.SeverityHigh,
+				Category:    "verification",
+				Fingerprint: "vlt015:osv",
+				Title:       fmt.Sprintf("Could not verify OSV status for %s@%s", safeName, safeVer),
+				Detail:      fmt.Sprintf("%s (use --skip-osv or --offline to skip explicitly)", reason),
+				File:        p.File,
+				Ecosystem:   string(p.Ecosystem),
+				Package:     safeName,
+				Version:     safeVer,
+			})
 		}
 	}
 
 	if osvErr != nil {
 		findings = append(findings, finding.Finding{
-			RuleID:   "VLT015",
-			Severity: finding.SeverityHigh,
-			Category: "verification",
-			Title:    "OSV malware and vulnerability verification failed",
-			Detail:   fmt.Sprintf("%s (use --skip-osv or --offline to skip explicitly)", lockfile.RedactErrorText(osvErr.Error())),
+			RuleID:      "VLT015",
+			Severity:    finding.SeverityHigh,
+			Category:    "verification",
+			Fingerprint: "vlt015:osv",
+			Title:       "OSV malware and vulnerability verification failed",
+			Detail:      fmt.Sprintf("%s (use --skip-osv or --offline to skip explicitly)", lockfile.RedactErrorText(osvErr.Error())),
 		})
 	}
 
-	var allVulnIDs []string
-	for _, p := range lookupPkgs {
-		for _, id := range osvHits[p.Key()] {
-			if !strings.HasPrefix(strings.ToUpper(id), "MAL-") {
-				allVulnIDs = append(allVulnIDs, id)
-			}
-		}
+	if osvSevFailed > 0 {
+		findings = append(findings, finding.Finding{
+			RuleID:      "VLT015",
+			Severity:    finding.SeverityHigh,
+			Category:    "verification",
+			Fingerprint: "vlt015:osv",
+			Title:       fmt.Sprintf("OSV severity verification incomplete for %d advisory(ies)", osvSevFailed),
+			Detail:      fmt.Sprintf("could not fetch or verify upstream severity for %d OSV advisory(ies) (lookup error, oversized response, or fan-out cap); use --skip-osv or --offline to skip explicitly", osvSevFailed),
+		})
 	}
-	osvSeverities := c.fetchOSVSeverities(ctx, allVulnIDs)
+
+	osvSevChecked := !opts.SkipOSV && !c.osvSingleSkippedByMock()
 
 	for _, p := range lookupPkgs {
 		ids := osvHits[p.Key()]
@@ -509,7 +675,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			}
 		}
 		safeName := redactVersionOrURL(p.Name)
-		safeVer := redactVersionOrURL(p.Version)
+		safeVer := redactVersion(p.Version)
 		if len(malware) > 0 {
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT001",
@@ -520,21 +686,38 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 				Ecosystem: string(p.Ecosystem),
 				Package:   safeName,
 				Version:   safeVer,
-				HelpURL:   "https://osv.dev/vulnerability/" + malware[0],
+				HelpURL:   "https://osv.dev/vulnerability/" + url.PathEscape(malware[0]),
 			})
 		}
 		if len(vulns) > 0 {
-			maxUpstream := ""
+			vulnSev := make(map[string]string, len(vulns))
 			for _, vid := range vulns {
-				if up := osvSeverities[vid]; osvSeverityRank(up) > osvSeverityRank(maxUpstream) {
+				if rec, ok := osvRecords[vid]; ok {
+					vulnSev[vid] = rec.severityFor(p)
+				}
+			}
+			sort.SliceStable(vulns, func(i, j int) bool {
+				return osvSeverityRank(vulnSev[vulns[i]]) > osvSeverityRank(vulnSev[vulns[j]])
+			})
+			maxUpstream := ""
+			hasUnknown := false
+			unknownCount := 0
+			for _, vid := range vulns {
+				up := vulnSev[vid]
+				if up == "" {
+					hasUnknown = true
+					unknownCount++
+					continue
+				}
+				if osvSeverityRank(up) > osvSeverityRank(maxUpstream) {
 					maxUpstream = up
 				}
 			}
 			sev := finding.SeverityMedium
-			switch maxUpstream {
-			case "CRITICAL":
+			switch {
+			case maxUpstream == "CRITICAL":
 				sev = finding.SeverityHigh
-			case "LOW":
+			case (maxUpstream == "LOW" || maxUpstream == "NONE") && !hasUnknown:
 				sev = finding.SeverityLow
 			}
 			display := vulns
@@ -544,8 +727,21 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 				display = display[:3]
 			}
 			detail := fmt.Sprintf("OSV advisories: %s%s", strings.Join(display, ", "), suffix)
-			if maxUpstream != "" {
+			switch {
+			case maxUpstream != "" && !hasUnknown:
 				detail += fmt.Sprintf(" (max upstream severity: %s)", maxUpstream)
+			case maxUpstream != "" && hasUnknown:
+				if osvSevFailed > 0 {
+					detail += fmt.Sprintf(" (max upstream severity: %s; %d advisory(ies) unrated or severity lookup incomplete)", maxUpstream, unknownCount)
+				} else {
+					detail += fmt.Sprintf(" (max upstream severity: %s; %d unrated advisory(ies))", maxUpstream, unknownCount)
+				}
+			case maxUpstream == "" && hasUnknown:
+				if osvSevFailed > 0 {
+					detail += fmt.Sprintf(" (%d advisory(ies) unrated or severity lookup incomplete)", unknownCount)
+				} else if osvSevChecked {
+					detail += fmt.Sprintf(" (%d unrated advisory(ies))", unknownCount)
+				}
 			}
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT003",
@@ -556,12 +752,12 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 				Ecosystem: string(p.Ecosystem),
 				Package:   safeName,
 				Version:   safeVer,
-				HelpURL:   "https://osv.dev/vulnerability/" + vulns[0],
+				HelpURL:   "https://osv.dev/vulnerability/" + url.PathEscape(vulns[0]),
 			})
 		}
 	}
 
-	_ = c.Cache.Save()
+	_ = c.Cache.SaveContext(ctx)
 	return findings
 }
 
@@ -583,14 +779,18 @@ func formatAge(d time.Duration) string {
 	return fmt.Sprintf("%.1fd", days)
 }
 
-// isURLReference reports whether s looks like a URL or RFC 3986 scheme-prefixed URI.
+// isURLReference reports whether s looks like a URL, RFC 3986 scheme-prefixed URI,
+// or contains unsafe credential/locator delimiters (':', '?', '#', or '@' after index 0).
 func isURLReference(s string) bool {
-	return lockfile.IsURIReference(s) || strings.ContainsAny(s, "?#")
+	if lockfile.IsURIReference(s) || strings.ContainsAny(s, ":?#") {
+		return true
+	}
+	return len(s) > 1 && strings.IndexByte(s[1:], '@') >= 0
 }
 
 // redactVersionOrURL returns an origin-only label (or "(unparsed source)") whenever
-// a package name or version carries a URL/URI reference so credentials and token-bearing
-// URL paths never leak through Title, Version, or Detail fields.
+// a package name or version carries a URL/URI reference or credential delimiters so
+// secrets and token-bearing paths never leak through Title, Package, Version, or Detail fields.
 func redactVersionOrURL(v string) string {
 	if isURLReference(v) {
 		return lockfile.SourceOriginLabel(v)
@@ -598,85 +798,12 @@ func redactVersionOrURL(v string) string {
 	return v
 }
 
-// redactSourceText redacts URL userinfo, query values, and fragments inside source strings
-// so private registry tokens and signed URL parameters never leak into reports or job summaries.
-func redactSourceText(s string) string {
-	if !strings.ContainsAny(s, " \t\n\r") {
-		if isURLReference(s) {
-			return redactURL(s)
-		}
-		return s
+// redactVersion additionally redacts any version containing '@' (including leading '@').
+func redactVersion(v string) string {
+	if strings.ContainsRune(v, '@') || isURLReference(v) {
+		return lockfile.SourceOriginLabel(v)
 	}
-	fields := strings.Fields(s)
-	changed := false
-	for i, tok := range fields {
-		if isURLReference(tok) {
-			fields[i] = redactURL(tok)
-			changed = true
-		}
-	}
-	if !changed {
-		return s
-	}
-	return strings.Join(fields, " ")
-}
-
-func redactURL(raw string) string {
-	prefix := ""
-	target := raw
-	for _, p := range []string{"git+", "registry+"} {
-		if strings.HasPrefix(strings.ToLower(target), p) {
-			prefix = target[:len(p)]
-			target = target[len(p):]
-			break
-		}
-	}
-	u, err := url.Parse(target)
-	if err != nil || (u.Scheme == "" && !(strings.HasPrefix(target, "//") && u.Host != "")) {
-		// Strip anything between "://" (or leading "//") and "@" and everything after "?" or "#" as fallback.
-		qAll := strings.IndexAny(raw, "?#")
-		start := -1
-		if idx := strings.Index(raw, "://"); idx >= 0 && (qAll < 0 || idx < qAll) {
-			start = idx + 3
-		} else if strings.HasPrefix(raw, "//") {
-			start = 2
-		}
-		if start >= 0 {
-			rest := raw[start:]
-			authEnd := strings.IndexAny(rest, "/?#")
-			if authEnd < 0 {
-				authEnd = len(rest)
-			}
-			if at := strings.LastIndexByte(rest[:authEnd], '@'); at >= 0 {
-				rest = "REDACTED@" + rest[at+1:]
-			}
-			if q := strings.IndexAny(rest, "?#"); q >= 0 {
-				rest = rest[:q] + "?REDACTED"
-			}
-			return raw[:start] + rest
-		}
-		if qAll >= 0 {
-			return raw[:qAll] + "?REDACTED"
-		}
-		return raw
-	}
-	if u.Opaque != "" {
-		if strings.Contains(u.Opaque, "://") || strings.HasPrefix(u.Opaque, "//") {
-			u.Opaque = lockfile.RedactErrorText(u.Opaque)
-		} else if at := strings.LastIndexByte(u.Opaque, '@'); at >= 0 {
-			u.Opaque = "REDACTED@" + u.Opaque[at+1:]
-		}
-	}
-	if u.User != nil {
-		u.User = url.User("REDACTED")
-	}
-	if u.RawQuery != "" {
-		u.RawQuery = "REDACTED"
-	}
-	if u.Fragment != "" {
-		u.Fragment = "REDACTED"
-	}
-	return prefix + u.String()
+	return v
 }
 
 // isConfirmedRegistryURL reports whether raw is an explicit registry/artifact URL rather

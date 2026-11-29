@@ -8,15 +8,38 @@ Single static binary. Zero third-party Go dependencies. No SaaS account or API k
 
 `vetlo` closes the gap before `npm ci`, `cargo test`, or your IDE/AI agent runs untrusted code:
 - **Cloned repos (`vetlo check`):** Read-only scan (never follows symlinks, never executes repo code) for IDE/agent/container hooks, install scripts, registry redirects, Unicode/Trojan-Source traps, OSV malware (`MAL-*`), and risk-aware release cooldowns.
-- **Pull requests (`vetlo diff`):** Flags newly added/bumped packages, same-version URL or integrity swaps, edits to scripts behind existing hooks (even when `package.json` is untouched), and `.vetlo.json` policy changes.
+- **Pull requests (`vetlo diff`):** Flags newly added/bumped packages, same-version URL/artifact/integrity swaps, edits to scripts behind existing hooks (even when `package.json` or other manifests are untouched), and `.vetlo.json` policy changes.
+
+> **Status & Scope:** Vetlo is under active development; expect occasional false positives and evolving CLI flags.
+>
+> Vetlo is a pre-execution triage tool, not a sandbox or a guarantee of safety. Static and metadata checks can be bypassed by sufficiently obfuscated payloads; use it as a fast first line of defense alongside isolation and manual review.
 
 ## Install
 
+**Prebuilt binaries (recommended for CI and machines without Go):** download an archive (`linux`/`darwin`/`windows` on `amd64`/`arm64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/alboumKW/vetlo/releases), then verify before extracting:
+
 ```bash
+VER=0.1.1; OS=linux; ARCH=amd64
+ARCHIVE="vetlo_${VER}_${OS}_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/alboumKW/vetlo/releases/download/v${VER}/${ARCHIVE}" && \
+  curl -fsSLO "https://github.com/alboumKW/vetlo/releases/download/v${VER}/SHA256SUMS.txt" && \
+  awk -v f="$ARCHIVE" '$2 == f' SHA256SUMS.txt > expected.sha256 && \
+  [ "$(wc -l < expected.sha256)" -eq 1 ] && \
+  sha256sum -c expected.sha256 && \
+  tar -xzf "$ARCHIVE"
+```
+
+**With Go (`Go 1.24+`):**
+
+```bash
+# Pinned release (recommended)
+go install github.com/alboumKW/vetlo/cmd/vetlo@v0.1.1
+
+# Or latest tagged release
 go install github.com/alboumKW/vetlo/cmd/vetlo@latest
 ```
 
-Or build from source:
+**Build from source (`Go 1.24+`):**
 
 ```bash
 git clone https://github.com/alboumKW/vetlo.git && cd vetlo
@@ -32,7 +55,7 @@ vetlo check ./cloned-repo
 # Pure offline preflight (zero network calls)
 vetlo check ./cloned-repo --offline
 
-# 2. PR / branch diff audit (loads .vetlo.json from the trusted base commit only)
+# 2. PR / branch diff audit (loads .vetlo.json from the named base branch tip)
 vetlo diff origin/main...HEAD
 
 # Check uncommitted working-tree changes against HEAD
@@ -42,9 +65,21 @@ vetlo diff HEAD
 vetlo diff origin/main...HEAD --min-age 7d --markdown-out summary.md --sarif-out vetlo.sarif
 ```
 
+Additional CLI options and subcommands:
+- `--skip-osv` skips OSV malware/vulnerability queries while still running cooldown and static checks.
+- `--min-age 0` disables the release-age cooldown check.
+- `--min-severity <level>` sets the minimum displayed severity (`critical`, `high`, `medium`, `low`, `info`; default `low`).
+- `--no-cache` disables the local publish-time disk cache.
+- `--no-color` disables ANSI colors in text output (also honored automatically when `NO_COLOR` is set or `TERM=dumb`).
+- `--repo <dir>` (`vetlo diff` only) targets a git repository directory outside the current working directory.
+- `--skip-installed-deps` (`vetlo check` only) skips `node_modules`, `.venv`, `venv`, `__pycache__`, and `target` on a tree where you ran the install yourself.
+- `vetlo rules` lists all built-in rules and severities; `vetlo version` prints the binary version.
+
 ## CI/CD
 
 ### GitHub Actions (PR Gate + Job Summary + SARIF)
+
+Every action below is pinned to a 40-char commit SHA so copying this workflow into a repository passes `vetlo check --fail-on low .` (`VLT010`) with zero findings:
 
 ```yaml
 name: Supply-Chain Guard
@@ -62,35 +97,49 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: alboumKW/vetlo@v0.1.1
+      - uses: alboumKW/vetlo@47ab0df3eabc3699680855ed6bd8e8a39e107f9f # v0.1.1
         with:
           mode: diff
           min-age: 7d
           fail-on: high
           sarif-file: vetlo.sarif
       - if: always() && hashFiles('vetlo.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
         with:
           sarif_file: vetlo.sarif
 ```
 
+Additional optional inputs supported by `action.yml`: `base-ref`, `head-ref`, `min-severity`, and `offline` (available in `v0.1.1`); plus `config`, `skip-osv`, `target` (`check` mode), and `skip-installed-deps` (`check` mode), which are available on `main` and in the next release (not in `v0.1.1`). Consumers pinned to `v0.1.1` must not rely on `config` (for example, for `private_packages` exclusions) until upgrading to a release that includes it.
+
 ### GitLab CI (Merge Request Gate)
+
+Fetching the target branch directly from `"$CI_MERGE_REQUEST_PROJECT_URL"` (rather than `origin`, which points to the fork in fork MR pipelines), passing `"${BASE_SHA}...HEAD"`, and omitting CLI `--min-age` and `--fail-on` flags ensures `.vetlo.json` is loaded strictly from the target project's branch tip (defaulting to `7d` and `high` when unset) and that policy updates take effect immediately on open merge requests:
 
 ```yaml
 vetlo:
   stage: test
-  image: golang:1.24
+  image: golang:1.27
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   variables:
     GIT_DEPTH: "0"
   script:
     - go install github.com/alboumKW/vetlo/cmd/vetlo@v0.1.1
-    - vetlo diff "$CI_MERGE_REQUEST_DIFF_BASE_SHA...HEAD" --min-age 7d --fail-on high --markdown-out vetlo.md --sarif-out vetlo.sarif
+    - git fetch --no-tags "$CI_MERGE_REQUEST_PROJECT_URL" "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    - BASE_SHA="$(git rev-parse FETCH_HEAD)"
+    - vetlo diff "${BASE_SHA}...HEAD" --markdown-out vetlo.md --sarif-out vetlo.sarif
   artifacts:
     when: always
     paths: [vetlo.md, vetlo.sarif]
 ```
+
+You can also install `vetlo` in GitLab CI by downloading and verifying a prebuilt archive from [GitHub Releases](https://github.com/alboumKW/vetlo/releases) with `SHA256SUMS.txt`.
+
+### Pinning & Tag Stability
+
+- **No version churn on PR merges:** Merging a pull request to `main` never bumps a version or creates a tag. Releases are cut deliberately on batched milestones by pushing an immutable SemVer tag on `main` and dispatching `.github/workflows/release.yml` from `refs/heads/main`. `release.yml` on `main` independently enforces the post-cutover check, `origin/main` ancestry, strict SemVer 2.0.0 format, 3-OS + Go 1.24 (`go.mod`) verification on the exact peeled tag commit, and pre-publish peeled-tag SHA re-verification.
+- **Strictly immutable SemVer tags & cutover boundary:** Releases use exact `vMAJOR.MINOR.PATCH` tags (never moved, overwritten, or deleted), and floating `@v0` or `@v1` tags are not published. Tag creation on `refs/tags/v*` is restricted to repository admins (ruleset `28346872`), and tag updates/deletions are blocked for everyone (ruleset `28336722`). Because historical commits at or before `47ab0df` (`v0.1.1`) contain the legacy `push: tags: ["v*"]` workflow, admins must only create new `v*` tags on commits strictly after the `workflow_dispatch` cutover commit on `main` (never on `47ab0df` or earlier ancestors), or use a maintainer release helper that verifies the commit is post-cutover before pushing the annotated tag.
+- **Recommended pinning:** Pin GitHub Actions workflows to the 40-char commit SHA of a tagged release (for example `alboumKW/vetlo@47ab0df3eabc3699680855ed6bd8e8a39e107f9f # v0.1.1`) for strict `VLT010` compliance and byte-for-byte immutability.
 
 ## Built-in Rules
 
@@ -98,23 +147,26 @@ vetlo:
 | --- | --- | --- |
 | `VLT001` | critical | Known malicious package in OpenSSF Malicious Packages (`OSV MAL-*`) |
 | `VLT002` | low / med / high | Package newer than `--min-age` (default `7d`): clean updates emit a `low`/`medium` notice; risky fresh releases (npm install scripts/gypfile or first version, PyPI sdist-only/yanked, Cargo new/yanked crate, or concurrent OSV hit) escalate to `high` |
-| `VLT003` | low / med / high | Known vulnerability in OSV (`GHSA-*`, `CVE-*`, `RUSTSEC-*`, `GO-*`): upstream `CRITICAL` advisories escalate to `high`; `HIGH`/`MODERATE`/unknown stay `medium` with upstream rating noted; `LOW` stays `low` |
-| `VLT004` | high / crit | Non-standard registry/tarball/git source, same-version URL or integrity swap, URL mismatch, or `.npmrc` / `.cargo/config.toml` / `pnpm-workspace.yaml` / `.gitmodules` override |
-| `VLT005` | critical | Bidirectional Unicode overrides (Trojan Source), invisible Unicode Tag prompt injections, zero-width steganography |
-| `VLT006` | high / med | VS Code `folderOpen` tasks, risky workspace settings, and `.devcontainer/devcontainer.json` lifecycle commands |
-| `VLT007` | med / high | Repository MCP servers (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) and `.claude/settings.json` hooks |
-| `VLT008` | med / high | `package.json` install lifecycle scripts, `binding.gyp`, `.pnpmfile.cjs`, `pnpm-workspace.yaml` hooks, `.npmrc` exec/store overrides |
-| `VLT009` | high | Suspicious Rust `build.rs` patterns and `.cargo/config.toml` wrapper/runner/linker overrides |
-| `VLT010` | low / med | Unpinned GitHub Actions (`@main`/`@master` or mutable tags) |
-| `VLT011` | med / high | Active git hooks in `.git/hooks`, `.githooks/`, or `.husky/` |
+| `VLT003` | low / med / high | Known vulnerability in OSV (`GHSA-*`, `CVE-*`, `RUSTSEC-*`, `GO-*`), evaluating CVSS v2/v3/v4 vectors/scores, `affected[].severity`, and advisory severity labels: upstream `CRITICAL` escalates to `high`; `HIGH`/`MODERATE`/unknown stay `medium` with upstream rating noted; `LOW` stays `low` |
+| `VLT004` | med / high / crit | Non-standard registry/tarball/git source, same-version URL/artifact/integrity swap, URL mismatch, or `.npmrc` / `.cargo/config.toml` / `.cargo/config` / `pnpm-workspace.yaml` / `pnpm-workspace.yml` / `.gitmodules` override (`medium` for external `.gitmodules` URLs, `high` for non-standard sources or risky protocols, `critical` for URL mismatches and same-version swaps) |
+| `VLT005` | critical | Bidirectional Unicode overrides (Trojan Source), invisible Unicode Tag prompt injections, zero-width steganography, and suspicious Unicode variation selectors |
+| `VLT006` | med / high | VS Code `folderOpen` tasks, risky workspace executable settings, and `.devcontainer/devcontainer.json` / `.devcontainer.json` lifecycle commands |
+| `VLT007` | med / high | Repository MCP servers (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) and `.claude/settings.json` / `.claude/settings.local.json` hooks, helper commands, and risky env overrides |
+| `VLT008` | med / high | `package.json` install lifecycle scripts, `binding.gyp`, `.pnpmfile.cjs` / `.pnpmfile.mjs`, `pnpm-workspace.yaml` / `pnpm-workspace.yml` hooks, and `.npmrc` execution/store overrides |
+| `VLT009` | high | Suspicious Rust `build.rs` patterns and `.cargo/config.toml` / `.cargo/config` wrapper, runner, or linker overrides |
+| `VLT010` | low / med | Unpinned GitHub Actions (`@main`/`@master`/`@head`/`@latest` are `medium`; mutable version tags are `low`) |
+| `VLT011` | med / high | Active or symlinked git hooks in `.git/hooks` (`high`), or custom hooks committed in `.githooks/` or `.husky/` (`medium`) |
 | `VLT012` | high | GitHub Actions `pull_request_target` combined with PR head checkout |
 | `VLT013` | high | `.vetlo.json` policy file added, modified, or deleted in a diff |
-| `VLT014` | high / med | Unparseable, malformed, oversized, symlinked, or uninspectable security-relevant file or lockfile (fail-closed) |
+| `VLT014` | high | Unparseable, malformed, oversized, symlinked, or uninspectable security-relevant file or lockfile (fail-closed) |
 | `VLT015` | high | Online release-age or OSV verification failed (`category: "verification"`) |
 
 ## Policy (`.vetlo.json`)
 
-An untrusted repo cannot suppress its own findings: `vetlo check` only loads a policy when passed `--config /path/to/policy.json`, and `vetlo diff` loads `.vetlo.json` strictly from the trusted base commit (flagging PR edits with `VLT013`).
+An untrusted repository cannot suppress its own findings:
+- `vetlo check` only loads a policy when passed `--config /path/to/policy.json`.
+- `vetlo diff base...head` computes file diffs from the merge-base but loads `.vetlo.json` strictly from the named base branch tip (`PolicyBaseRef`, such as `origin/main`), so policy updates on the base branch apply immediately without waiting for PRs to rebase. Any PR edit to `.vetlo.json` triggers `VLT013`.
+- Policy JSON is validated strictly (unknown keys are rejected fail-closed so typos cannot silently disable protections).
 
 ```json
 {
@@ -123,6 +175,7 @@ An untrusted repo cannot suppress its own findings: `vetlo check` only loads a p
   "fail_on_unverified": true,
   "fail_on_unsupported_lockfile": false,
   "private_packages": ["@myorg/*", "npm:internal-*", "cargo:myorg-*"],
+  "allow_packages": ["npm:trusted-internal-tool"],
   "allow_registries": ["npm.corp.internal"],
   "allow_hooks": [
     { "file": "package.json", "hook": "postinstall", "command": "node scripts/setup.js" }
@@ -132,19 +185,20 @@ An untrusted repo cannot suppress its own findings: `vetlo check` only loads a p
 }
 ```
 
-## Lockfiles & Scope
+## Lockfiles, Reporting & Scope
 
-- **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9 + branch lockfiles), `Cargo.lock` (v1-v4), `uv.lock`, `go.mod`, `go.work`.
+- **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9/v10, JSON lockfiles, and branch lockfiles `pnpm-lock.*.yaml`), `Cargo.lock` (v1-v4), `uv.lock`, `go.mod`, `go.work`.
 - **Detected as unsupported:** `yarn.lock`, `bun.lock`, `bun.lockb`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`.
-- **Output formats:** `--format text` (default), `json`, `markdown`, `sarif` (2.1.0), plus `--markdown-out` and `--sarif-out`.
+- **Output formats & check coverage:** `--format text` (default), `json`, `markdown`, `sarif` (2.1.0), plus `--markdown-out` and `--sarif-out`. Every report surfaces per-check coverage (`static`, `lockfiles`, `cooldown`, `osv` as `ran`, `skipped`, `partial`, or `failed`): `checks` in JSON, `Coverage:` in Markdown, header notes in Text, and `runs[0].properties.checks` plus `invocations[0].toolExecutionNotifications` in SARIF.
 - **Exit codes:** `0` pass, `1` blocking finding at or above `--fail-on`, `2` CLI or runtime error.
 
 <details>
-<summary>Network behavior, coverage gates, and v0.1 scope notes</summary>
+<summary>Network behavior, operational limits, cache, and v0.1 scope notes</summary>
 
-- **Network calls (online mode):** Queries `api.deps.dev`, `api.osv.dev`, and public registries (`registry.npmjs.org`, `crates.io`, `pypi.org`, `proxy.golang.org`) only for non-private packages without explicit non-standard URLs. Set `private_packages` in `.vetlo.json` to keep internal names off the wire, or pass `--offline` for zero network requests.
-- **Directory coverage:** `vetlo check` skips only `.git` by default (pass `--skip-installed-deps` only on a tree where you ran the install yourself).
-- **Existing-hook script tracking (`vetlo diff`):** Edits to local scripts referenced by existing `package.json`, `.vscode/`, `.devcontainer/` (including Docker Compose mounts), MCP, `.claude/settings.json`, `.npmrc`, `pnpm-workspace.yaml`, or `.cargo/config.toml` hooks are flagged even when the manifest is unchanged.
+- **Network calls (online mode):** Queries `api.deps.dev`, `api.osv.dev`, public registries (`registry.npmjs.org`, `crates.io`, `pypi.org`, `proxy.golang.org`), and the Go checksum database and module index (`sum.golang.org`, `index.golang.org`, used for verified Go publication cooldown age instead of untrusted commit timestamps) only for non-private packages without explicit non-standard URLs. Set `private_packages` in `.vetlo.json` to keep internal names off the wire, or pass `--offline` for zero network requests.
+- **Directory coverage (`--skip-installed-deps`):** `vetlo check` skips only `.git` by default. Pass `--skip-installed-deps` only on a tree where you ran the install yourself; it skips `node_modules`, `.venv`, `venv`, `__pycache__`, and `target` and records skipped paths in the report coverage metadata.
+- **Operational deadlines, limits, and cache:** Publish timestamps are cached locally at `os.UserCacheDir()/vetlo/publish-cache.json` (bypass with `--no-cache`). Online registry/OSV checks enforce a 45s overall timeout and a 15s per-HTTP-request timeout. `vetlo diff` enforces a 2m overall budget and 30s per git subprocess, with 32 MiB stdout and 64 KiB stderr caps. Static scanning caps regular files at 2 MiB and lockfiles at 25 MiB (oversized security-relevant files fail closed with `VLT014`).
+- **Existing-hook script tracking (`vetlo diff`):** Edits to repository-local scripts or delegated targets referenced by existing `package.json` (including delegated `npm`/`pnpm`/`yarn`/`bun` scripts, `--script-shell`, and `--node-options`), `.vscode/tasks.json`, `.vscode/settings.json`, `.devcontainer/devcontainer.json` / `.devcontainer.json` (including Docker Compose bind mounts), MCP configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`), `.claude/settings.json` / `.claude/settings.local.json`, `.npmrc`, `pnpm-workspace.yaml` / `pnpm-workspace.yml`, or `.cargo/config.toml` / `.cargo/config` hooks are flagged even when the manifest itself is unchanged.
 - **v0.1 scope:** Configs outside the built-in rules (`.yarnrc.yml`, `*.code-workspace`, `.gemini/settings.json`, `opencode.json`, `.codex/config.toml`, `.zed/`, `.idea/`), `setup.py` / Python build backends, custom `Cargo.toml` `build = "..."` paths, and `.git/config` overrides are not audited in v0.1. `package.yaml` / `package.json5` with `scripts` fail closed as `VLT014`. `VLT012` statically matches common `pull_request_target` checkout patterns and does not symbolically trace arbitrary scripts or external actions. Enforce the GitHub Action via branch rulesets / required checks outside PR control.
 
 </details>

@@ -1,32 +1,251 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Immutable SemVer tag on main to verify and publish (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: "release-${{ inputs.tag }}"
+  cancel-in-progress: false
 
 jobs:
-  release:
+  validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      tag_object_sha: ${{ steps.tag.outputs.tag_object_sha }}
+      commit_sha: ${{ steps.tag.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - id: tag
+        name: Validate main dispatch, SemVer tag, cutover boundary, ancestry, and immutability
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "::error::Release workflow must be dispatched from refs/heads/main (got '${GITHUB_REF:-}')"
+            exit 1
+          fi
+
+          TAG="${TAG_INPUT:-}"
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
+          if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+            echo "::error::Tag '${TAG}' is not a valid strict SemVer 2.0.0 tag (expected vMAJOR.MINOR.PATCH[-prerelease], no floating tags or build metadata)"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+          LS_REMOTE_OUT="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          DIRECT_SHA="$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1 }')"
+          PEELED_SHA="$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1 }')"
+
+          if [[ ! "$DIRECT_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$PEELED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Tag '${TAG}' must be an existing annotated tag on origin with a peeled 40-character commit SHA (tag='${DIRECT_SHA:-<missing>}', peeled='${PEELED_SHA:-<missing>}')"
+            exit 1
+          fi
+          TARGET_SHA="$PEELED_SHA"
+
+          if ! git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$TARGET_SHA"
+          fi
+
+          if [ "$(git cat-file -t "$TARGET_SHA" 2>/dev/null || true)" != "commit" ]; then
+            echo "::error::Tag '${TAG}' resolved to non-commit object '${TARGET_SHA}'"
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$TARGET_SHA" refs/remotes/origin/main; then
+            echo "::error::Tagged commit ${TARGET_SHA} for '${TAG}' is not an ancestor of origin/main"
+            exit 1
+          fi
+
+          LEGACY_CUTOVER_SHA="47ab0df3eabc3699680855ed6bd8e8a39e107f9f"
+          if ! git cat-file -e "${LEGACY_CUTOVER_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::Legacy cutover commit ${LEGACY_CUTOVER_SHA} is missing from repository history; cannot verify post-cutover boundary"
+            exit 1
+          fi
+
+          if [ "$TARGET_SHA" = "$LEGACY_CUTOVER_SHA" ] || ! git merge-base --is-ancestor "$LEGACY_CUTOVER_SHA" "$TARGET_SHA"; then
+            echo "::error::Tagged commit ${TARGET_SHA} for '${TAG}' must strictly descend from legacy cutover commit ${LEGACY_CUTOVER_SHA}"
+            exit 1
+          fi
+
+          if [ "$(git cat-file -t "${TARGET_SHA}:.github/workflows/release.yml" 2>/dev/null || true)" != "blob" ]; then
+            echo "::error::Tagged commit ${TARGET_SHA} is missing .github/workflows/release.yml"
+            exit 1
+          fi
+
+          git show "${TARGET_SHA}:.github/workflows/release.yml" | python3 -c '
+          import sys, yaml
+          doc = yaml.safe_load(sys.stdin)
+          if not isinstance(doc, dict):
+              sys.exit("release.yml did not parse as a YAML mapping")
+          if "on" in doc:
+              on_val = doc["on"]
+          elif True in doc:
+              on_val = doc[True]
+          else:
+              sys.exit("release.yml has no top-level on: field")
+          if isinstance(on_val, str):
+              events = {on_val}
+          elif isinstance(on_val, list) and all(isinstance(x, str) for x in on_val):
+              events = set(on_val)
+          elif isinstance(on_val, dict) and all(isinstance(k, str) for k in on_val.keys()):
+              events = set(on_val.keys())
+          else:
+              sys.exit(f"unsupported on: trigger structure: {type(on_val).__name__}")
+          if events != {"workflow_dispatch"}:
+              sys.exit(f"expected trigger set {{workflow_dispatch}}, got {sorted(events)}")
+          '
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${TAG}' already exists (release tags are immutable)"
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "tag_object_sha=${DIRECT_SHA}"
+            echo "commit_sha=${TARGET_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.27"
           cache: false
 
-      - name: Verify tests and vet before release
+      - name: Check formatting
+        shell: bash
         run: |
-          go vet ./...
-          go test -race -count=1 ./...
+          set -euo pipefail
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify zero third-party Go dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          modules="$(go list -m all | tr -d '\r')"
+          if [ "$modules" != "github.com/alboumKW/vetlo" ]; then
+            echo "Unexpected third-party Go module dependencies:"
+            echo "$modules"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests (Unix with -race)
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./...
+
+      - name: Run unit tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test -count=1 ./...
+
+      - name: Build release binary, verify version, and self-check
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          BIN="${RUNNER_TEMP}/vetlo${EXT}"
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "$BIN" ./cmd/vetlo
+          GOT_VERSION="$("$BIN" version | tr -d '\r')"
+          if [ "$GOT_VERSION" != "vetlo ${VERSION}" ]; then
+            echo "::error::Expected 'vetlo ${VERSION}', got '${GOT_VERSION}'"
+            exit 1
+          fi
+          "$BIN" check --offline --no-color --fail-on low .
+
+  verify-min-go:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run go vet (minimum supported Go)
+        run: go vet ./...
+
+      - name: Run unit tests (minimum supported Go)
+        run: go test -count=1 ./...
+
+  publish:
+    needs: [validate, verify, verify-min-go]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27"
+          cache: false
 
       - name: Build cross-platform archives
         shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          rm -rf dist
           mkdir -p dist
           TARGETS=(
             "linux amd64"
@@ -42,26 +261,66 @@ jobs:
             if [ "$GOOS" = "windows" ]; then
               EXT=".exe"
             fi
-            OUT="dist/vetlo_${VERSION}_${GOOS}_${GOARCH}"
+            ARCHIVE_DIR="vetlo_${VERSION}_${GOOS}_${GOARCH}"
+            OUT="dist/${ARCHIVE_DIR}"
             mkdir -p "$OUT"
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
               -trimpath \
               -ldflags "-s -w -X main.version=${VERSION}" \
               -o "${OUT}/vetlo${EXT}" ./cmd/vetlo
+            if [ "$GOOS" = "linux" ] && [ "$GOARCH" = "amd64" ]; then
+              GOT_VERSION="$("${OUT}/vetlo" version | tr -d '\r')"
+              if [ "$GOT_VERSION" != "vetlo ${VERSION}" ]; then
+                echo "::error::linux/amd64 smoke check failed: expected 'vetlo ${VERSION}', got '${GOT_VERSION}'"
+                exit 1
+              fi
+            fi
             cp LICENSE NOTICE README.md "$OUT/"
             if [ "$GOOS" = "windows" ]; then
-              (cd dist && zip -qr "vetlo_${VERSION}_${GOOS}_${GOARCH}.zip" "vetlo_${VERSION}_${GOOS}_${GOARCH}")
+              (cd dist && zip -qr "${ARCHIVE_DIR}.zip" "${ARCHIVE_DIR}")
             else
-              tar -C dist -czf "dist/vetlo_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "vetlo_${VERSION}_${GOOS}_${GOARCH}"
+              tar -C dist -czf "dist/${ARCHIVE_DIR}.tar.gz" "${ARCHIVE_DIR}"
             fi
             rm -rf "$OUT"
           done
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          (cd dist && export LC_ALL=C && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
 
-      - name: Create GitHub Release
+      - name: Verify remote tag immutability and create GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_TAG_SHA: ${{ needs.validate.outputs.tag_object_sha }}
+          EXPECTED_SHA: ${{ needs.validate.outputs.commit_sha }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
-            --title "$GITHUB_REF_NAME" \
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked out commit '${HEAD_SHA}' does not match verified commit '${EXPECTED_SHA}'"
+            exit 1
+          fi
+
+          LS_REMOTE_OUT="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          DIRECT_SHA="$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1 }')"
+          PEELED_SHA="$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1 }')"
+
+          if [[ ! "$DIRECT_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$PEELED_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$DIRECT_SHA" != "$EXPECTED_TAG_SHA" ] || [ "$PEELED_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Remote annotated tag '${TAG}' drifted, is lightweight, or disappeared (expected tag='${EXPECTED_TAG_SHA}', commit='${EXPECTED_SHA}'; got tag='${DIRECT_SHA:-<missing>}', peeled='${PEELED_SHA:-<missing>}')"
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${TAG}' already exists (release tags are immutable)"
+            exit 1
+          fi
+
+          RELEASE_ARGS=(
+            --verify-tag
+            --title "$TAG"
             --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt "${RELEASE_ARGS[@]}"

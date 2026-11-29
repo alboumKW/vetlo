@@ -3,6 +3,7 @@
 package safefs
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -16,12 +17,36 @@ import (
 
 var fchdirMu sync.Mutex
 
-// Dir holds an open Linux directory file descriptor so all traversal, enumeration,
-// reads, and report writes run strictly relative to verified directory handles.
+// Dir holds an open Linux directory file descriptor alongside a matching *os.Root
+// handle so all traversal, enumeration, metadata inspection, reads, and report
+// writes run strictly relative to verified directory handles.
 type Dir struct {
+	root     *os.Root
 	fd       int
 	path     string
 	origPath string
+}
+
+func sameDirFDAndRoot(fd int, r *os.Root) bool {
+	if fd < 0 || r == nil {
+		return false
+	}
+	rinfo, err := r.Stat(".")
+	if err != nil || !rinfo.IsDir() {
+		return false
+	}
+	want, ok := rinfo.Sys().(*syscall.Stat_t)
+	if !ok || want == nil {
+		return false
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return false
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return false
+	}
+	return st.Dev == want.Dev && st.Ino == want.Ino
 }
 
 // OpenDir opens dir as a directory handle (following symlinks on the root itself if any).
@@ -30,7 +55,17 @@ func OpenDir(dir string) (*Dir, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Dir{fd: fd, path: dir, origPath: dir}, nil
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if !sameDirFDAndRoot(fd, r) {
+		_ = r.Close()
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("directory %s changed concurrently", dir)
+	}
+	return &Dir{root: r, fd: fd, path: dir, origPath: dir}, nil
 }
 
 // OpenDirNoFollow opens a canonicalized directory without following a symlink at canonDir.
@@ -39,25 +74,28 @@ func OpenDirNoFollow(canonDir, origDir string) (*Dir, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open directory %s: %w", canonDir, err)
 	}
-	return &Dir{fd: fd, path: canonDir, origPath: origDir}, nil
+	r, err := os.OpenRoot(canonDir)
+	if err != nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("open directory %s: %w", canonDir, err)
+	}
+	if !sameDirFDAndRoot(fd, r) {
+		_ = r.Close()
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("directory %s changed concurrently", canonDir)
+	}
+	return &Dir{root: r, fd: fd, path: canonDir, origPath: origDir}, nil
 }
 
 func (d *Dir) Path() string     { return d.path }
 func (d *Dir) OrigPath() string { return d.origPath }
 
-// Stat returns FileInfo for this retained directory handle via fstat on d.fd.
+// Stat returns FileInfo for this retained directory handle via fstat on d.root.
 func (d *Dir) Stat() (fs.FileInfo, error) {
-	if d == nil || d.fd < 0 {
+	if d == nil || d.fd < 0 || d.root == nil {
 		return nil, os.ErrClosed
 	}
-	dupFD, err := syscall.Openat(d.fd, ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(dupFD), d.path)
-	info, err := f.Stat()
-	_ = f.Close()
-	return info, err
+	return d.root.Stat(".")
 }
 
 // SameAsPath reports whether path currently refers (without following symlinks) to the
@@ -73,16 +111,31 @@ func (d *Dir) SameAsPath(path string) bool {
 	if err := syscall.Lstat(path, &stPath); err != nil {
 		return false
 	}
+	if stPath.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return false
+	}
 	return stFD.Dev == stPath.Dev && stFD.Ino == stPath.Ino
 }
 
 func (d *Dir) Close() error {
-	if d == nil || d.fd < 0 {
+	if d == nil {
 		return nil
 	}
-	fd := d.fd
-	d.fd = -1
-	return syscall.Close(fd)
+	var firstErr error
+	if d.fd >= 0 {
+		if err := syscall.Close(d.fd); err != nil {
+			firstErr = err
+		}
+		d.fd = -1
+	}
+	if d.root != nil {
+		r := d.root
+		d.root = nil
+		if err := r.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // StartCommand starts cmd with its working directory bound directly to d.fd (via
@@ -114,13 +167,33 @@ func (d *Dir) StartCommand(cmd *exec.Cmd) error {
 	if startErr != nil {
 		return startErr
 	}
-	return restoreErr
+	if restoreErr != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return restoreErr
+	}
+	return nil
 }
 
-// OpenSubdirNoFollow opens one child directory relative to d.fd using O_NOFOLLOW|O_NONBLOCK
-// and verifies S_IFDIR via fstat, never blocking on FIFOs and reporting symlinks via isSymlink.
+// OpenSubdirNoFollow opens one child directory relative to d.fd and d.root without
+// following symlinks or opening FIFOs/sockets/devices, verifying S_IFDIR and inode identity.
 func (d *Dir) OpenSubdirNoFollow(name string) (*Dir, bool, error) {
-	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if d == nil || d.fd < 0 || d.root == nil {
+		return nil, false, os.ErrClosed
+	}
+	linfo, err := d.root.Lstat(name)
+	if err != nil {
+		return nil, false, err
+	}
+	if linfo.Mode()&fs.ModeSymlink != 0 || linfo.Mode()&fs.ModeIrregular != 0 {
+		return nil, true, syscall.ELOOP
+	}
+	if !linfo.IsDir() {
+		return nil, false, syscall.ENOTDIR
+	}
+	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if err == syscall.ELOOP {
 			return nil, true, err
@@ -136,13 +209,30 @@ func (d *Dir) OpenSubdirNoFollow(name string) (*Dir, bool, error) {
 		_ = syscall.Close(fd)
 		return nil, false, syscall.ENOTDIR
 	}
-	return &Dir{fd: fd, path: filepath.Join(d.path, name)}, false, nil
+	subRoot, err := d.root.OpenRoot(name)
+	if err != nil {
+		_ = syscall.Close(fd)
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, true, err
+		}
+		return nil, false, err
+	}
+	if !sameDirFDAndRoot(fd, subRoot) {
+		_ = subRoot.Close()
+		_ = syscall.Close(fd)
+		return nil, true, fmt.Errorf("directory %q changed concurrently", name)
+	}
+	return &Dir{root: subRoot, fd: fd, path: filepath.Join(d.path, name)}, false, nil
 }
 
 // ReadEntries enumerates child names strictly through d.fd via Readdirnames (avoiding
 // Go 1.24 File.ReadDir's pathname-based lstat fallback on DT_UNKNOWN filesystems) and
-// inspects every child strictly relative to d.fd using openat + O_NOFOLLOW|O_NONBLOCK.
+// inspects every child strictly relative to d.root via Lstat (fstatat with AT_SYMLINK_NOFOLLOW)
+// without opening sockets, FIFOs, devices, or unreadable mode-0000 files.
 func (d *Dir) ReadEntries() ([]Entry, error) {
+	if d == nil || d.fd < 0 || d.root == nil {
+		return nil, os.ErrClosed
+	}
 	listFD, err := syscall.Openat(d.fd, ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -156,59 +246,39 @@ func (d *Dir) ReadEntries() ([]Entry, error) {
 	sort.Strings(names)
 	out := make([]Entry, 0, len(names))
 	for _, name := range names {
-		fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		info, err := d.root.Lstat(name)
 		if err != nil {
-			if err == syscall.ELOOP {
-				out = append(out, Entry{Name: name, Kind: EntrySymlink, Mode: fs.ModeSymlink})
-			} else if err == syscall.EACCES {
-				// Distinguish an unreadable directory from an unreadable file strictly via d.fd:
-				// Linux checks O_DIRECTORY before inode permissions, returning ENOTDIR for non-dirs
-				// and EACCES for unreadable directories.
-				dfd, dirErr := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-				if dirErr == nil {
-					_ = syscall.Close(dfd)
-					out = append(out, Entry{Name: name, Kind: EntryDir, Mode: fs.ModeDir})
-				} else if dirErr == syscall.EACCES {
-					out = append(out, Entry{Name: name, Kind: EntryDir, Mode: fs.ModeDir, Err: dirErr})
-				} else if dirErr == syscall.ELOOP {
-					out = append(out, Entry{Name: name, Kind: EntrySymlink, Mode: fs.ModeSymlink})
-				} else {
-					// Unreadable / execute-only file: preserve error and mark executable so hook/security checks fail closed.
-					out = append(out, Entry{Name: name, Kind: EntryRegular, Executable: true, Size: 1, Err: err})
-				}
-			} else {
-				out = append(out, Entry{Name: name, Kind: EntryOther, Err: err})
-			}
+			out = append(out, Entry{Name: name, Kind: EntryOther, Err: err})
 			continue
 		}
-		var st syscall.Stat_t
-		statErr := syscall.Fstat(fd, &st)
-		_ = syscall.Close(fd)
-		if statErr != nil {
-			out = append(out, Entry{Name: name, Kind: EntryOther, Err: statErr})
-			continue
-		}
-		switch st.Mode & syscall.S_IFMT {
-		case syscall.S_IFDIR:
-			out = append(out, Entry{Name: name, Kind: EntryDir, Mode: fs.ModeDir})
-		case syscall.S_IFREG:
+		mode := info.Mode()
+		switch {
+		case mode&fs.ModeSymlink != 0 || mode&fs.ModeIrregular != 0:
+			out = append(out, Entry{Name: name, Kind: EntrySymlink, Mode: mode})
+		case info.IsDir():
+			out = append(out, Entry{Name: name, Kind: EntryDir, Mode: mode})
+		case mode.IsRegular():
 			out = append(out, Entry{
 				Name:       name,
 				Kind:       EntryRegular,
-				Mode:       fs.FileMode(st.Mode & 0o777),
-				Size:       st.Size,
-				Executable: st.Mode&0o111 != 0,
+				Mode:       mode,
+				Size:       info.Size(),
+				Executable: mode&0o111 != 0,
 			})
 		default:
-			out = append(out, Entry{Name: name, Kind: EntryOther})
+			out = append(out, Entry{Name: name, Kind: EntryOther, Mode: mode})
 		}
 	}
 	return out, nil
 }
 
 // OpenFileReadOnly opens rel inside d by stepping component-by-component with openat + O_NOFOLLOW
-// and O_NONBLOCK on the leaf, rejecting symlinks (including in-tree relative symlinks) and never blocking on FIFOs.
+// and O_NONBLOCK on the leaf, rejecting symlinks and non-regular files (directories, FIFOs,
+// sockets, devices) via fstat on the opened descriptor.
 func (d *Dir) OpenFileReadOnly(rel string) (*os.File, error) {
+	if d == nil || d.fd < 0 {
+		return nil, os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return nil, err
@@ -239,50 +309,56 @@ func (d *Dir) OpenFileReadOnly(rel string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("refusing to open non-regular file %s", rel)
+	}
 	return os.NewFile(uintptr(fd), filepath.Join(d.path, rel)), nil
 }
 
 // IsSymlink reports whether rel or any parent component of rel inside d is a symlink,
-// inspected strictly handle-relative without following symlinks or blocking on FIFOs.
+// inspected strictly handle-relative via os.Root.Lstat without opening sockets/FIFOs/devices/0000 files.
 func (d *Dir) IsSymlink(rel string) bool {
+	if d == nil || d.fd < 0 || d.root == nil {
+		return false
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return false
 	}
-	curFD := d.fd
+	cur := d
 	owned := false
 	defer func() {
-		if owned && curFD >= 0 {
-			_ = syscall.Close(curFD)
+		if owned && cur != nil {
+			_ = cur.Close()
 		}
 	}()
 	for _, part := range parts[:len(parts)-1] {
-		nextFD, err := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		next, isSym, err := cur.OpenSubdirNoFollow(part)
 		if err != nil {
-			return err == syscall.ELOOP
-		}
-		var st syscall.Stat_t
-		if statErr := syscall.Fstat(nextFD, &st); statErr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-			_ = syscall.Close(nextFD)
-			return false
+			return isSym
 		}
 		if owned {
-			_ = syscall.Close(curFD)
+			_ = cur.Close()
 		}
-		curFD = nextFD
+		cur = next
 		owned = true
 	}
-	fd, err := syscall.Openat(curFD, parts[len(parts)-1], syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err == syscall.ELOOP
-	}
-	_ = syscall.Close(fd)
-	return false
+	info, err := cur.root.Lstat(parts[len(parts)-1])
+	return err == nil && (info.Mode()&fs.ModeSymlink != 0 || info.Mode()&fs.ModeIrregular != 0)
 }
 
 // Readlink reads the target of the symlink at rel strictly relative to d.fd using
 // component-by-component openat(O_NOFOLLOW) and readlinkat(2), without pathname resolution.
 func (d *Dir) Readlink(rel string) (string, error) {
+	if d == nil || d.fd < 0 {
+		return "", os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return "", err
@@ -330,6 +406,9 @@ func (d *Dir) Readlink(rel string) (string, error) {
 // CreateReportFile creates or truncates rel inside d using handle-relative openat/mkdirat
 // with O_NOFOLLOW at every component and deferred Truncate(0) after verifying IsRegular.
 func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
+	if d == nil || d.fd < 0 {
+		return nil, os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return nil, err

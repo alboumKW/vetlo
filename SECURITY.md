@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest minor version of `vetlo` (`0.1.x`).
+Security fixes are released on the latest minor release line (currently `0.1.x`).
 
 ## Reporting a Vulnerability or Scanner Bypass
 

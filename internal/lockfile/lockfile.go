@@ -71,9 +71,46 @@ func formatSafeFileSourceLabel(trimmed string) (string, bool) {
 	return "file:" + cleaned, true
 }
 
+func formatSafeGoReplaceLabel(trimmed string, hostOnly bool) (string, bool) {
+	if !strings.HasPrefix(trimmed, "replace ") {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[len("replace "):])
+	arrow := strings.Index(rest, "=>")
+	if arrow <= 0 {
+		return "", false
+	}
+	right := strings.Fields(strings.TrimSpace(rest[arrow+2:]))
+	if len(right) < 1 {
+		return "", false
+	}
+	target := right[0]
+	if strings.ContainsAny(target, ":@?#\\") || strings.HasPrefix(target, "/") || strings.HasPrefix(target, ".") {
+		return "", false
+	}
+	segs := strings.Split(target, "/")
+	host := segs[0]
+	if host == "" {
+		return "", false
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil || u.Host == "" || u.User != nil || !strings.EqualFold(u.Host, host) {
+		return "", false
+	}
+	if hostOnly {
+		return u.Host, true
+	}
+	return "replace " + target, true
+}
+
 // SourceHostLabel returns only the host[:port] of a parseable URL, an implicit default
-// registry label, a safe repo-relative file: label, or a fixed "(unparsed source)" sentinel
-// so paths/tokens never leak.
+// registry label, a safe repo-relative file: label, a safe go.mod replace host, or a fixed
+// "(unparsed source)" sentinel so paths/tokens never leak.
 func SourceHostLabel(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if isImplicitDefaultLabel(trimmed) {
@@ -83,6 +120,9 @@ func SourceHostLabel(raw string) string {
 		return "(unparsed source)"
 	}
 	if lbl, ok := formatSafeFileSourceLabel(trimmed); ok {
+		return lbl
+	}
+	if lbl, ok := formatSafeGoReplaceLabel(trimmed, true); ok {
 		return lbl
 	}
 	target := trimmed
@@ -100,7 +140,7 @@ func SourceHostLabel(raw string) string {
 
 // SourceOriginLabel returns only scheme://host[:port] (dropping userinfo, path, query,
 // and fragment), an implicit default registry label, a safe repo-relative file: label,
-// or "(unparsed source)".
+// a safe go.mod replace module label, or "(unparsed source)".
 func SourceOriginLabel(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if isImplicitDefaultLabel(trimmed) {
@@ -110,6 +150,9 @@ func SourceOriginLabel(raw string) string {
 		return "(unparsed source)"
 	}
 	if lbl, ok := formatSafeFileSourceLabel(trimmed); ok {
+		return lbl
+	}
+	if lbl, ok := formatSafeGoReplaceLabel(trimmed, false); ok {
 		return lbl
 	}
 	prefix := ""
@@ -268,23 +311,26 @@ func deduplicatePackages(pkgs []Package, includeFile bool) []Package {
 			k = p.File + "\x00" + k
 		}
 		if prevIdx, ok := seen[k]; ok {
+			verify := out[prevIdx].VerifyPublicIdentity || p.VerifyPublicIdentity
+			prevInt := out[prevIdx].PrevIntegrity
 			// Preserve CRITICAL same-version swap transitions if another platform comparison
 			// (e.g. exact-case Linux vs case-insensitive Windows) saw a same-version swap
 			// for the exact same head package while an earlier pass saw a version upgrade.
-			prev := &out[prevIdx]
-			if p.MatchedBaseSameVersion && !prev.MatchedBaseSameVersion {
-				*prev = p
-			} else if p.MatchedBaseSameVersion && prev.MatchedBaseSameVersion && p.PrevSourceURL != prev.PrevSourceURL {
+			if p.MatchedBaseSameVersion && !out[prevIdx].MatchedBaseSameVersion {
+				out[prevIdx] = p
+			} else if p.MatchedBaseSameVersion && out[prevIdx].MatchedBaseSameVersion && p.PrevSourceURL != out[prevIdx].PrevSourceURL {
 				// Distinct same-version source transitions: keep both under distinct key.
+				p.VerifyPublicIdentity = verify
 				out = append(out, p)
-			} else if p.PrevSourceURL != "" && prev.PrevSourceURL == "" {
-				*prev = p
-			} else if p.PrevIntegrity != "" && prev.PrevIntegrity == "" {
-				prev.PrevIntegrity = p.PrevIntegrity
+			} else if p.PrevSourceURL != "" && out[prevIdx].PrevSourceURL == "" {
+				out[prevIdx] = p
+			} else if p.PrevIntegrity != "" && out[prevIdx].PrevIntegrity == "" {
+				out[prevIdx].PrevIntegrity = p.PrevIntegrity
 			}
-			if p.VerifyPublicIdentity {
-				prev.VerifyPublicIdentity = true
+			if out[prevIdx].PrevIntegrity == "" && prevInt != "" {
+				out[prevIdx].PrevIntegrity = prevInt
 			}
+			out[prevIdx].VerifyPublicIdentity = verify
 			continue
 		}
 		seen[k] = len(out)
@@ -473,7 +519,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 				}
 			}
 			baseInt := strings.TrimSpace(matchedBase.Integrity)
-			if baseInt != "" && headInt != "" && baseInt != headInt {
+			if baseInt != "" && baseInt != headInt && (headInt != "" || matchedBase.Version == p.Version) {
 				p.PrevIntegrity = baseInt
 				if p.PrevVersion == "" {
 					p.PrevVersion = matchedBase.Version

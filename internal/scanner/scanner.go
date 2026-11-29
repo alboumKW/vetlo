@@ -48,6 +48,9 @@ var securitySensitiveDirNames = map[string]bool{
 	"hooks":         true,
 	"commands":      true,
 	"skills":        true,
+	"instructions":  true,
+	"prompts":       true,
+	"agents":        true,
 }
 
 var unicodeTextExts = map[string]bool{
@@ -188,7 +191,13 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 		return res, fmt.Errorf("nil repository directory handle")
 	}
 
-	res.Findings = append(res.Findings, scanGitHooksDir(safeDir)...)
+	gitHookFindings := scanGitHooksDir(safeDir)
+	for i := range gitHookFindings {
+		if gitHookFindings[i].RuleID == "VLT014" && gitHookFindings[i].CoverageCheck == "" {
+			gitHookFindings[i].CoverageCheck = "static"
+		}
+	}
+	res.Findings = append(res.Findings, gitHookFindings...)
 
 	var jobs []scanJob
 	var walk func(cur *safefs.Dir, prefix string) error
@@ -214,13 +223,19 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				if lockfile.IsUnsupportedLockfile(norm) {
 					res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, norm)
 				}
-				if IsSecurityRelevantSymlink(norm) || lockfile.IsSupportedLockfile(norm) {
+				isLock := lockfile.IsSupportedLockfile(norm)
+				if IsSecurityRelevantSymlink(norm) || isLock {
+					covCheck := "static"
+					if isLock {
+						covCheck = "lockfiles"
+					}
 					res.Findings = append(res.Findings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Title:    "Symlinked or junctioned security-relevant path skipped",
-						Detail:   "vetlo does not follow symlinks or directory junctions; inspect target manually before trusting this repo",
-						File:     norm,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Symlinked or junctioned security-relevant path skipped",
+						Detail:        "vetlo does not follow symlinks or directory junctions; inspect target manually before trusting this repo",
+						File:          norm,
+						CoverageCheck: covCheck,
 					})
 				}
 				continue
@@ -239,13 +254,19 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 					if lockfile.IsUnsupportedLockfile(norm) {
 						res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, norm)
 					}
-					if IsSecurityRelevantSymlink(norm) || lockfile.IsSupportedLockfile(norm) {
+					isLock := lockfile.IsSupportedLockfile(norm)
+					if IsSecurityRelevantSymlink(norm) || isLock {
+						covCheck := "static"
+						if isLock {
+							covCheck = "lockfiles"
+						}
 						res.Findings = append(res.Findings, finding.Finding{
-							RuleID:   "VLT014",
-							Severity: finding.SeverityHigh,
-							Title:    "Symlinked or junctioned security-relevant path skipped",
-							Detail:   "vetlo does not follow symlinks or directory junctions; inspect target manually before trusting this repo",
-							File:     norm,
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Title:         "Symlinked or junctioned security-relevant path skipped",
+							Detail:        "vetlo does not follow symlinks or directory junctions; inspect target manually before trusting this repo",
+							File:          norm,
+							CoverageCheck: covCheck,
 						})
 					}
 					continue
@@ -267,12 +288,17 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			}
 
 			if ent.Err != nil {
+				covCheck := "static"
+				if lockfile.IsSupportedLockfile(norm) {
+					covCheck = "lockfiles"
+				}
 				res.Findings = append(res.Findings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Uninspectable path skipped (fail-closed)",
-					Detail:   fmt.Sprintf("inspect failed: %v", ent.Err),
-					File:     norm,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Uninspectable path skipped (fail-closed)",
+					Detail:        fmt.Sprintf("inspect failed: %v", ent.Err),
+					File:          norm,
+					CoverageCheck: covCheck,
 				})
 				continue
 			}
@@ -285,12 +311,17 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 
 			if ent.Kind != safefs.EntryRegular {
 				if isLock || isSec {
+					covCheck := "static"
+					if isLock {
+						covCheck = "lockfiles"
+					}
 					res.Findings = append(res.Findings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Title:    "Non-regular security-relevant file skipped",
-						Detail:   fmt.Sprintf("file mode %s is not a regular file", ent.Mode),
-						File:     norm,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Non-regular security-relevant file skipped",
+						Detail:        fmt.Sprintf("file mode %s is not a regular file", ent.Mode),
+						File:          norm,
+						CoverageCheck: covCheck,
 					})
 				}
 				continue
@@ -302,12 +333,17 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			}
 			if ent.Size > limit {
 				if isLock || isSec {
+					covCheck := "static"
+					if isLock {
+						covCheck = "lockfiles"
+					}
 					res.Findings = append(res.Findings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Title:    "Security-relevant file exceeds safety scan size limit",
-						Detail:   fmt.Sprintf("file size %d bytes exceeds limit of %d bytes", ent.Size, limit),
-						File:     norm,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Security-relevant file exceeds safety scan size limit",
+						Detail:        fmt.Sprintf("file size %d bytes exceeds limit of %d bytes", ent.Size, limit),
+						File:          norm,
+						CoverageCheck: covCheck,
 					})
 				}
 				continue
@@ -358,26 +394,35 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				data, err := readRegularFileFromRoot(safeDir, filepath.FromSlash(job.relPath), job.maxBytes)
 				if err != nil {
 					if job.isLockfile || IsSecurityRelevant(job.relPath) {
+						covCheck := "static"
+						if job.isLockfile {
+							covCheck = "lockfiles"
+						}
 						localFindings = append(localFindings, finding.Finding{
-							RuleID:   "VLT014",
-							Severity: finding.SeverityHigh,
-							Title:    "Security-relevant file could not be read safely",
-							Detail:   err.Error(),
-							File:     job.relPath,
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Title:         "Security-relevant file could not be read safely",
+							Detail:        err.Error(),
+							File:          job.relPath,
+							CoverageCheck: covCheck,
 						})
 					}
 					continue
 				}
 				if job.isLockfile {
 					localLocks = append(localLocks, job.relPath)
+					if ufs := scanHiddenUnicode(job.relPath, data); len(ufs) > 0 {
+						localFindings = append(localFindings, ufs...)
+					}
 					pkgs, err := lockfile.Parse(job.relPath, data)
 					if err != nil {
 						localFindings = append(localFindings, finding.Finding{
-							RuleID:   "VLT014",
-							Severity: finding.SeverityHigh,
-							Title:    "Lockfile could not be parsed",
-							Detail:   err.Error(),
-							File:     job.relPath,
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Title:         "Lockfile could not be parsed",
+							Detail:        err.Error(),
+							File:          job.relPath,
+							CoverageCheck: "lockfiles",
 						})
 						continue
 					}
@@ -506,6 +551,12 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 		out = append(out, scanHiddenUnicode(norm, data)...)
 	}
 
+	for i := range out {
+		if out[i].RuleID == "VLT014" && out[i].CoverageCheck == "" {
+			out[i].CoverageCheck = "static"
+		}
+	}
+
 	return out
 }
 
@@ -558,16 +609,25 @@ func isHuskyHookPath(lower, base string) bool {
 	return true
 }
 
+var agentRulesDirs = []string{
+	".cursor/rules/",
+	".clinerules/",
+	".windsurf/rules/",
+	".roo/rules/",
+	".github/instructions/",
+	".github/prompts/",
+	".claude/commands/",
+	".claude/skills/",
+	".claude/agents/",
+}
+
 func isAgentRulesPath(lower string) bool {
-	return strings.HasPrefix(lower, ".cursor/rules/") ||
-		strings.HasPrefix(lower, ".clinerules/") ||
-		strings.HasPrefix(lower, ".windsurf/rules/") ||
-		strings.HasPrefix(lower, ".roo/rules/") ||
-		strings.HasPrefix(lower, ".github/instructions/") ||
-		strings.HasPrefix(lower, ".github/prompts/") ||
-		strings.HasPrefix(lower, ".claude/commands/") ||
-		strings.HasPrefix(lower, ".claude/skills/") ||
-		strings.HasPrefix(lower, ".claude/agents/")
+	for _, dir := range agentRulesDirs {
+		if strings.HasPrefix(lower, dir) || strings.Contains(lower, "/"+dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldReadFile(norm string) bool {

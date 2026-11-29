@@ -17,20 +17,36 @@ inputs:
     description: "Head git ref for diff mode (defaults to HEAD)"
     required: false
     default: "HEAD"
+  target:
+    description: "Target directory path for check mode (defaults to '.')"
+    required: false
+    default: "."
   min-age:
     description: "Minimum package release age / cooldown (e.g. 7d, 48h, 0; defaults to base .vetlo.json or 7d)"
     required: false
     default: ""
   fail-on:
-    description: "Fail workflow at or above severity (critical, high, medium, low, none; defaults to base .vetlo.json or high)"
+    description: "Fail workflow at or above severity (critical, high, medium, low, info, none; defaults to base .vetlo.json or high)"
     required: false
     default: ""
   min-severity:
-    description: "Minimum severity to include in reports (critical, high, medium, low)"
+    description: "Minimum severity to include in reports (critical, high, medium, low, info)"
     required: false
     default: "low"
   offline:
     description: "Skip network checks (registry cooldown and OSV)"
+    required: false
+    default: "false"
+  skip-osv:
+    description: "Skip OSV malware and vulnerability checks"
+    required: false
+    default: "false"
+  config:
+    description: "Optional path to an explicit policy config JSON file"
+    required: false
+    default: ""
+  skip-installed-deps:
+    description: "Skip node_modules, .venv, venv, __pycache__, and target in check mode only"
     required: false
     default: "false"
   sarif-file:
@@ -49,9 +65,24 @@ runs:
 
     - name: Build vetlo
       shell: bash
+      env:
+        ACTION_REF: ${{ github.action_ref }}
       run: |
-        cd "${{ github.action_path }}"
-        go build -o "${{ runner.temp }}/vetlo" ./cmd/vetlo
+        set -euo pipefail
+        EXT=""
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then
+          EXT=".exe"
+        fi
+        VETLO_VERSION="dev"
+        if [[ "${ACTION_REF:-}" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+          if [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VETLO_VERSION="${ACTION_REF#v}"
+          else
+            VETLO_VERSION="$ACTION_REF"
+          fi
+        fi
+        cd "$GITHUB_ACTION_PATH"
+        go build -trimpath -ldflags "-s -w -X main.version=${VETLO_VERSION}" -o "${RUNNER_TEMP}/vetlo${EXT}" ./cmd/vetlo
 
     - name: Run vetlo
       shell: bash
@@ -59,14 +90,19 @@ runs:
         VETLO_MODE: ${{ inputs.mode }}
         VETLO_BASE: ${{ inputs.base-ref }}
         VETLO_HEAD: ${{ inputs.head-ref }}
+        VETLO_TARGET: ${{ inputs.target }}
         VETLO_MIN_AGE: ${{ inputs.min-age }}
         VETLO_FAIL_ON: ${{ inputs.fail-on }}
         VETLO_MIN_SEV: ${{ inputs.min-severity }}
         VETLO_OFFLINE: ${{ inputs.offline }}
+        VETLO_SKIP_OSV: ${{ inputs.skip-osv }}
+        VETLO_CONFIG: ${{ inputs.config }}
+        VETLO_SKIP_INSTALLED_DEPS: ${{ inputs.skip-installed-deps }}
         VETLO_SARIF: ${{ inputs.sarif-file }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PUSH_BEFORE_SHA: ${{ github.event.before }}
       run: |
+        set -euo pipefail
         case "$VETLO_MODE" in
           diff|check) ;;
           *)
@@ -75,8 +111,38 @@ runs:
             ;;
         esac
 
-        BIN="${{ runner.temp }}/vetlo"
-        SUMMARY_MD="$(mktemp "${{ runner.temp }}/vetlo-summary-XXXXXX")"
+        validate_bool() {
+          local name="$1"
+          local val="$2"
+          case "$val" in
+            true|false) ;;
+            *)
+              echo "::error::Invalid boolean value '$val' for input '$name' (must be 'true' or 'false')"
+              exit 2
+              ;;
+          esac
+        }
+        validate_bool "offline" "$VETLO_OFFLINE"
+        validate_bool "skip-osv" "$VETLO_SKIP_OSV"
+        validate_bool "skip-installed-deps" "$VETLO_SKIP_INSTALLED_DEPS"
+
+        if [ "$VETLO_MODE" = "diff" ]; then
+          if [ "$VETLO_SKIP_INSTALLED_DEPS" = "true" ]; then
+            echo "::error::Input 'skip-installed-deps' is only valid when mode is 'check'"
+            exit 2
+          fi
+          if [ -n "$VETLO_TARGET" ] && [ "$VETLO_TARGET" != "." ]; then
+            echo "::error::Input 'target' ('$VETLO_TARGET') is only valid when mode is 'check'"
+            exit 2
+          fi
+        fi
+
+        EXT=""
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then
+          EXT=".exe"
+        fi
+        BIN="${RUNNER_TEMP}/vetlo${EXT}"
+        SUMMARY_MD="$(mktemp "${RUNNER_TEMP}/vetlo-summary-XXXXXX")"
         STOP_TOKEN=""
         COMMANDS_STOPPED=0
         cleanup() {
@@ -93,6 +159,9 @@ runs:
           --no-color
           --markdown-out "$SUMMARY_MD"
         )
+        if [ -n "$VETLO_CONFIG" ]; then
+          COMMON_ARGS+=(--config "$VETLO_CONFIG")
+        fi
         if [ -n "$VETLO_MIN_AGE" ]; then
           COMMON_ARGS+=(--min-age "$VETLO_MIN_AGE")
         fi
@@ -102,8 +171,17 @@ runs:
         if [ "$VETLO_OFFLINE" = "true" ]; then
           COMMON_ARGS+=(--offline)
         fi
+        if [ "$VETLO_SKIP_OSV" = "true" ]; then
+          COMMON_ARGS+=(--skip-osv)
+        fi
         if [ -n "$VETLO_SARIF" ]; then
           COMMON_ARGS+=(--sarif-out "$VETLO_SARIF")
+        fi
+
+        export GIT_TERMINAL_PROMPT=0
+        if [ "$VETLO_OFFLINE" = "true" ]; then
+          export GIT_NO_LAZY_FETCH=1
+          export GIT_ALLOW_PROTOCOL=""
         fi
 
         RUN_MODE="$VETLO_MODE"
@@ -115,9 +193,13 @@ runs:
           elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             # Compare exact before and after trees on push events so non-fast-forward
             # pushes do not fall back to an older merge-base. If a force-push rewrote
-            # history and the old tip is absent locally, try fetching it; fail closed
-            # if a nonzero baseline cannot be recovered.
+            # history and the old tip is absent locally, try fetching it only when
+            # online; fail closed if a nonzero baseline cannot be recovered.
             if ! git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              if [ "$VETLO_OFFLINE" = "true" ]; then
+                echo "::error::Base commit ${PUSH_BEFORE_SHA} is unavailable locally in offline mode; fetch full history before running offline diff"
+                exit 2
+              fi
               git fetch --no-tags --depth=1 origin "$PUSH_BEFORE_SHA" 2>/dev/null || true
             fi
             if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
@@ -140,7 +222,10 @@ runs:
             fi
           fi
         else
-          TARGET="."
+          TARGET="${VETLO_TARGET:-.}"
+          if [ "$VETLO_SKIP_INSTALLED_DEPS" = "true" ]; then
+            COMMON_ARGS+=(--skip-installed-deps)
+          fi
         fi
 
         STOP_TOKEN="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"

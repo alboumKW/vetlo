@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"path"
 	"regexp"
 	"strings"
 )
@@ -87,15 +86,34 @@ func parseNPMLock(relPath string, data []byte) ([]Package, error) {
 		return nil, fmt.Errorf("parse %s: %w", relPath, err)
 	}
 
+	hasLockfileVersion := false
+	var lockfileVersion float64
+	for k := range top {
+		if strings.EqualFold(k, "lockfileVersion") && k != "lockfileVersion" {
+			return nil, fmt.Errorf("parse %s: unexpected case-variant JSON key %q (fail-closed)", relPath, k)
+		}
+	}
+	if rawLV, ok := top["lockfileVersion"]; ok && len(bytes.TrimSpace(rawLV)) > 0 && string(bytes.TrimSpace(rawLV)) != "null" {
+		if err := json.Unmarshal(bytes.TrimSpace(rawLV), &lockfileVersion); err != nil {
+			return nil, fmt.Errorf("parse %s: field \"lockfileVersion\" must be a JSON number (fail-closed)", relPath)
+		}
+		hasLockfileVersion = true
+	}
+
 	var pkgs []Package
 	var parsedPackages bool
 
-	if rawPkgs, hasPkgs := top["packages"]; hasPkgs && len(bytes.TrimSpace(rawPkgs)) > 0 && string(bytes.TrimSpace(rawPkgs)) != "null" {
+	rawPkgs, hasPkgs := top["packages"]
+	hasPkgsVal := hasPkgs && len(bytes.TrimSpace(rawPkgs)) > 0 && string(bytes.TrimSpace(rawPkgs)) != "null"
+	if hasLockfileVersion && lockfileVersion < 2 && hasPkgsVal {
+		return nil, fmt.Errorf("parse %s: lockfileVersion %v must not contain packages section (fail-closed)", relPath, lockfileVersion)
+	}
+
+	if hasPkgsVal {
 		pkgMap, err := decodeStrictJSONObject(rawPkgs, nil)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s packages: %w", relPath, err)
 		}
-		parsedPackages = true
 
 		// First pass: validate keys, reject backslashes (Windows path evasion), and collect
 		// legitimate workspace target paths referenced by `link: true` entries.
@@ -127,6 +145,7 @@ func parseNPMLock(relPath string, data []byte) ([]Package, error) {
 				}
 			}
 		}
+		parsedPackages = len(parsedEntries) > 0
 
 		for key, entryMap := range parsedEntries {
 			link, _ := decodeStrictJSONBool(entryMap["link"], "link")
@@ -190,8 +209,8 @@ func parseNPMLock(relPath string, data []byte) ([]Package, error) {
 				src = ver
 			}
 			// With no URL to compare against, npm fetches <name>@<version> itself.
-			if src == "" && !npmRegistryNameRE.MatchString(name) {
-				return nil, fmt.Errorf("parse %s: package %q has no resolved URL and %q is not a valid npm package name (fail-closed)", relPath, key, name)
+			if src == "" && (!npmRegistryNameRE.MatchString(name) || !npmRegistryVersionRE.MatchString(ver)) {
+				return nil, fmt.Errorf("parse %s: package %q has no resolved URL and %s@%s is not a valid npm package name/version (fail-closed)", relPath, key, name, ver)
 			}
 			nonStd, mismatch := inspectNPMSource(name, ver, src)
 			if isNPMDirectSpec(ver) {
@@ -243,6 +262,13 @@ func parseNPMLock(relPath string, data []byte) ([]Package, error) {
 					if err != nil {
 						return fmt.Errorf("parse %s dependency %q: %w", relPath, name, err)
 					}
+					lowerVer := strings.ToLower(strings.TrimSpace(ver))
+					verBase := lowerVer
+					if q := strings.IndexAny(verBase, "?#"); q >= 0 {
+						verBase = verBase[:q]
+					}
+					isLocalFileDir := strings.HasPrefix(lowerVer, "file:") && resolved == "" &&
+						!strings.HasSuffix(verBase, ".tgz") && !strings.HasSuffix(verBase, ".tar.gz")
 					if ver == "" && resolved != "" {
 						pkgs = append(pkgs, Package{
 							Ecosystem:         EcosystemNPM,
@@ -254,7 +280,7 @@ func parseNPMLock(relPath string, data []byte) ([]Package, error) {
 							File:              relPath,
 							NonStandardSource: true,
 						})
-					} else if ver != "" && !strings.HasPrefix(ver, "file:") {
+					} else if ver != "" && !isLocalFileDir {
 						pkgName := name
 						pkgVer := ver
 						if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ver)), "npm:") {
@@ -269,8 +295,8 @@ func parseNPMLock(relPath string, data []byte) ([]Package, error) {
 						if src == "" && isNPMDirectSpec(pkgVer) {
 							src = pkgVer
 						}
-						if src == "" && !npmRegistryNameRE.MatchString(pkgName) {
-							return fmt.Errorf("parse %s: dependency %q has no resolved URL and is not a valid npm package name (fail-closed)", relPath, pkgName)
+						if src == "" && (!npmRegistryNameRE.MatchString(pkgName) || !npmRegistryVersionRE.MatchString(pkgVer)) {
+							return fmt.Errorf("parse %s: dependency %q has no resolved URL and %s@%s is not a valid npm package name/version (fail-closed)", relPath, name, pkgName, pkgVer)
 						}
 						nonStd, mismatch := inspectNPMSource(pkgName, pkgVer, src)
 						if isNPMDirectSpec(pkgVer) {
@@ -344,9 +370,12 @@ func isNPMDirectSpec(ver string) bool {
 		strings.HasPrefix(lower, "//") ||
 		strings.HasPrefix(lower, "git+") ||
 		strings.HasPrefix(lower, "git://") ||
+		strings.HasPrefix(lower, "ssh://") ||
 		strings.HasPrefix(lower, "github:") ||
 		strings.HasPrefix(lower, "gitlab:") ||
-		strings.HasPrefix(lower, "bitbucket:")
+		strings.HasPrefix(lower, "bitbucket:") ||
+		strings.HasPrefix(lower, "gist:") ||
+		strings.HasPrefix(lower, "file:")
 }
 
 // parseNPMAliasSpec parses npm v1 alias specs such as "npm:semver@7.7.3" or
@@ -388,7 +417,7 @@ func inspectNPMSource(name, version, resolved string) (bool, bool) {
 		}
 		return false, false
 	case "npm.jsr.io":
-		if !matchesJSRTarballPath(u.Path, name, version) {
+		if !matchesJSRTarballPath(u, name, version) {
 			return true, true
 		}
 		return false, false
@@ -423,16 +452,28 @@ func matchesNPMTarballPath(urlPath, name, version string) bool {
 	return urlPath == "/"+name+"/-/"+unscoped+"-"+version+".tgz"
 }
 
-func matchesJSRTarballPath(urlPath, name, version string) bool {
-	unescaped, err := url.PathUnescape(urlPath)
-	if err != nil {
-		unescaped = urlPath
-	}
-	if !strings.Contains(strings.ToLower(unescaped), "/"+strings.ToLower(name)+"/") {
+func matchesJSRTarballPath(u *url.URL, name, version string) bool {
+	if u == nil || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	base := path.Base(unescaped)
-	return strings.EqualFold(base, version+".tgz")
+	esc := strings.ToLower(u.EscapedPath())
+	if strings.Contains(esc, "//") || strings.Contains(esc, "%2e") || strings.Contains(esc, "%2f") || strings.Contains(esc, `\`) || strings.Contains(esc, "%5c") {
+		return false
+	}
+	if !strings.HasPrefix(name, "@jsr/") || !npmRegistryNameRE.MatchString(name) || !npmRegistryVersionRE.MatchString(version) {
+		return false
+	}
+	segs := strings.Split(u.Path, "/")
+	if len(segs) != 6 || segs[0] != "" || segs[1] != "~" || segs[2] == "" || segs[3] != "@jsr" {
+		return false
+	}
+	for i := 0; i < len(segs[2]); i++ {
+		if segs[2][i] < '0' || segs[2][i] > '9' {
+			return false
+		}
+	}
+	unscoped := strings.TrimPrefix(name, "@jsr/")
+	return segs[4] == unscoped && segs[5] == version+".tgz"
 }
 
 var allowedPNPMPackageChildKeys = map[string]bool{
@@ -511,6 +552,8 @@ func parsePNPMLock(relPath string, data []byte) ([]Package, error) {
 	currentRes := map[string]string{}
 	currentVersionChild := ""
 	currentHasVersionChild := false
+	currentNameChild := ""
+	currentHasNameChild := false
 	var shapeErr error
 
 	finalizeCurrent := func() {
@@ -520,7 +563,7 @@ func parsePNPMLock(relPath string, data []byte) ([]Package, error) {
 		if currentPkgIdx >= 0 {
 			docPkgKeys[docPkgs[currentPkgIdx].Key()] = true
 			if shapeErr == nil {
-				if err := checkPNPMRegistryShape(currentKey, docPkgs[currentPkgIdx].Name, docPkgs[currentPkgIdx].Version, currentIsLocalKey, currentRes, currentVersionChild, currentHasVersionChild); err != nil {
+				if err := checkPNPMRegistryShape(currentKey, docPkgs[currentPkgIdx].Name, docPkgs[currentPkgIdx].Version, currentIsLocalKey, currentRes, currentVersionChild, currentHasVersionChild, currentNameChild, currentHasNameChild); err != nil {
 					shapeErr = fmt.Errorf("parse %s: %w", relPath, err)
 				}
 			}
@@ -543,6 +586,8 @@ func parsePNPMLock(relPath string, data []byte) ([]Package, error) {
 		currentRes = map[string]string{}
 		currentVersionChild = ""
 		currentHasVersionChild = false
+		currentNameChild = ""
+		currentHasNameChild = false
 	}
 
 	flushDoc := func() {
@@ -589,6 +634,9 @@ func parsePNPMLock(relPath string, data []byte) ([]Package, error) {
 					}
 				}
 				joined := "{" + strings.Join(resFlowParts, " ") + "}"
+				if hasYAMLTag(joined) || hasYAMLAnchorOrAlias(joined) {
+					return nil, fmt.Errorf("parse %s: unsupported YAML syntax inside multi-line resolution (fail-closed)", relPath)
+				}
 				if err := validateYAMLValueNode(joined); err != nil {
 					return nil, fmt.Errorf("parse %s: %w", relPath, err)
 				}
@@ -906,6 +954,20 @@ func parsePNPMLock(relPath string, data []byte) ([]Package, error) {
 				}
 				currentHasVersionChild = true
 				currentVersionChild = unquoteYAMLKey(v)
+				if currentVersionChild == "" {
+					return nil, fmt.Errorf("parse %s: duplicate, empty or escaped version for %s (fail-closed)", relPath, docPkgs[currentPkgIdx].Name)
+				}
+			}
+			if k == "name" {
+				v := trimYAMLSpace(valPart)
+				if currentHasNameChild || v == "" || hasQuotedEscape(v) {
+					return nil, fmt.Errorf("parse %s: duplicate, empty or escaped name for %s (fail-closed)", relPath, docPkgs[currentPkgIdx].Name)
+				}
+				currentHasNameChild = true
+				currentNameChild = unquoteYAMLKey(v)
+				if currentNameChild == "" {
+					return nil, fmt.Errorf("parse %s: duplicate, empty or escaped name for %s (fail-closed)", relPath, docPkgs[currentPkgIdx].Name)
+				}
 			}
 			if k == "resolution" {
 				if currentHasResolution {
@@ -1172,12 +1234,41 @@ func applyPNPMResolutionField(pkg *Package, key, valRaw string) (hasRemote bool,
 			pkg.Integrity = val
 		}
 		return false, false, nil
-	case "registry", "path", "id":
+	case "registry":
+		if val == "" {
+			return false, false, fmt.Errorf("empty resolution.registry is not supported (fail-closed)")
+		}
+		pkg.DeclaredSource = val
+		if !isCanonicalDefaultNPMRegistry(val) {
+			if pkg.SourceURL == "" || !pkg.NonStandardSource {
+				pkg.SourceURL = val
+			}
+			pkg.NonStandardSource = true
+			return true, false, nil
+		}
+		return false, false, nil
+	case "path", "id":
 		// Allowed canonical resolution metadata fields.
 	default:
 		return false, false, fmt.Errorf("unexpected resolution field %q (fail-closed)", key)
 	}
 	return false, false, nil
+}
+
+func isCanonicalDefaultNPMRegistry(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "registry.npmjs.org" && host != "registry.yarnpkg.com" {
+		return false
+	}
+	esc := strings.ToLower(u.EscapedPath())
+	return (u.Path == "" || u.Path == "/") && (esc == "" || esc == "/")
 }
 
 // validateCanonicalPNPMYAMLLine enforces total line-level structural invariants on
@@ -1372,7 +1463,7 @@ func parsePNPMLockJSON(relPath string, data []byte) ([]Package, error) {
 				File:      relPath,
 			}
 			seenPkgKeys[pkg.Key()] = true
-			entry, err := decodeStrictJSONObject(raw, map[string]bool{"resolution": true, "version": true})
+			entry, err := decodeStrictJSONObject(raw, map[string]bool{"resolution": true, "version": true, "name": true})
 			if err != nil {
 				return nil, fmt.Errorf("parse JSON %s package %q: %w", relPath, key, err)
 			}
@@ -1422,7 +1513,19 @@ func parsePNPMLockJSON(relPath string, data []byte) ([]Package, error) {
 			if err != nil {
 				return nil, fmt.Errorf("parse JSON %s package %q: %w", relPath, key, err)
 			}
-			if err := checkPNPMRegistryShape(key, name, ver, isLocal, resSeen, verChild, hasVer); err != nil {
+			if hasVer && (verChild == "" || hasQuotedEscape(string(bytes.TrimSpace(verRaw)))) {
+				return nil, fmt.Errorf("parse JSON %s package %q: empty or escaped version (fail-closed)", relPath, key)
+			}
+			nameRaw, hasName := entry["name"]
+			hasName = hasName && string(bytes.TrimSpace(nameRaw)) != "null"
+			nameChild, err := decodeStrictJSONString(nameRaw, "name")
+			if err != nil {
+				return nil, fmt.Errorf("parse JSON %s package %q: %w", relPath, key, err)
+			}
+			if hasName && (nameChild == "" || hasQuotedEscape(string(bytes.TrimSpace(nameRaw)))) {
+				return nil, fmt.Errorf("parse JSON %s package %q: empty or escaped name (fail-closed)", relPath, key)
+			}
+			if err := checkPNPMRegistryShape(key, name, ver, isLocal, resSeen, verChild, hasVer, nameChild, hasName); err != nil {
 				return nil, fmt.Errorf("parse JSON %s: %w", relPath, err)
 			}
 			if normalizePNPMDirectTarballAlias(&pkg, resSeen, verChild, hasVer) {
@@ -1444,7 +1547,7 @@ func parsePNPMLockJSON(relPath string, data []byte) ([]Package, error) {
 			if key == "" {
 				return nil, fmt.Errorf("parse JSON %s: empty snapshot key is not supported (fail-closed)", relPath)
 			}
-			entry, err := decodeStrictJSONObject(raw, map[string]bool{"resolution": true, "version": true})
+			entry, err := decodeStrictJSONObject(raw, map[string]bool{"resolution": true, "version": true, "name": true})
 			if err != nil {
 				return nil, fmt.Errorf("parse JSON %s snapshot %q: %w", relPath, key, err)
 			}
@@ -1558,7 +1661,7 @@ func normalizePNPMDirectTarballAlias(pkg *Package, res map[string]string, versio
 // tarball nor type git/directory. pnpm then builds the registry tarball URL itself:
 // pnpm 10.34 and 11 take the version from a `version:` child, and pnpm 12 pastes the key's
 // version text into the URL, so `../` segments select any other package's tarball.
-func checkPNPMRegistryShape(key, name, keyVersion string, isLocal bool, res map[string]string, versionChild string, hasVersionChild bool) error {
+func checkPNPMRegistryShape(key, name, keyVersion string, isLocal bool, res map[string]string, versionChild string, hasVersionChild bool, nameChild string, hasNameChild bool) error {
 	if res["tarball"] != "" || res["type"] == "git" || res["type"] == "directory" {
 		return nil
 	}
@@ -1576,6 +1679,9 @@ func checkPNPMRegistryShape(key, name, keyVersion string, isLocal bool, res map[
 	}
 	if hasVersionChild && versionChild != keyVersion {
 		return fmt.Errorf("version %q of %q differs from its key and no tarball or git/directory resolution pins the source (fail-closed)", versionChild, key)
+	}
+	if hasNameChild && nameChild != name {
+		return fmt.Errorf("name %q of %q differs from its key and no tarball or git/directory resolution pins the source (fail-closed)", nameChild, key)
 	}
 	return nil
 }
@@ -1609,61 +1715,115 @@ func splitYAMLMapping(s string) (string, string, bool) {
 	return "", "", false
 }
 
-// hasYAMLTag detects YAML tags such as `!!str`, `!!map`, `!custom` outside quotes.
-func hasYAMLTag(s string) bool {
-	var quote byte
-	escaped := false
+// scanYAMLNodeIndicators detects YAML tags (`!custom`, `!!str`, `!`) and anchors/aliases
+// (`&anchor`, `*alias`) ONLY when preceded by a YAML node-start position (start of line,
+// block indicator `-`/`?`/`:` + space, mapping `:` + space or after quoted key, or flow
+// `{`/`[`/`,` + optional whitespace). Mid-scalar occurrences such as unquoted `deprecated:`
+// strings containing `&&`, `**bold**`, or `!=` are not flagged.
+func scanYAMLNodeIndicators(s string) (hasTag bool, hasAnchorOrAlias bool) {
+	atNodeStart := true
+	justClosedQuote := false
+	flowDepth := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' && quote == '"' {
-				escaped = true
-			} else if c == quote {
-				quote = 0
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if atNodeStart {
+			if flowDepth == 0 && (c == '-' || c == '?' || c == ':') && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+				justClosedQuote = false
+				continue
+			}
+			if c == '!' {
+				hasTag = true
+				for i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != ',' && s[i+1] != '}' && s[i+1] != ']' {
+					i++
+				}
+				justClosedQuote = false
+				continue
+			}
+			if c == '&' {
+				if i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != ',' && s[i+1] != '}' && s[i+1] != ']' {
+					hasAnchorOrAlias = true
+					for i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != ',' && s[i+1] != '}' && s[i+1] != ']' {
+						i++
+					}
+					justClosedQuote = false
+					continue
+				}
+			}
+			if c == '*' {
+				if i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != ',' && s[i+1] != '}' && s[i+1] != ']' {
+					hasAnchorOrAlias = true
+				}
+				atNodeStart = false
+				justClosedQuote = false
+				continue
+			}
+			if c == '\'' || c == '"' {
+				end, ok := consumeYAMLQuoted(s, i)
+				if !ok {
+					return hasTag, hasAnchorOrAlias
+				}
+				i = end
+				atNodeStart = false
+				justClosedQuote = true
+				continue
+			}
+			if c == '{' || c == '[' {
+				flowDepth++
+				atNodeStart = true
+				justClosedQuote = false
+				continue
+			}
+			atNodeStart = false
+			justClosedQuote = false
+			if c == '}' || c == ']' {
+				if flowDepth > 0 {
+					flowDepth--
+				}
+			} else if c == ',' && flowDepth > 0 {
+				atNodeStart = true
+			} else if c == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+				atNodeStart = true
 			}
 			continue
 		}
-		if c == '\'' || c == '"' {
-			quote = c
+
+		if c == ':' && (justClosedQuote || i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+			atNodeStart = true
+			justClosedQuote = false
 			continue
 		}
-		if c == '!' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '{' || s[i-1] == ',' || s[i-1] == '[') {
-			return true
+		justClosedQuote = false
+		if flowDepth > 0 {
+			switch c {
+			case '{', '[':
+				flowDepth++
+				atNodeStart = true
+			case '}', ']':
+				flowDepth--
+				atNodeStart = false
+			case ',':
+				atNodeStart = true
+			}
 		}
 	}
-	return false
+	return hasTag, hasAnchorOrAlias
 }
 
-// hasYAMLAnchorOrAlias detects any YAML anchor (`&...`) or alias (`*...`) outside quotes,
-// including non-alphanumeric anchor names like `*.r` while still allowing `workspace:*`.
+// hasYAMLTag detects YAML tags such as `!!str`, `!!map`, `!custom` at YAML node-start positions.
+func hasYAMLTag(s string) bool {
+	tag, _ := scanYAMLNodeIndicators(s)
+	return tag
+}
+
+// hasYAMLAnchorOrAlias detects any YAML anchor (`&...`) or alias (`*...`) at YAML node-start
+// positions, including non-alphanumeric anchor names like `*.r` while allowing `workspace:*`
+// and unquoted scalars containing `&&` or `**bold**`.
 func hasYAMLAnchorOrAlias(s string) bool {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' && quote == '"' {
-				escaped = true
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '\'' || c == '"' {
-			quote = c
-			continue
-		}
-		if (c == '&' || c == '*') &&
-			(i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '{' || s[i-1] == ',' || s[i-1] == '[') &&
-			i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != ',' && s[i+1] != '}' && s[i+1] != ']' {
-			return true
-		}
-	}
-	return false
+	_, anchorOrAlias := scanYAMLNodeIndicators(s)
+	return anchorOrAlias
 }
 
 func hasQuotedEscape(s string) bool {

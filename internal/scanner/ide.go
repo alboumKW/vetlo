@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -33,10 +34,24 @@ var riskyVSCodeSettingKeys = []string{
 	"python.defaultInterpreterPath",
 	"python.pythonPath",
 	"eslint.nodePath",
+	"eslint.runtime",
+	"prettier.prettierPath",
+	"typescript.tsdk",
 	"terminal.integrated.shell.windows",
 	"terminal.integrated.shell.linux",
 	"terminal.integrated.shell.osx",
+	"terminal.integrated.profiles.linux",
+	"terminal.integrated.profiles.osx",
+	"terminal.integrated.profiles.windows",
+	"terminal.integrated.automationProfile.linux",
+	"terminal.integrated.automationProfile.osx",
+	"terminal.integrated.automationProfile.windows",
+	"terminal.integrated.env.linux",
+	"terminal.integrated.env.osx",
+	"terminal.integrated.env.windows",
 	"go.goroot",
+	"go.alternateTools",
+	"rust-analyzer.server.path",
 }
 
 func scanVSCodeTasks(relPath string, data []byte) []finding.Finding {
@@ -73,7 +88,7 @@ func folderOpenTaskFindings(relPath string, doc any) []finding.Finding {
 	var seedLabels []string
 	seedSeen := map[string]bool{}
 	for _, x := range autoTasks {
-		for _, lbl := range extractDependsOnLabels(x["dependsOn"]) {
+		for _, lbl := range extractTaskDependsOnLabels(x) {
 			if !seedSeen[lbl] {
 				seedSeen[lbl] = true
 				seedLabels = append(seedLabels, lbl)
@@ -113,7 +128,7 @@ func folderOpenTaskFindings(relPath string, doc any) []finding.Finding {
 			approvalCmd = buildVSCodeTaskApprovalCommand(x)
 		}
 		taskJSON, _ := json.Marshal(x)
-		depDigest := resolveVSCodeDependsOnDigest(x["dependsOn"], sccDigestByLabel)
+		depDigest := resolveVSCodeDependsOnDigest(extractTaskDependsOnLabels(x), sccDigestByLabel)
 		fp := "vscode-task=" + sha256Hex(string(taskJSON)+"|"+inheritedDigest+"|"+depDigest)
 		out = append(out, finding.Finding{
 			RuleID:      "VLT006",
@@ -240,6 +255,29 @@ func indexVSCodeTasksFromList(tasks []map[string]any) map[string][]map[string]an
 	return byLabel
 }
 
+func extractTaskDependsOnLabels(task map[string]any) []string {
+	if task == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(v any) {
+		for _, lbl := range extractDependsOnLabels(v) {
+			if !seen[lbl] {
+				seen[lbl] = true
+				out = append(out, lbl)
+			}
+		}
+	}
+	add(task["dependsOn"])
+	for _, osKey := range []string{"windows", "linux", "osx"} {
+		if osBlock, ok := task[osKey].(map[string]any); ok {
+			add(osBlock["dependsOn"])
+		}
+	}
+	return out
+}
+
 func extractDependsOnLabels(v any) []string {
 	switch x := v.(type) {
 	case string:
@@ -277,7 +315,7 @@ func computeVSCodeTaskSCCDigests(byLabel map[string][]map[string]any, seedLabels
 		ownDigest[lbl] = sha256Hex(string(b))
 		seen := map[string]bool{}
 		for _, m := range matches {
-			for _, next := range extractDependsOnLabels(m["dependsOn"]) {
+			for _, next := range extractTaskDependsOnLabels(m) {
 				if !seen[next] {
 					seen[next] = true
 					adj[lbl] = append(adj[lbl], next)
@@ -379,15 +417,15 @@ func computeVSCodeTaskSCCDigests(byLabel map[string][]map[string]any, seedLabels
 	return sccDigest
 }
 
-func resolveVSCodeDependsOnDigest(depVal any, sccDigest map[string]string) string {
-	initial := extractDependsOnLabels(depVal)
+func resolveVSCodeDependsOnDigest(initial []string, sccDigest map[string]string) string {
 	if len(initial) == 0 {
 		return ""
 	}
-	sort.Strings(initial)
-	parts := make([]string, 0, len(initial))
+	sorted := append([]string(nil), initial...)
+	sort.Strings(sorted)
+	parts := make([]string, 0, len(sorted))
 	seen := map[string]bool{}
-	for _, lbl := range initial {
+	for _, lbl := range sorted {
 		if seen[lbl] {
 			continue
 		}
@@ -424,6 +462,121 @@ func formatAnyCommand(v any) string {
 	}
 }
 
+func hasNonEmptyMapEntry(m map[string]any) bool {
+	for _, v := range m {
+		if v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok && !hasNonEmptyMapEntry(sub) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func collectVSCodeProfileSummary(prof map[string]any, depth int, paths *[]string, seenPath map[string]bool, envKeys *[]string, seenEnv map[string]bool) {
+	if prof == nil || depth > 4 {
+		return
+	}
+	addPath := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		safe := redactCommandSecrets(p)
+		if !seenPath[safe] {
+			seenPath[safe] = true
+			*paths = append(*paths, safe)
+		}
+	}
+	switch px := prof["path"].(type) {
+	case string:
+		addPath(px)
+	case []any:
+		for _, item := range px {
+			if s, ok := item.(string); ok {
+				addPath(s)
+			}
+		}
+	}
+	if envMap, ok := prof["env"].(map[string]any); ok {
+		for ek, ev := range envMap {
+			if ev == nil || seenEnv[ek] {
+				continue
+			}
+			seenEnv[ek] = true
+			*envKeys = append(*envKeys, ek)
+		}
+	}
+	// Walk any nested profile objects (never inspecting raw env/args values) so nested
+	// profile path and env key names are still summarized without leaking secret values.
+	childKeys := make([]string, 0, len(prof))
+	for k := range prof {
+		if k == "env" || k == "path" || k == "args" {
+			continue
+		}
+		childKeys = append(childKeys, k)
+	}
+	sort.Strings(childKeys)
+	for _, k := range childKeys {
+		if sub, ok := prof[k].(map[string]any); ok {
+			collectVSCodeProfileSummary(sub, depth+1, paths, seenPath, envKeys, seenEnv)
+		}
+	}
+}
+
+func summarizeVSCodeTerminalProfile(prof map[string]any) string {
+	var paths []string
+	var envKeys []string
+	collectVSCodeProfileSummary(prof, 0, &paths, map[string]bool{}, &envKeys, map[string]bool{})
+	sort.Strings(envKeys)
+	var parts []string
+	if len(paths) > 0 {
+		parts = append(parts, "path: "+strings.Join(paths, ", "))
+	}
+	if len(envKeys) > 0 {
+		parts = append(parts, "env keys: "+strings.Join(envKeys, ", "))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func summarizeVSCodeTerminalProfiles(val any) string {
+	profs, ok := val.(map[string]any)
+	if !ok {
+		return ""
+	}
+	names := make([]string, 0, len(profs))
+	for name, entry := range profs {
+		if entry == nil {
+			continue
+		}
+		if m, isMap := entry.(map[string]any); isMap && !hasNonEmptyMapEntry(m) {
+			continue
+		}
+		if s, isStr := entry.(string); isStr && strings.TrimSpace(s) == "" {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var summaries []string
+	for _, name := range names {
+		entry := profs[name]
+		if prof, ok := entry.(map[string]any); ok {
+			if details := summarizeVSCodeTerminalProfile(prof); details != "" {
+				summaries = append(summaries, fmt.Sprintf("%s (%s)", name, details))
+				continue
+			}
+		}
+		summaries = append(summaries, name)
+	}
+	return strings.Join(summaries, "; ")
+}
+
 func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 	var raw map[string]any
 	if err := decodeJSONC(data, &raw); err != nil {
@@ -441,8 +594,70 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 		if !ok || val == nil {
 			continue
 		}
+		if m, isMap := val.(map[string]any); isMap && !hasNonEmptyMapEntry(m) {
+			continue
+		}
 		str := formatAnyCommand(val)
 		if str == "" {
+			continue
+		}
+		rawValJSON, _ := json.Marshal(val)
+		if strings.HasPrefix(key, "terminal.integrated.env.") {
+			envMap, _ := val.(map[string]any)
+			var envKeys []string
+			for ek, ev := range envMap {
+				if ev == nil {
+					continue
+				}
+				envKeys = append(envKeys, ek)
+			}
+			sort.Strings(envKeys)
+			out = append(out, finding.Finding{
+				RuleID:      "VLT006",
+				Severity:    finding.SeverityHigh,
+				Title:       "Workspace VS Code setting overrides integrated terminal environment",
+				Detail:      fmt.Sprintf("%s sets env var(s): %s (values omitted)", key, truncateText(strings.Join(envKeys, ", "), 120)),
+				File:        relPath,
+				Hook:        key,
+				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)),
+			})
+			continue
+		}
+		if strings.HasPrefix(key, "terminal.integrated.profiles.") {
+			summary := summarizeVSCodeTerminalProfiles(val)
+			detail := fmt.Sprintf("%s defines terminal profile(s) (values omitted)", key)
+			if summary != "" {
+				detail = fmt.Sprintf("%s defines profile(s): %s (values omitted)", key, truncateText(summary, 200))
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT006",
+				Severity:    finding.SeverityHigh,
+				Title:       "Workspace VS Code setting overrides integrated terminal profiles",
+				Detail:      detail,
+				File:        relPath,
+				Hook:        key,
+				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)),
+			})
+			continue
+		}
+		if strings.HasPrefix(key, "terminal.integrated.automationProfile.") {
+			summary := ""
+			if prof, ok := val.(map[string]any); ok {
+				summary = summarizeVSCodeTerminalProfile(prof)
+			}
+			detail := fmt.Sprintf("%s configures automation profile (values omitted)", key)
+			if summary != "" {
+				detail = fmt.Sprintf("%s configures automation profile (%s; values omitted)", key, truncateText(summary, 200))
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT006",
+				Severity:    finding.SeverityHigh,
+				Title:       "Workspace VS Code setting overrides integrated terminal automation profile",
+				Detail:      detail,
+				File:        relPath,
+				Hook:        key,
+				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)),
+			})
 			continue
 		}
 		safeStr := redactCommandSecrets(str)
@@ -456,6 +671,13 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 			Command:     str,
 			Fingerprint: key + "=" + str,
 		})
+	}
+	// VS Code supports embedded MCP server definitions under `mcp` (or dotted `mcp.servers`).
+	if mcpMap, ok := raw["mcp"].(map[string]any); ok && len(mcpMap) > 0 {
+		out = append(out, scanMCPConfigMap(relPath, mcpMap)...)
+	}
+	if mcpServers, ok := raw["mcp.servers"].(map[string]any); ok && len(mcpServers) > 0 {
+		out = append(out, scanMCPConfigMap(relPath, map[string]any{"servers": mcpServers})...)
 	}
 	// VS Code merges a `tasks` section of settings.json with tasks.json.
 	out = append(out, folderOpenTaskFindings(relPath, raw)...)
@@ -537,9 +759,68 @@ func scanGitHooksDir(safeDir *safefs.Dir) []finding.Finding {
 	if err != nil {
 		return nil
 	}
+	return scanGitHookEntries(entries, runtime.GOOS == "windows")
+}
+
+var canonicalGitHookNames = map[string]bool{
+	"applypatch-msg":        true,
+	"pre-applypatch":        true,
+	"post-applypatch":       true,
+	"pre-commit":            true,
+	"pre-merge-commit":      true,
+	"prepare-commit-msg":    true,
+	"commit-msg":            true,
+	"post-commit":           true,
+	"pre-rebase":            true,
+	"post-checkout":         true,
+	"post-merge":            true,
+	"pre-push":              true,
+	"pre-receive":           true,
+	"update":                true,
+	"proc-receive":          true,
+	"post-receive":          true,
+	"post-update":           true,
+	"reference-transaction": true,
+	"push-to-checkout":      true,
+	"pre-auto-gc":           true,
+	"post-rewrite":          true,
+	"sendemail-validate":    true,
+	"fsmonitor-watchman":    true,
+	"p4-changelist":         true,
+	"p4-prepare-changelist": true,
+	"p4-post-changelist":    true,
+	"p4-pre-submit":         true,
+	"post-index-change":     true,
+}
+
+func isCanonicalGitHookName(name string) bool {
+	lower := strings.ToLower(name)
+	if canonicalGitHookNames[lower] {
+		return true
+	}
+	for _, ext := range []string{".exe", ".bat", ".cmd"} {
+		if strings.HasSuffix(lower, ext) && canonicalGitHookNames[strings.TrimSuffix(lower, ext)] {
+			return true
+		}
+	}
+	return false
+}
+
+func scanGitHookEntries(entries []safefs.Entry, isWindows bool) []finding.Finding {
 	var out []finding.Finding
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name, ".sample") {
+		hookPath := filepath.ToSlash(filepath.Join(".git", "hooks", entry.Name))
+		if entry.Err != nil {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Title:    "Uninspectable path in .git/hooks skipped (fail-closed)",
+				Detail:   fmt.Sprintf("inspect failed: %v", entry.Err),
+				File:     hookPath,
+			})
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(entry.Name), ".sample") {
 			continue
 		}
 		if entry.Kind == safefs.EntrySymlink {
@@ -548,11 +829,14 @@ func scanGitHooksDir(safeDir *safefs.Dir) []finding.Finding {
 				Severity: finding.SeverityHigh,
 				Title:    "Symlinked git hook present in .git/hooks",
 				Detail:   fmt.Sprintf("hook %q is a symlink; verify target before running git commands", entry.Name),
-				File:     filepath.ToSlash(filepath.Join(".git", "hooks", entry.Name)),
+				File:     hookPath,
 			})
 			continue
 		}
 		if entry.Kind != safefs.EntryRegular || entry.Size == 0 || !entry.Executable {
+			continue
+		}
+		if isWindows && !isCanonicalGitHookName(entry.Name) {
 			continue
 		}
 		out = append(out, finding.Finding{
@@ -560,7 +844,7 @@ func scanGitHooksDir(safeDir *safefs.Dir) []finding.Finding {
 			Severity: finding.SeverityHigh,
 			Title:    "Active git hook present in .git/hooks",
 			Detail:   fmt.Sprintf("hook %q executes automatically on git operations (%d bytes)", entry.Name, entry.Size),
-			File:     filepath.ToSlash(filepath.Join(".git", "hooks", entry.Name)),
+			File:     hookPath,
 		})
 	}
 	return out

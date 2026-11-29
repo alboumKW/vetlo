@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -262,5 +263,241 @@ func TestPrivatePackagesAllowRegistriesAllowHooksAndCoveragePolicies(t *testing.
 	if queryCfg.IsRegistryAllowed("https://artifacts.corp.internal/download?repo=public") ||
 		queryCfg.IsRegistryAllowed("https://artifacts.corp.internal/download?repo=internal") {
 		t.Fatalf("IsRegistryAllowed must reject query-bearing approval patterns")
+	}
+}
+
+func TestCrossOSPathNormalizationAndIgnorePaths(t *testing.T) {
+	cfg, err := Parse([]byte(`{
+		"ignore_paths": ["testdata\\", ".\\.\\docs\\*.md", "././nested/dir///"],
+		"allow_hooks": [
+			{"file": ".\\.\\apps\\web\\package.json", "hook": "postinstall", "command": "node init.js"}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	// Forward-slash target paths and repeated leading ./ must match across all OSes.
+	for _, p := range []string{
+		"testdata/evil.md",
+		"././testdata/sub/file.js",
+		"docs/guide.md",
+		"nested/dir/file.txt",
+	} {
+		if !cfg.ShouldIgnorePath(p) {
+			t.Errorf("ShouldIgnorePath(%q) = false, want true", p)
+		}
+	}
+
+	// Target paths containing backslashes match only when backslash is the OS path
+	// separator (Windows); on Unix, backslash is a literal filename character.
+	wantBackslashMatch := filepath.Separator == '\\'
+	for _, p := range []string{
+		`testdata\evil.md`,
+		`.\.\docs\guide.md`,
+	} {
+		if got := cfg.ShouldIgnorePath(p); got != wantBackslashMatch {
+			t.Errorf("ShouldIgnorePath(%q) = %v, want %v (sep=%q)", p, got, wantBackslashMatch, filepath.Separator)
+		}
+	}
+
+	// path.Match must not let '*' cross '/' on Windows (unlike filepath.Match).
+	if cfg.ShouldIgnorePath("docs/sub/guide.md") {
+		t.Errorf("docs/*.md must not match nested docs/sub/guide.md")
+	}
+	if cfg.ShouldIgnorePath(`docs\sub\guide.md`) {
+		t.Errorf("docs/*.md must not match nested docs\\sub\\guide.md")
+	}
+
+	// Invalid glob syntax in ignore_paths must fail closed in Parse.
+	if _, err := Parse([]byte(`{"ignore_paths": ["docs/[unclosed"]}`)); err == nil {
+		t.Fatalf("Parse must reject invalid glob pattern in ignore_paths")
+	}
+
+	// allow_hooks normalizes config patterns across OSes and preserves OS path semantics on target paths.
+	for _, fpath := range []string{"apps/web/package.json", "././apps/web/package.json"} {
+		f := finding.Finding{RuleID: "VLT008", File: fpath, Hook: "postinstall", Command: "node init.js"}
+		if !cfg.IsHookAllowed(f) {
+			t.Errorf("IsHookAllowed(%q) = false, want true", fpath)
+		}
+	}
+	bsHook := finding.Finding{RuleID: "VLT008", File: `apps\web\package.json`, Hook: "postinstall", Command: "node init.js"}
+	if got := cfg.IsHookAllowed(bsHook); got != wantBackslashMatch {
+		t.Errorf("IsHookAllowed(%q) = %v, want %v (sep=%q)", bsHook.File, got, wantBackslashMatch, filepath.Separator)
+	}
+}
+
+func TestNormalizeTargetPathPreservesUnixBackslashesAndWhitespace(t *testing.T) {
+	// Direct helper checks for both Unix ('/') and Windows ('\\') path separators.
+	if got := normalizeTargetPathWithSep(`docs\report.txt`, '/'); got != `docs\report.txt` {
+		t.Errorf("Unix normalizeTargetPathWithSep(docs\\report.txt) = %q, want literal backslash preserved", got)
+	}
+	if got := normalizeTargetPathWithSep(`docs\report.txt`, '\\'); got != "docs/report.txt" {
+		t.Errorf("Windows normalizeTargetPathWithSep(docs\\report.txt) = %q, want docs/report.txt", got)
+	}
+	if got := normalizeTargetPathWithSep(" docs/a.txt ", '/'); got != " docs/a.txt " {
+		t.Errorf("Unix normalizeTargetPathWithSep whitespace = %q, want %q", got, " docs/a.txt ")
+	}
+	if got := normalizeTargetPathWithSep(" docs\\a.txt ", '\\'); got != " docs/a.txt " {
+		t.Errorf("Windows normalizeTargetPathWithSep whitespace = %q, want %q", got, " docs/a.txt ")
+	}
+	if got := normalizeTargetPath(" docs/a.txt "); got != " docs/a.txt " {
+		t.Errorf("normalizeTargetPath(%q) = %q, must not trim significant whitespace", " docs/a.txt ", got)
+	}
+	wantNativeBackslash := `docs\report.txt`
+	if filepath.Separator == '\\' {
+		wantNativeBackslash = "docs/report.txt"
+	}
+	if got := normalizeTargetPath(`docs\report.txt`); got != wantNativeBackslash {
+		t.Errorf("normalizeTargetPath(docs\\report.txt) = %q, want %q", got, wantNativeBackslash)
+	}
+
+	cfg, err := Parse([]byte(`{
+		"ignore_paths": [" docs ", "exact.txt"],
+		"allow_hooks": [
+			{"file": "  apps\\web\\package.json  ", "hook": "postinstall", "command": "node init.js"}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	// Unix literal filename docs\report.txt must NOT be suppressed by ignore_paths: ["docs"].
+	if cfg.shouldIgnoreNormalizedPath(normalizeTargetPathWithSep(`docs\report.txt`, '/')) {
+		t.Errorf("ignore_paths: [\"docs\"] must NOT match Unix literal filename docs\\report.txt")
+	}
+	// Windows native separator path docs\report.txt SHOULD match ignore_paths: ["docs"].
+	if !cfg.shouldIgnoreNormalizedPath(normalizeTargetPathWithSep(`docs\report.txt`, '\\')) {
+		t.Errorf("ignore_paths: [\"docs\"] must match Windows path docs\\report.txt")
+	}
+
+	// Significant leading/trailing whitespace in target paths must never be trimmed away.
+	for _, p := range []string{" docs/a.txt ", " docs/a.txt", "docs /a.txt", " exact.txt", "exact.txt "} {
+		if cfg.ShouldIgnorePath(p) {
+			t.Errorf("ShouldIgnorePath(%q) = true, want false (significant whitespace preserved)", p)
+		}
+	}
+	if !cfg.ShouldIgnorePath("docs/a.txt") || !cfg.ShouldIgnorePath("././docs/a.txt") {
+		t.Errorf("expected normal docs/a.txt paths to match ignore_paths: [\" docs \"]")
+	}
+
+	// allow_hooks must preserve significant whitespace on target finding paths while still trimming config patterns.
+	if !cfg.IsHookAllowed(finding.Finding{RuleID: "VLT008", File: "apps/web/package.json", Hook: "postinstall", Command: "node init.js"}) {
+		t.Errorf("expected trimmed config allow_hooks pattern to match apps/web/package.json")
+	}
+	for _, spaced := range []string{" apps/web/package.json", "apps/web/package.json ", " apps/web/package.json "} {
+		if cfg.IsHookAllowed(finding.Finding{RuleID: "VLT008", File: spaced, Hook: "postinstall", Command: "node init.js"}) {
+			t.Errorf("IsHookAllowed(%q) = true, want false (must not trim target filename whitespace)", spaced)
+		}
+	}
+}
+
+func TestStrictConfigValidation(t *testing.T) {
+	// Reject unknown fields (top-level and nested) and trailing tokens.
+	for _, bad := range []string{
+		`{"unknown_key": true}`,
+		`{"allow_hooks": [{"file":"package.json","hook":"postinstall","command":"node x.js","extra":1}]}`,
+		`{"fail_on": "high"} {"fail_on": "none"}`,
+		`{"fail_on": "high"} 123`,
+		`{"fail_on": "high"} trailing`,
+		`{"allow_rules": ["VLT999"]}`,
+		`{"allow_rules": ["not-a-rule"]}`,
+		`{"allow_packages": ["python:requests"]}`,
+		`{"allow_packages": [":lodash"]}`,
+		`{"allow_packages": ["npm:"]}`,
+		`{"allow_packages": ["*lodash"]}`,
+		`{"allow_packages": ["foo*bar"]}`,
+		`{"allow_packages": ["foo**"]}`,
+		`{"allow_packages": ["npm:*foo"]}`,
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("Parse(%s) expected error, got nil", bad)
+		}
+	}
+
+	// private_packages validation errors must NEVER echo private package names.
+	for _, bad := range []string{
+		`{"private_packages": ["python:SECRET_CORP_LIB"]}`,
+		`{"private_packages": ["SECRET_CORP*LIB"]}`,
+		`{"private_packages": ["npm:"]}`,
+	} {
+		_, err := Parse([]byte(bad))
+		if err == nil {
+			t.Errorf("Parse(%s) expected error, got nil", bad)
+			continue
+		}
+		if !strings.Contains(err.Error(), "private_packages[0]") {
+			t.Errorf("expected private_packages[0] in error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET_CORP") {
+			t.Errorf("private_packages error leaked package name: %v", err)
+		}
+	}
+
+	// Valid patterns must parse cleanly.
+	if _, err := Parse([]byte(`{
+		"allow_rules": ["vlt008", "VLT010"],
+		"allow_packages": ["npm:lodash", "cargo:serde*", "pypi:my_pkg", "go:github.com/Org/*", "npm:*"],
+		"private_packages": ["@corp/*", "pypi:corp_*"]
+	}`)); err != nil {
+		t.Fatalf("expected valid strict config to parse: %v", err)
+	}
+}
+
+func TestIsRegistryAllowedPrefixesUserinfoWildcardPortAndIPv6(t *testing.T) {
+	cfg, err := Parse([]byte(`{
+		"allow_registries": [
+			"sparse+https://cargo.corp.internal/index/",
+			"git+https://git.corp.internal/org/",
+			"registry+https://reg.corp.internal/",
+			"https://ci:SECRET@userinfo.corp.internal/",
+			"*.artifacts.internal:8443",
+			"npm.corp.internal:8443",
+			"[::1]",
+			"[::1]:8443",
+			"*.badport.internal:",
+			"badhost.internal:",
+			"[::1]:",
+			"::1"
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	allowed := []string{
+		"sparse+https://cargo.corp.internal/index/crates/foo",
+		"https://cargo.corp.internal/index/crates/foo",
+		"git+https://git.corp.internal/org/repo.git",
+		"registry+https://reg.corp.internal/pkg.crate",
+		"https://eu.artifacts.internal:8443/pkg.tgz",
+		"https://npm.corp.internal:8443/pkg.tgz",
+		"https://[::1]/pkg.tgz",
+		"https://[::1]:443/pkg.tgz",
+		"https://[::1]:8443/pkg.tgz",
+	}
+	for _, u := range allowed {
+		if !cfg.IsRegistryAllowed(u) {
+			t.Errorf("IsRegistryAllowed(%q) = false, want true", u)
+		}
+	}
+
+	rejected := []string{
+		"https://userinfo.corp.internal/pkg.tgz",
+		"https://ci:SECRET@userinfo.corp.internal/pkg.tgz",
+		"https://eu.artifacts.internal/pkg.tgz",
+		"https://eu.artifacts.internal:9443/pkg.tgz",
+		"https://artifacts.internal:8443/pkg.tgz",
+		"http://eu.artifacts.internal:8443/pkg.tgz",
+		"https://npm.corp.internal/pkg.tgz",
+		"http://[::1]/pkg.tgz",
+		"https://[::1]:9443/pkg.tgz",
+		"https://a.badport.internal/pkg.tgz",
+		"https://badhost.internal/pkg.tgz",
+	}
+	for _, u := range rejected {
+		if cfg.IsRegistryAllowed(u) {
+			t.Errorf("IsRegistryAllowed(%q) = true, want false", u)
+		}
 	}
 }

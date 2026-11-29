@@ -63,37 +63,38 @@ var RuleCatalog = map[string]RuleMeta{
 	"VLT001": {ID: "VLT001", DefaultSeverity: SeverityCritical, Summary: "Known malicious package in OpenSSF Malicious Packages (OSV MAL-*)", SecurityScore: "9.8"},
 	"VLT002": {ID: "VLT002", DefaultSeverity: SeverityMedium, Summary: "Package published more recently than the minimum release age cooldown (notice for clean updates; HIGH if registry metadata shows risk)", SecurityScore: "6.5"},
 	"VLT003": {ID: "VLT003", DefaultSeverity: SeverityMedium, Summary: "Known vulnerability in OSV advisories (upstream CRITICAL escalates to HIGH)", SecurityScore: "6.5"},
-	"VLT004": {ID: "VLT004", DefaultSeverity: SeverityHigh, Summary: "Non-standard package source, URL swap/mismatch, or registry redirect (.npmrc / Cargo config)", SecurityScore: "7.8"},
+	"VLT004": {ID: "VLT004", DefaultSeverity: SeverityHigh, Summary: "Non-standard package source, URL swap/mismatch, or registry/source redirect (.npmrc, pnpm-workspace.yaml, .gitmodules, Cargo config)", SecurityScore: "7.8"},
 	"VLT005": {ID: "VLT005", DefaultSeverity: SeverityCritical, Summary: "Hidden bidirectional or invisible Unicode characters (Trojan Source / prompt injection)", SecurityScore: "9.1"},
 	"VLT006": {ID: "VLT006", DefaultSeverity: SeverityHigh, Summary: "VS Code auto-run task (folderOpen), workspace executable override, or devcontainer lifecycle command", SecurityScore: "8.2"},
 	"VLT007": {ID: "VLT007", DefaultSeverity: SeverityHigh, Summary: "Repository MCP server command or automatic agent hook", SecurityScore: "7.5"},
 	"VLT008": {ID: "VLT008", DefaultSeverity: SeverityHigh, Summary: "npm/pnpm install lifecycle script, binding.gyp, pnpmfile, or .npmrc script hook", SecurityScore: "7.2"},
 	"VLT009": {ID: "VLT009", DefaultSeverity: SeverityHigh, Summary: "Suspicious Rust build.rs pattern or Cargo executable wrapper/runner/linker override", SecurityScore: "7.8"},
 	"VLT010": {ID: "VLT010", DefaultSeverity: SeverityLow, Summary: "Unpinned GitHub Action (mutable version tag or floating branch)", SecurityScore: "3.5"},
-	"VLT011": {ID: "VLT011", DefaultSeverity: SeverityHigh, Summary: "Active git hook in .git/hooks or custom hooks in .githooks/", SecurityScore: "7.5"},
+	"VLT011": {ID: "VLT011", DefaultSeverity: SeverityHigh, Summary: "Active git hook in .git/hooks or custom hooks in .githooks/ or .husky/", SecurityScore: "7.5"},
 	"VLT012": {ID: "VLT012", DefaultSeverity: SeverityHigh, Summary: "GitHub Actions pull_request_target combined with PR head checkout", SecurityScore: "8.5"},
-	"VLT013": {ID: "VLT013", DefaultSeverity: SeverityHigh, Summary: "Supply-chain policy file (.vetlo.json) added or modified in diff", SecurityScore: "7.5"},
+	"VLT013": {ID: "VLT013", DefaultSeverity: SeverityHigh, Summary: "Supply-chain policy file (.vetlo.json) added, modified, or deleted in diff", SecurityScore: "7.5"},
 	"VLT014": {ID: "VLT014", DefaultSeverity: SeverityHigh, Summary: "Security-relevant file could not be safely parsed or exceeded safety limits", SecurityScore: "7.5"},
 	"VLT015": {ID: "VLT015", DefaultSeverity: SeverityHigh, Summary: "Package release age or advisory status could not be verified online", SecurityScore: "7.0"},
 }
 
 type Finding struct {
-	RuleID      string   `json:"rule_id"`
-	Severity    Severity `json:"severity"`
-	Category    string   `json:"category,omitempty"`
-	Title       string   `json:"title"`
-	Detail      string   `json:"detail"`
-	File        string   `json:"file,omitempty"`
-	Line        int      `json:"line,omitempty"`
-	Ecosystem   string   `json:"ecosystem,omitempty"`
-	Package     string   `json:"package,omitempty"`
-	Version     string   `json:"version,omitempty"`
-	Source      string   `json:"source,omitempty"`
-	RawSource   string   `json:"-"`
-	HelpURL     string   `json:"help_url,omitempty"`
-	Hook        string   `json:"-"`
-	Command     string   `json:"-"`
-	Fingerprint string   `json:"-"`
+	RuleID        string   `json:"rule_id"`
+	Severity      Severity `json:"severity"`
+	Category      string   `json:"category,omitempty"`
+	Title         string   `json:"title"`
+	Detail        string   `json:"detail"`
+	File          string   `json:"file,omitempty"`
+	Line          int      `json:"line,omitempty"`
+	Ecosystem     string   `json:"ecosystem,omitempty"`
+	Package       string   `json:"package,omitempty"`
+	Version       string   `json:"version,omitempty"`
+	Source        string   `json:"source,omitempty"`
+	RawSource     string   `json:"-"`
+	HelpURL       string   `json:"help_url,omitempty"`
+	Hook          string   `json:"-"`
+	Command       string   `json:"-"`
+	Fingerprint   string   `json:"-"`
+	CoverageCheck string   `json:"-"`
 }
 
 func Sort(findings []Finding) {

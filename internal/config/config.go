@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -87,8 +90,14 @@ func Parse(data []byte) (Config, error) {
 		return cfg, fmt.Errorf("parse config JSON: config root must be a JSON object")
 	}
 	var raw fileConfig
-	if err := json.Unmarshal(trimmed, &raw); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
 		return cfg, fmt.Errorf("parse config JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return cfg, fmt.Errorf("parse config JSON: unexpected trailing data")
 	}
 	if strings.TrimSpace(raw.MinAge) != "" {
 		d, err := ParseDuration(raw.MinAge)
@@ -108,23 +117,35 @@ func Parse(data []byte) (Config, error) {
 		cfg.FailOnUnverified = *raw.FailOnUnverified
 	}
 	cfg.FailOnUnsupportedLockfile = raw.FailOnUnsupportedLockfile
-	for _, r := range raw.AllowRules {
+	for i, r := range raw.AllowRules {
 		r = strings.ToUpper(strings.TrimSpace(r))
-		if r != "" {
-			cfg.AllowRules[r] = true
+		if r == "" {
+			continue
 		}
+		if _, ok := finding.RuleCatalog[r]; !ok {
+			return cfg, fmt.Errorf("invalid allow_rules[%d]: unknown rule %q", i, r)
+		}
+		cfg.AllowRules[r] = true
 	}
-	for _, p := range raw.AllowPackages {
+	for i, p := range raw.AllowPackages {
 		p = strings.TrimSpace(p)
-		if p != "" {
-			cfg.AllowPackages[p] = true
+		if p == "" {
+			continue
 		}
+		if err := validatePackagePattern("allow_packages", i, p); err != nil {
+			return cfg, err
+		}
+		cfg.AllowPackages[p] = true
 	}
-	for _, p := range raw.PrivatePackages {
+	for i, p := range raw.PrivatePackages {
 		p = strings.TrimSpace(p)
-		if p != "" {
-			cfg.PrivatePackages[p] = true
+		if p == "" {
+			continue
 		}
+		if err := validatePackagePattern("private_packages", i, p); err != nil {
+			return cfg, err
+		}
+		cfg.PrivatePackages[p] = true
 	}
 	for i, reg := range raw.AllowRegistries {
 		reg = strings.TrimSpace(reg)
@@ -137,8 +158,7 @@ func Parse(data []byte) (Config, error) {
 		cfg.AllowRegistries = append(cfg.AllowRegistries, reg)
 	}
 	for _, h := range raw.AllowHooks {
-		file := filepath.ToSlash(strings.TrimSpace(h.File))
-		file = strings.TrimPrefix(file, "./")
+		file := normalizePolicyPattern(h.File)
 		hook := strings.TrimSpace(h.Hook)
 		cmd := h.Command
 		if file == "" || hook == "" || strings.TrimSpace(cmd) == "" {
@@ -150,14 +170,70 @@ func Parse(data []byte) (Config, error) {
 			Command: cmd,
 		})
 	}
-	for _, p := range raw.IgnorePaths {
-		p = filepath.ToSlash(strings.TrimSpace(p))
-		p = strings.TrimPrefix(p, "./")
-		if p != "" {
-			cfg.IgnorePaths = append(cfg.IgnorePaths, p)
+	for i, p := range raw.IgnorePaths {
+		p = normalizePolicyPattern(p)
+		if p == "" {
+			continue
 		}
+		if _, err := path.Match(p, ""); err != nil {
+			return cfg, fmt.Errorf("invalid ignore_paths[%d] %q: %w", i, p, err)
+		}
+		cfg.IgnorePaths = append(cfg.IgnorePaths, p)
 	}
 	return cfg, nil
+}
+
+// normalizePolicyPattern normalizes configured .vetlo.json path patterns and hook
+// file paths, trimming outer whitespace and accepting backslashes for cross-OS ergonomics.
+func normalizePolicyPattern(s string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(s), "\\", "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	norm = strings.TrimRight(norm, "/")
+	return norm
+}
+
+// normalizeTargetPath normalizes scanned or diffed repository target paths without
+// stripping significant whitespace or rewriting literal backslashes on Unix.
+func normalizeTargetPath(s string) string {
+	return normalizeTargetPathWithSep(s, filepath.Separator)
+}
+
+func normalizeTargetPathWithSep(s string, sep rune) string {
+	var norm string
+	if sep == filepath.Separator {
+		norm = filepath.ToSlash(s)
+	} else if sep == '/' {
+		norm = s
+	} else {
+		norm = strings.ReplaceAll(s, string(sep), "/")
+	}
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	norm = strings.TrimRight(norm, "/")
+	return norm
+}
+
+func validatePackagePattern(field string, idx int, pat string) error {
+	target := pat
+	if colon := strings.IndexByte(pat, ':'); colon >= 0 {
+		patEco := strings.ToLower(pat[:colon])
+		switch patEco {
+		case "npm", "cargo", "pypi", "go":
+			target = pat[colon+1:]
+		default:
+			return fmt.Errorf("invalid %s[%d]: ecosystem prefix must be one of npm, cargo, pypi, or go", field, idx)
+		}
+		if strings.TrimSpace(target) == "" {
+			return fmt.Errorf("invalid %s[%d]: package pattern after ecosystem prefix must not be empty", field, idx)
+		}
+	}
+	if star := strings.IndexByte(target, '*'); star >= 0 && star != len(target)-1 {
+		return fmt.Errorf("invalid %s[%d]: wildcard '*' is only allowed as a single trailing '*'", field, idx)
+	}
+	return nil
 }
 
 // ParseDuration accepts standard Go durations (e.g. "168h", "30m") as well as
@@ -192,12 +268,22 @@ func ParseDuration(raw string) (time.Duration, error) {
 }
 
 func (c Config) ShouldIgnorePath(relPath string) bool {
-	norm := filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
-	for _, pattern := range c.IgnorePaths {
-		if norm == pattern || strings.HasPrefix(norm, strings.TrimSuffix(pattern, "/")+"/") {
+	return c.shouldIgnoreNormalizedPath(normalizeTargetPath(relPath))
+}
+
+func (c Config) shouldIgnoreNormalizedPath(norm string) bool {
+	if norm == "" {
+		return false
+	}
+	for _, rawPattern := range c.IgnorePaths {
+		pattern := normalizePolicyPattern(rawPattern)
+		if pattern == "" {
+			continue
+		}
+		if norm == pattern || strings.HasPrefix(norm, pattern+"/") {
 			return true
 		}
-		if ok, _ := filepath.Match(pattern, norm); ok {
+		if ok, _ := path.Match(pattern, norm); ok {
 			return true
 		}
 	}
@@ -228,8 +314,12 @@ func matchPackageSet(set map[string]bool, ecosystem, name string) bool {
 		matchName = strings.ToLower(name)
 	}
 	for pat := range set {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
 		target := pat
-		if colon := strings.IndexByte(pat, ':'); colon > 0 {
+		if colon := strings.IndexByte(pat, ':'); colon >= 0 {
 			patEco := strings.ToLower(pat[:colon])
 			switch patEco {
 			case "npm", "cargo", "pypi", "go":
@@ -237,7 +327,15 @@ func matchPackageSet(set map[string]bool, ecosystem, name string) bool {
 					continue
 				}
 				target = pat[colon+1:]
+			default:
+				continue
 			}
+			if strings.TrimSpace(target) == "" {
+				continue
+			}
+		}
+		if star := strings.IndexByte(target, '*'); star >= 0 && star != len(target)-1 {
+			continue
 		}
 		wild := strings.HasSuffix(target, "*")
 		if wild {
@@ -291,10 +389,17 @@ func effectiveHostPort(u *url.URL) string {
 			port = "80"
 		}
 	}
-	if strings.Contains(host, ":") {
-		return "[" + host + "]:" + port
+	return net.JoinHostPort(host, port)
+}
+
+func stripRegistrySchemePrefix(s string) string {
+	lower := strings.ToLower(s)
+	for _, p := range []string{"sparse+", "git+", "registry+"} {
+		if strings.HasPrefix(lower, p) {
+			return s[len(p):]
+		}
 	}
-	return host + ":" + port
+	return s
 }
 
 // IsRegistryAllowed reports whether a package/config source URL matches an approved
@@ -308,12 +413,7 @@ func (c Config) IsRegistryAllowed(rawSource string) bool {
 	if strings.ContainsAny(src, "\\\x00\r\n\t ") {
 		return false
 	}
-	for _, p := range []string{"sparse+", "git+", "registry+"} {
-		if strings.HasPrefix(strings.ToLower(src), p) {
-			src = src[len(p):]
-			break
-		}
-	}
+	src = stripRegistrySchemePrefix(src)
 	u, err := url.Parse(src)
 	if err != nil || u.Host == "" || u.Opaque != "" || u.User != nil {
 		return false
@@ -332,14 +432,15 @@ func (c Config) IsRegistryAllowed(rawSource string) bool {
 
 	for _, pat := range c.AllowRegistries {
 		p := strings.TrimSpace(pat)
-		if p == "" || strings.ContainsAny(p, `\?#`) {
+		if p == "" || strings.ContainsAny(p, "\\?#\x00\r\n\t ") {
 			continue
 		}
+		p = stripRegistrySchemePrefix(p)
 		if strings.Contains(p, "://") {
 			wild := strings.HasSuffix(p, "*")
 			clean := strings.TrimSuffix(p, "*")
 			pu, perr := url.Parse(clean)
-			if perr != nil || pu.Host == "" || pu.Opaque != "" || pu.RawQuery != "" || pu.Fragment != "" || hasAmbiguousURLPath(pu) {
+			if perr != nil || pu.Host == "" || pu.Opaque != "" || pu.User != nil || pu.RawQuery != "" || pu.Fragment != "" || hasAmbiguousURLPath(pu) {
 				continue
 			}
 			// A wildcard URL pattern must have a path boundary ('/'), never extending the hostname.
@@ -368,22 +469,54 @@ func (c Config) IsRegistryAllowed(rawSource string) bool {
 		}
 		lp := strings.ToLower(p)
 		if strings.HasPrefix(lp, "*.") {
-			if srcPort != "" && srcPort != "443" {
+			patHost := lp
+			patPort := "443"
+			if h, port, err := net.SplitHostPort(lp); err == nil {
+				if port == "" {
+					continue
+				}
+				patHost = h
+				patPort = port
+			} else if strings.Contains(lp, ":") {
 				continue
 			}
-			suffix := lp[1:] // ".corp.internal"
+			effSrcPort := srcPort
+			if effSrcPort == "" {
+				effSrcPort = "443"
+			}
+			if effSrcPort != patPort {
+				continue
+			}
+			suffix := patHost[1:] // ".corp.internal"
+			if len(suffix) <= 1 {
+				continue
+			}
 			if strings.HasSuffix(srcHost, suffix) && len(srcHost) > len(suffix) {
 				return true
 			}
 			continue
 		}
-		if strings.Contains(lp, ":") {
-			if srcAuth == lp {
-				return true
+		var patHost, patPort string
+		if h, port, err := net.SplitHostPort(lp); err == nil {
+			if h == "" || port == "" {
+				continue
 			}
-			continue
+			patHost = h
+			patPort = port
+		} else {
+			if strings.HasPrefix(lp, "[") && strings.HasSuffix(lp, "]") {
+				patHost = lp[1 : len(lp)-1]
+				if patHost == "" || strings.ContainsAny(patHost, "[]") {
+					continue
+				}
+			} else if strings.Contains(lp, ":") {
+				continue
+			} else {
+				patHost = lp
+			}
+			patPort = "443"
 		}
-		if (srcPort == "" || srcPort == "443") && srcHost == lp {
+		if srcAuth == net.JoinHostPort(patHost, patPort) {
 			return true
 		}
 	}
@@ -401,9 +534,9 @@ func (c Config) IsHookAllowed(f finding.Finding) bool {
 	default:
 		return false
 	}
-	normFile := filepath.ToSlash(strings.TrimPrefix(f.File, "./"))
+	normFile := normalizeTargetPath(f.File)
 	for _, a := range c.AllowHooks {
-		if normFile != a.File {
+		if normFile != normalizePolicyPattern(a.File) {
 			continue
 		}
 		if a.Hook == "" || f.Hook != a.Hook {

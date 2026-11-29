@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,45 +35,109 @@ const (
 	defaultDiffTimeout    = 90 * time.Second
 )
 
-// dirContexts binds a caller-provided context deadline to a specific *safefs.Dir handle
-// for the duration of AnalyzeDirContext / ReadFileAtRefInDirContext without racing across
-// concurrent calls on distinct handles.
-var dirContexts sync.Map
-
-func bindDirContext(d *safefs.Dir, ctx context.Context) func() {
-	if d == nil || ctx == nil {
-		return func() {}
-	}
-	prev, hadPrev := dirContexts.Load(d)
-	dirContexts.Store(d, ctx)
-	return func() {
-		if hadPrev {
-			dirContexts.Store(d, prev)
-		} else {
-			dirContexts.Delete(d)
-		}
-	}
+// repoExec threads an explicit caller context and retained *safefs.Dir handle
+// through internal gitdiff helpers without global mutable state.
+type repoExec struct {
+	ctx     context.Context
+	repoDir *safefs.Dir
 }
 
-func contextForDir(d *safefs.Dir) context.Context {
-	if d != nil {
-		if v, ok := dirContexts.Load(d); ok {
-			if ctx, ok := v.(context.Context); ok && ctx != nil {
-				return ctx
-			}
+func newRepoExec(ctx context.Context, repoDir *safefs.Dir) repoExec {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return repoExec{ctx: ctx, repoDir: repoDir}
+}
+
+func (rx repoExec) runGit(args ...string) ([]byte, error) {
+	return runGitInDirCtx(rx.ctx, rx.repoDir, maxGitMetaStdoutBytes, args...)
+}
+
+func (rx repoExec) runGitBounded(maxBytes int64, args ...string) ([]byte, error) {
+	return runGitInDirCtx(rx.ctx, rx.repoDir, maxBytes, args...)
+}
+
+func gitHooksNullPath() string {
+	if runtime.GOOS == "windows" {
+		return "NUL"
+	}
+	return "/dev/null"
+}
+
+func hardenedGitArgs(args ...string) []string {
+	safe := make([]string, 0, 12+len(args))
+	safe = append(safe,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath="+gitHooksNullPath(),
+		"-c", "protocol.allow=never",
+		"-c", "core.sshCommand=false",
+		"-c", "credential.helper=",
+		"-c", "diff.external=",
+	)
+	return append(safe, args...)
+}
+
+func hardenedGitEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+3)
+	for _, kv := range baseEnv {
+		key := kv
+		if eq := strings.IndexByte(kv, '='); eq >= 0 {
+			key = kv[:eq]
+		}
+		if strings.EqualFold(key, "GIT_TERMINAL_PROMPT") ||
+			strings.EqualFold(key, "GIT_NO_LAZY_FETCH") ||
+			strings.EqualFold(key, "GIT_ALLOW_PROTOCOL") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=",
+	)
+}
+
+// ErrMissingGitObject is returned when a referenced Git object (such as a blob in a
+// partial/promisor clone) cannot be read offline with lazy fetching disabled.
+var ErrMissingGitObject = errors.New("git object unavailable offline")
+
+func isMissingGitObjectError(err error) bool {
+	return errors.Is(err, ErrMissingGitObject)
+}
+
+func looksLikeMissingGitObjectStderr(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"bad file",
+		"missing blob object",
+		"missing tree object",
+		"missing object",
+		"unable to read",
+		"promisor",
+		"lazy fetch",
+		"could not fetch",
+		"transport '",
+		"protocol",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
 		}
 	}
-	return context.Background()
+	return false
 }
 
 // limitedBuffer captures at most max bytes so noisy subprocess stderr cannot exhaust memory.
 type limitedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	max       int
 	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	origLen := len(p)
 	if l.max <= 0 {
 		l.truncated = true
@@ -92,11 +157,63 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	s := strings.TrimSpace(l.buf.String())
 	if l.truncated && s != "" {
 		return s + " (stderr truncated)"
 	}
 	return s
+}
+
+// limitedAbortWriter buffers at most max bytes of subprocess stdout and cancels the
+// subprocess context immediately upon overflow while discarding excess bytes so cmd.Wait
+// and cmd.WaitDelay always remain bounded.
+type limitedAbortWriter struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	max      int64
+	exceeded bool
+	cancel   context.CancelFunc
+}
+
+func (w *limitedAbortWriter) Write(p []byte) (int, error) {
+	origLen := len(p)
+	var cancelFn context.CancelFunc
+	w.mu.Lock()
+	if w.exceeded {
+		w.mu.Unlock()
+		return origLen, nil
+	}
+	rem := w.max - int64(w.buf.Len())
+	if int64(len(p)) > rem {
+		w.exceeded = true
+		cancelFn = w.cancel
+		w.cancel = nil
+		w.mu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
+		return origLen, nil
+	}
+	_, _ = w.buf.Write(p)
+	w.mu.Unlock()
+	return origLen, nil
+}
+
+func (w *limitedAbortWriter) Exceeded() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.exceeded
+}
+
+func (w *limitedAbortWriter) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	b := w.buf.Bytes()
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
 }
 
 type DiffResult struct {
@@ -128,6 +245,7 @@ type ParsedRange struct {
 }
 
 // ParseRange splits "base..head" or "base...head" into base, head, and three-dot mode.
+// When ".." or "..." is present with an empty right-hand side, Head defaults to "HEAD".
 // If raw has no dots, base is raw and head is empty (meaning working tree).
 func ParseRange(raw string) (ParsedRange, error) {
 	raw = strings.TrimSpace(raw)
@@ -136,15 +254,23 @@ func ParseRange(raw string) (ParsedRange, error) {
 	}
 	var r ParsedRange
 	if idx := strings.Index(raw, "..."); idx >= 0 {
+		head := strings.TrimSpace(raw[idx+3:])
+		if head == "" {
+			head = "HEAD"
+		}
 		r = ParsedRange{
 			Base:     strings.TrimSpace(raw[:idx]),
-			Head:     strings.TrimSpace(raw[idx+3:]),
+			Head:     head,
 			ThreeDot: true,
 		}
 	} else if idx := strings.Index(raw, ".."); idx >= 0 {
+		head := strings.TrimSpace(raw[idx+2:])
+		if head == "" {
+			head = "HEAD"
+		}
 		r = ParsedRange{
 			Base: strings.TrimSpace(raw[:idx]),
-			Head: strings.TrimSpace(raw[idx+2:]),
+			Head: head,
 		}
 	} else {
 		r = ParsedRange{Base: raw}
@@ -184,7 +310,7 @@ func RepoTopLevelContext(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve git repository root: %w", err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimRight(string(out), "\r\n"), nil
 }
 
 // ErrFileNotFound is returned by ReadFileAtRef when the requested path does not exist at ref.
@@ -221,20 +347,9 @@ func ReadFileAtRefInDirContext(ctx context.Context, repoDir *safefs.Dir, ref, re
 	if err := validateRef(ref); err != nil {
 		return nil, err
 	}
-	unbind := bindDirContext(repoDir, ctx)
-	defer unbind()
-	slashPath := filepath.ToSlash(relPath)
-	entry, err := runGitInDir(repoDir, "ls-tree", "-z", ref, "--", slashPath)
-	if err != nil {
-		return nil, err
-	}
-	if len(entry) == 0 {
-		return nil, ErrFileNotFound
-	}
-	if bytes.HasPrefix(entry, []byte("120000 ")) {
-		return nil, fmt.Errorf("refusing to follow symlink at %s:%s", ref, slashPath)
-	}
-	return runGitBoundedInDir(repoDir, maxDiffFileBytes, "show", "--end-of-options", ref+":"+slashPath)
+	slashPath := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	rx := newRepoExec(ctx, repoDir)
+	return readFileAt(rx, ref, slashPath, maxDiffFileBytes)
 }
 
 // OpenRepo resolves the git repository root for dir and returns a verified retained
@@ -294,8 +409,15 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	if workTreeRoot == nil {
 		return res, fmt.Errorf("verified repository handle unavailable")
 	}
-	unbind := bindDirContext(workTreeRoot, ctx)
-	defer unbind()
+	if err := validateRef(rng.Base); err != nil {
+		return res, err
+	}
+	if rng.Head != "" {
+		if err := validateRef(rng.Head); err != nil {
+			return res, err
+		}
+	}
+	rx := newRepoExec(ctx, workTreeRoot)
 	res.RepoRoot = workTreeRoot.Path()
 
 	effectiveBase := rng.Base
@@ -304,7 +426,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		if headTarget == "" {
 			headTarget = "HEAD"
 		}
-		mb, err := runGitInDir(workTreeRoot, "merge-base", "--", rng.Base, headTarget)
+		mb, err := rx.runGit("merge-base", "--", rng.Base, headTarget)
 		if err != nil {
 			return res, fmt.Errorf("resolve merge-base for %s...%s: %w", rng.Base, headTarget, err)
 		}
@@ -313,14 +435,14 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	res.ResolvedBaseRef = effectiveBase
 	res.PolicyBaseRef = rng.Base
 
-	changed, err := listChangedFiles(workTreeRoot, effectiveBase, rng.Head)
+	changed, err := listChangedFiles(rx, effectiveBase, rng.Head)
 	if err != nil {
 		return res, err
 	}
 
 	// Include untracked non-ignored files when auditing the working tree.
 	if rng.Head == "" {
-		untracked, err := listUntrackedFiles(workTreeRoot)
+		untracked, err := listUntrackedFiles(rx)
 		if err != nil {
 			return res, err
 		}
@@ -339,12 +461,18 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		}
 	}
 
-	// Batch symlink lookup for ref-based diffs (one git ls-tree call instead of one per file).
+	// Batch symlink and submodule lookup (one ls-tree or ls-files -s call instead of one per file).
 	symlinkSet := map[string]bool{}
+	submoduleSet := map[string]bool{}
 	if rng.Head != "" {
-		symlinkSet, err = listSymlinksAtRef(workTreeRoot, rng.Head)
+		symlinkSet, submoduleSet, err = listTreeSpecialEntriesAtRef(rx, rng.Head)
 		if err != nil {
-			return res, fmt.Errorf("inspect tree symlinks at %s: %w", rng.Head, err)
+			return res, fmt.Errorf("inspect tree entries at %s: %w", rng.Head, err)
+		}
+	} else {
+		symlinkSet, submoduleSet, err = listWorkingTreeSpecialEntries(rx)
+		if err != nil {
+			return res, fmt.Errorf("inspect working tree index entries: %w", err)
 		}
 	}
 
@@ -359,12 +487,14 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	npmLockModified := make(map[string]bool)
 	npmLockDeleted := make(map[string]bool)
 	reportedLockSymlink := make(map[string]bool)
+	scannedNPMLockUni := make(map[string]bool)
+	reportedNPMLockReadErr := make(map[string]bool)
 
 	recordPNPMSelectorDir := func(p string) {
 		if p == "" {
 			return
 		}
-		b := filepath.Base(p)
+		b := path.Base(p)
 		if strings.EqualFold(b, "package.json") || strings.EqualFold(b, ".npmrc") {
 			d := path.Dir(p)
 			if _, exists := touchedPNPMSelectorDirs[d]; !exists {
@@ -404,7 +534,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				if lowerOld == ".cargo/config" || strings.HasSuffix(lowerOld, "/.cargo/config") {
 					activatedCargoTOMLs[ch.oldPath+".toml"] = true
 				}
-				if filepath.Base(ch.oldPath) == ".pnpmfile.mjs" {
+				if path.Base(ch.oldPath) == ".pnpmfile.mjs" {
 					activatedPNPMFiles[siblingPath(ch.oldPath, ".pnpmfile.cjs")] = true
 				}
 			}
@@ -427,28 +557,54 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 
 			var baseMaj, headMaj int
 			var baseHas, headHas bool
+			reportPNPMMissing := func(filePath string, readErr error) {
+				if !isMissingGitObjectError(readErr) {
+					return
+				}
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:      "VLT014",
+					Severity:    finding.SeverityHigh,
+					Category:    "coverage",
+					Title:       "Package manager config could not be read offline from git object store",
+					Detail:      lockfile.RedactErrorText(readErr.Error()),
+					File:        filePath,
+					Fingerprint: "pnpm-selector-missing-obj:" + filePath,
+				})
+			}
 			if effectiveBase != "" {
-				if bd, err := readFileAt(workTreeRoot, effectiveBase, pkgPath, maxDiffFileBytes); err == nil && len(bd) > 0 {
+				if bd, err := readFileAt(rx, effectiveBase, pkgPath, maxDiffFileBytes); err == nil && len(bd) > 0 {
 					baseMaj, baseHas = extractPNPMMajorVersion(bd)
+				} else if err != nil {
+					reportPNPMMissing(pkgPath, err)
 				}
 			}
-			if ex, isSym, err := pathExistsAtHead(workTreeRoot, rng.Head, pkgPath, symlinkSet); err == nil && ex && !isSym {
-				if hd, err := readFileAt(workTreeRoot, rng.Head, pkgPath, maxDiffFileBytes); err == nil && len(hd) > 0 {
+			if ex, isSym, err := pathExistsAtHead(rx, rng.Head, pkgPath, symlinkSet); err == nil && ex && !isSym {
+				if hd, err := readFileAt(rx, rng.Head, pkgPath, maxDiffFileBytes); err == nil && len(hd) > 0 {
 					headMaj, headHas = extractPNPMMajorVersion(hd)
+				} else if err != nil {
+					reportPNPMMissing(pkgPath, err)
 				}
+			} else if err != nil {
+				reportPNPMMissing(pkgPath, err)
 			}
 
 			var basePF, headPF string
 			var basePFUncertain, headPFUncertain bool
 			if effectiveBase != "" {
-				if bd, err := readFileAt(workTreeRoot, effectiveBase, npmrcPath, maxDiffFileBytes); err == nil && len(bd) > 0 {
+				if bd, err := readFileAt(rx, effectiveBase, npmrcPath, maxDiffFileBytes); err == nil && len(bd) > 0 {
 					basePF, basePFUncertain = scanner.ExtractNPMRCPNPMFile(bd)
+				} else if err != nil {
+					reportPNPMMissing(npmrcPath, err)
 				}
 			}
-			if ex, isSym, err := pathExistsAtHead(workTreeRoot, rng.Head, npmrcPath, symlinkSet); err == nil && ex && !isSym {
-				if hd, err := readFileAt(workTreeRoot, rng.Head, npmrcPath, maxDiffFileBytes); err == nil && len(hd) > 0 {
+			if ex, isSym, err := pathExistsAtHead(rx, rng.Head, npmrcPath, symlinkSet); err == nil && ex && !isSym {
+				if hd, err := readFileAt(rx, rng.Head, npmrcPath, maxDiffFileBytes); err == nil && len(hd) > 0 {
 					headPF, headPFUncertain = scanner.ExtractNPMRCPNPMFile(hd)
+				} else if err != nil {
+					reportPNPMMissing(npmrcPath, err)
 				}
+			} else if err != nil {
+				reportPNPMMissing(npmrcPath, err)
 			}
 
 			pkgChanged := baseHas != headHas || baseMaj != headMaj
@@ -457,8 +613,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				continue
 			}
 			allowUnpinned := npmrcChanged && !baseHas && !headHas
-			baseHook, baseUncertain, _ := selectedPNPMHookAt(workTreeRoot, effectiveBase, dir, baseMaj, baseHas, nil, allowUnpinned)
-			headHook, headUncertain, headReason := selectedPNPMHookAt(workTreeRoot, rng.Head, dir, headMaj, headHas, symlinkSet, allowUnpinned)
+			baseHook, baseUncertain, _ := selectedPNPMHookAt(rx, effectiveBase, dir, baseMaj, baseHas, nil, allowUnpinned)
+			headHook, headUncertain, headReason := selectedPNPMHookAt(rx, rng.Head, dir, headMaj, headHas, symlinkSet, allowUnpinned)
 			if headUncertain {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
 					RuleID:      "VLT014",
@@ -487,14 +643,15 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			}
 			if lockfile.IsSupportedLockfile(ch.oldPath) && !isNPMLockfileName(ch.oldPath) {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Lockfile removed or moved in diff",
-					Detail:   "removing or moving a lockfile changes dependency pinning and cooldown coverage",
-					File:     ch.oldPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Lockfile removed or moved in diff",
+					Detail:        "removing or moving a lockfile changes dependency pinning and cooldown coverage",
+					File:          ch.oldPath,
+					CoverageCheck: "lockfiles",
 				})
 			}
-			if strings.EqualFold(filepath.Base(ch.oldPath), ".vetlo.json") && (ch.status == "D" || !strings.EqualFold(filepath.Base(ch.newPath), ".vetlo.json")) {
+			if strings.EqualFold(path.Base(ch.oldPath), ".vetlo.json") && (ch.status == "D" || !strings.EqualFold(path.Base(ch.newPath), ".vetlo.json")) {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
 					RuleID:   "VLT013",
 					Severity: finding.SeverityHigh,
@@ -503,8 +660,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					File:     ch.oldPath,
 				})
 			}
-			if strings.EqualFold(filepath.Base(ch.oldPath), ".npmrc") && effectiveBase != "" {
-				baseData, baseReadErr := readFileAt(workTreeRoot, effectiveBase, ch.oldPath, maxDiffFileBytes)
+			if strings.EqualFold(path.Base(ch.oldPath), ".npmrc") && effectiveBase != "" {
+				baseData, baseReadErr := readFileAt(rx, effectiveBase, ch.oldPath, maxDiffFileBytes)
 				if baseReadErr != nil {
 					res.NewFindings = append(res.NewFindings, finding.Finding{
 						RuleID:   "VLT014",
@@ -529,7 +686,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		modifiedFiles[ch.newPath] = true
 		touchedFiles[ch.newPath] = true
 
-		if strings.EqualFold(filepath.Base(ch.newPath), ".vetlo.json") {
+		if strings.EqualFold(path.Base(ch.newPath), ".vetlo.json") {
 			res.NewFindings = append(res.NewFindings, finding.Finding{
 				RuleID:   "VLT013",
 				Severity: finding.SeverityHigh,
@@ -539,11 +696,42 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			})
 		}
 
+		// Catch git submodules (mode 160000 commit) BEFORE extension filtering so nested
+		// submodule additions or commit-pointer updates are never silently skipped.
+		isSubmodule := submoduleSet[ch.newPath]
+		if isSubmodule && rng.Head == "" && ch.status == "T" {
+			if workTreeRoot.IsSymlink(ch.newPath) {
+				isSubmodule = false
+			} else if f, openErr := workTreeRoot.OpenFileReadOnly(filepath.FromSlash(ch.newPath)); openErr == nil {
+				_ = f.Close()
+				isSubmodule = false
+			}
+		}
+		if isSubmodule {
+			if lockfile.IsUnsupportedLockfile(ch.newPath) {
+				res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, ch.newPath)
+			}
+			res.NewFindings = append(res.NewFindings, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       "Git submodule added or modified in diff",
+				Detail:      "vetlo does not inspect nested git submodule contents; review submodule commit and contents manually",
+				File:        ch.newPath,
+				Fingerprint: "submodule:" + ch.newPath,
+			})
+			continue
+		}
+
 		// Catch symlinked directories/files (e.g. .vscode -> .config/dev, git mode 120000)
 		// BEFORE filtering by extension.
 		isSym := false
 		if rng.Head == "" {
-			isSym = workTreeRoot.IsSymlink(ch.newPath)
+			if ch.status == "T" {
+				isSym = workTreeRoot.IsSymlink(ch.newPath)
+			} else {
+				isSym = workTreeRoot.IsSymlink(ch.newPath) || symlinkSet[ch.newPath]
+			}
 		} else {
 			isSym = symlinkSet[ch.newPath]
 		}
@@ -551,14 +739,20 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			if lockfile.IsUnsupportedLockfile(ch.newPath) {
 				res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, ch.newPath)
 			}
-			if scanner.IsSecurityRelevantSymlink(ch.newPath) || lockfile.IsSupportedLockfile(ch.newPath) {
+			isLockSym := lockfile.IsSupportedLockfile(ch.newPath)
+			if scanner.IsSecurityRelevantSymlink(ch.newPath) || isLockSym {
 				reportedLockSymlink[ch.newPath] = true
+				covCheck := "static"
+				if isLockSym {
+					covCheck = "lockfiles"
+				}
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Symlinked security-relevant path added or modified in diff",
-					Detail:   "vetlo does not follow symlinks; inspect symlink target manually",
-					File:     ch.newPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Symlinked security-relevant path added or modified in diff",
+					Detail:        "vetlo does not follow symlinks; inspect symlink target manually",
+					File:          ch.newPath,
+					CoverageCheck: covCheck,
 				})
 			}
 			continue
@@ -570,7 +764,33 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		}
 
 		if isNPMLockfileName(ch.newPath) {
-			// Handled per directory in deterministic snapshot-precedence order below.
+			// Scan every changed/added npm lockfile (both package-lock.json and npm-shrinkwrap.json)
+			// for new hidden Unicode findings before applying shrinkwrap precedence to dependency diffs.
+			headData, readErr := readFileAt(rx, rng.Head, ch.newPath, maxDiffLockfileBytes)
+			if readErr != nil {
+				reportedNPMLockReadErr[ch.newPath] = true
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "Changed lockfile could not be read safely",
+					Detail:        lockfile.RedactErrorText(readErr.Error()),
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+			} else {
+				scannedNPMLockUni[ch.newPath] = true
+				if headUni := scanner.ScanHiddenUnicode(ch.newPath, headData); len(headUni) > 0 {
+					var baseUni []finding.Finding
+					if ch.status != "A" && ch.oldPath == ch.newPath && effectiveBase != "" {
+						if bd, rdErr := readFileAt(rx, effectiveBase, ch.oldPath, maxDiffLockfileBytes); rdErr == nil && len(bd) > 0 {
+							baseUni = scanner.ScanHiddenUnicode(ch.newPath, bd)
+						}
+					}
+					res.NewFindings = append(res.NewFindings, diffFindings(baseUni, headUni)...)
+				}
+			}
+			// Dependency comparison is handled per directory in deterministic snapshot-precedence order below.
 			continue
 		}
 
@@ -585,15 +805,25 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			limit = int64(maxDiffLockfileBytes)
 		}
 
-		headData, err := readFileAt(workTreeRoot, rng.Head, ch.newPath, limit)
+		headData, err := readFileAt(rx, rng.Head, ch.newPath, limit)
 		if err != nil {
-			if isLock || isSec {
+			if isLock || isSec || isMissingGitObjectError(err) {
+				title := "Changed security-relevant file could not be read safely"
+				if !isLock && !isSec {
+					title = "Changed file could not be read offline from git object store"
+				}
+				covCheck := "static"
+				if isLock {
+					covCheck = "lockfiles"
+				}
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Changed security-relevant file could not be read safely",
-					Detail:   err.Error(),
-					File:     ch.newPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         title,
+					Detail:        lockfile.RedactErrorText(err.Error()),
+					File:          ch.newPath,
+					CoverageCheck: covCheck,
 				})
 			}
 			continue
@@ -601,34 +831,53 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 
 		if isLock {
 			res.Lockfiles = append(res.Lockfiles, ch.newPath)
-			headPkgs, err := lockfile.Parse(ch.newPath, headData)
-			if err != nil {
-				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Changed lockfile could not be parsed",
-					Detail:   err.Error(),
-					File:     ch.newPath,
-				})
-				continue
-			}
-
 			baseLockPath := ""
 			if ch.status != "A" && ch.oldPath == ch.newPath && lockfile.IsSupportedLockfile(ch.oldPath) {
 				baseLockPath = ch.oldPath
 			}
+			headUni := scanner.ScanHiddenUnicode(ch.newPath, headData)
+			headPkgs, err := lockfile.Parse(ch.newPath, headData)
+			if err != nil {
+				if len(headUni) > 0 {
+					var baseUni []finding.Finding
+					if baseLockPath != "" && effectiveBase != "" {
+						if bd, rdErr := readFileAt(rx, effectiveBase, baseLockPath, limit); rdErr == nil && len(bd) > 0 {
+							baseUni = scanner.ScanHiddenUnicode(ch.newPath, bd)
+						}
+					}
+					res.NewFindings = append(res.NewFindings, diffFindings(baseUni, headUni)...)
+				}
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Changed lockfile could not be parsed",
+					Detail:        err.Error(),
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+				continue
+			}
 
 			var basePkgs []lockfile.Package
+			var baseData []byte
 			if baseLockPath != "" {
-				basePkgs, res.NewFindings = loadBaselineLockfile(workTreeRoot, effectiveBase, baseLockPath, ch.newPath, limit, res.NewFindings)
+				basePkgs, baseData, res.NewFindings = loadBaselineLockfile(rx, effectiveBase, baseLockPath, ch.newPath, limit, res.NewFindings)
+			}
+			if len(headUni) > 0 {
+				var baseUni []finding.Finding
+				if len(baseData) > 0 {
+					baseUni = scanner.ScanHiddenUnicode(ch.newPath, baseData)
+				}
+				res.NewFindings = append(res.NewFindings, diffFindings(baseUni, headUni)...)
 			}
 			if len(basePkgs) > 0 && len(headPkgs) == 0 {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Lockfile had packages at base but parsed 0 packages at head",
-					Detail:   fmt.Sprintf("base had %d package(s); verify lockfile was not truncated or reformatted to evade inspection", len(basePkgs)),
-					File:     ch.newPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Lockfile had packages at base but parsed 0 packages at head",
+					Detail:        fmt.Sprintf("base had %d package(s); verify lockfile was not truncated or reformatted to evade inspection", len(basePkgs)),
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
 				})
 				continue
 			}
@@ -640,7 +889,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		// Cargo ignores .cargo/config.toml when a sibling .cargo/config exists at head.
 		if isCargoConfigTOMLPath(ch.newPath) {
 			sibCargo := siblingPath(ch.newPath, "config")
-			sibExists, sibSym, sibErr := pathExistsAtHead(workTreeRoot, rng.Head, sibCargo, symlinkSet)
+			sibExists, sibSym, sibErr := pathExistsAtHead(rx, rng.Head, sibCargo, symlinkSet)
 			if sibErr == nil && sibExists && !sibSym {
 				continue
 			}
@@ -649,7 +898,17 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		var baseData []byte
 		var baseReadErr error
 		if ch.status != "A" && ch.oldPath != "" {
-			baseData, baseReadErr = readFileAt(workTreeRoot, effectiveBase, ch.oldPath, limit)
+			baseData, baseReadErr = readFileAt(rx, effectiveBase, ch.oldPath, limit)
+			if baseReadErr != nil && isMissingGitObjectError(baseReadErr) && !(strings.EqualFold(path.Base(ch.newPath), ".npmrc") && ch.oldPath == ch.newPath) {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:   "VLT014",
+					Severity: finding.SeverityHigh,
+					Category: "coverage",
+					Title:    "Baseline file could not be read offline from git object store",
+					Detail:   fmt.Sprintf("could not inspect baseline %s at %s (%s)", ch.oldPath, effectiveBase, lockfile.RedactErrorText(baseReadErr.Error())),
+					File:     ch.newPath,
+				})
+			}
 		}
 
 		headFindings := scanner.ScanFile(ch.newPath, headData)
@@ -660,7 +919,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		if ch.oldPath == ch.newPath && len(baseData) > 0 && !activatedCargoTOMLs[ch.newPath] && !activatedPNPMFiles[ch.newPath] {
 			baseFindings = scanner.ScanFile(ch.oldPath, baseData)
 		}
-		if strings.EqualFold(filepath.Base(ch.newPath), ".npmrc") {
+		if strings.EqualFold(path.Base(ch.newPath), ".npmrc") {
 			// pnpm 11 stopped reading `pnpmfile=` from .npmrc: when sibling package.json
 			// positively pins pnpm >= 11, filter out inactive direct `pnpmfile` VLT008 findings.
 			filterPNPM11NPMRC := func(ref string, syms map[string]bool, in []finding.Finding) []finding.Finding {
@@ -668,8 +927,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					return in
 				}
 				pkgSib := siblingPath(ch.newPath, "package.json")
-				if ex, isSym, exErr := pathExistsAtHead(workTreeRoot, ref, pkgSib, syms); exErr == nil && ex && !isSym {
-					if pkgData, rdErr := readFileAt(workTreeRoot, ref, pkgSib, maxDiffFileBytes); rdErr == nil && len(pkgData) > 0 {
+				if ex, isSym, exErr := pathExistsAtHead(rx, ref, pkgSib, syms); exErr == nil && ex && !isSym {
+					if pkgData, rdErr := readFileAt(rx, ref, pkgSib, maxDiffFileBytes); rdErr == nil && len(pkgData) > 0 {
 						if maj, has := extractPNPMMajorVersion(pkgData); has && maj >= 11 {
 							out := make([]finding.Finding, 0, len(in))
 							for _, f := range in {
@@ -689,7 +948,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				baseFindings = filterPNPM11NPMRC(effectiveBase, nil, baseFindings)
 			}
 		}
-		if strings.EqualFold(filepath.Base(ch.newPath), ".npmrc") && ch.status != "A" && ch.oldPath == ch.newPath {
+		if strings.EqualFold(path.Base(ch.newPath), ".npmrc") && ch.status != "A" && ch.oldPath == ch.newPath {
 			if baseReadErr != nil {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
 					RuleID:   "VLT014",
@@ -724,10 +983,10 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		}
 		sort.Strings(npmDirs)
 		for _, d := range npmDirs {
-			headSnap := inspectNPMLockDirAt(workTreeRoot, rng.Head, d)
+			headSnap := inspectNPMLockDirAt(rx, rng.Head, d)
 			var baseSnap npmLockDirSnapshot
 			if effectiveBase != "" {
-				baseSnap = inspectNPMLockDirAt(workTreeRoot, effectiveBase, d)
+				baseSnap = inspectNPMLockDirAt(rx, effectiveBase, d)
 			}
 
 			swPath := headSnap.swPath
@@ -755,22 +1014,24 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			case npmFileAmbiguous:
 				headSWIndeterminate = true
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Category: "coverage",
-					Title:    "Multiple case-variant npm-shrinkwrap.json entries exist at head",
-					Detail:   fmt.Sprintf("ambiguous shrinkwrap paths (%s); inspect effective npm lockfile manually", strings.Join(headSnap.swAmbig, ", ")),
-					File:     swPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "Multiple case-variant npm-shrinkwrap.json entries exist at head",
+					Detail:        fmt.Sprintf("ambiguous shrinkwrap paths (%s); inspect effective npm lockfile manually", strings.Join(headSnap.swAmbig, ", ")),
+					File:          swPath,
+					CoverageCheck: "lockfiles",
 				})
 			case npmFileNonRegular:
 				headSWIndeterminate = true
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Category: "coverage",
-					Title:    "Non-regular npm-shrinkwrap.json makes lockfile selection indeterminate",
-					Detail:   fmt.Sprintf("%s is not a regular file at head; inspect effective npm lockfile manually", swPath),
-					File:     swPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "Non-regular npm-shrinkwrap.json makes lockfile selection indeterminate",
+					Detail:        fmt.Sprintf("%s is not a regular file at head; inspect effective npm lockfile manually", swPath),
+					File:          swPath,
+					CoverageCheck: "lockfiles",
 				})
 			case npmFileErr:
 				headSWIndeterminate = true
@@ -779,24 +1040,26 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					errMsg = lockfile.RedactErrorText(headSWErr.Error())
 				}
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Category: "coverage",
-					Title:    "Head npm-shrinkwrap.json lookup failed",
-					Detail:   fmt.Sprintf("could not inspect %s (%s)", swPath, errMsg),
-					File:     swPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "Head npm-shrinkwrap.json lookup failed",
+					Detail:        fmt.Sprintf("could not inspect %s (%s)", swPath, errMsg),
+					File:          swPath,
+					CoverageCheck: "lockfiles",
 				})
 			case npmFileSymlink:
 				headSWIndeterminate = true
 				if !reportedLockSymlink[swPath] {
 					reportedLockSymlink[swPath] = true
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Symlinked npm-shrinkwrap.json at head could not be inspected",
-						Detail:   "vetlo does not follow symlinks; inspect " + swPath + " manually",
-						File:     swPath,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Category:      "coverage",
+						Title:         "Symlinked npm-shrinkwrap.json at head could not be inspected",
+						Detail:        "vetlo does not follow symlinks; inspect " + swPath + " manually",
+						File:          swPath,
+						CoverageCheck: "lockfiles",
 					})
 				}
 			}
@@ -805,21 +1068,23 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				switch headPkg {
 				case npmFileAmbiguous:
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Multiple case-variant package-lock.json entries exist at head",
-						Detail:   fmt.Sprintf("ambiguous lockfile paths (%s); inspect effective npm lockfile manually", strings.Join(headSnap.pkgAmbig, ", ")),
-						File:     pkgPath,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Category:      "coverage",
+						Title:         "Multiple case-variant package-lock.json entries exist at head",
+						Detail:        fmt.Sprintf("ambiguous lockfile paths (%s); inspect effective npm lockfile manually", strings.Join(headSnap.pkgAmbig, ", ")),
+						File:          pkgPath,
+						CoverageCheck: "lockfiles",
 					})
 				case npmFileNonRegular:
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Non-regular package-lock.json could not be inspected",
-						Detail:   fmt.Sprintf("%s is not a regular file at head; inspect manually", pkgPath),
-						File:     pkgPath,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Category:      "coverage",
+						Title:         "Non-regular package-lock.json could not be inspected",
+						Detail:        fmt.Sprintf("%s is not a regular file at head; inspect manually", pkgPath),
+						File:          pkgPath,
+						CoverageCheck: "lockfiles",
 					})
 				case npmFileErr:
 					errMsg := "unreadable entry"
@@ -827,23 +1092,25 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 						errMsg = lockfile.RedactErrorText(headPkgErr.Error())
 					}
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Head package-lock.json lookup failed",
-						Detail:   fmt.Sprintf("could not inspect %s (%s)", pkgPath, errMsg),
-						File:     pkgPath,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Category:      "coverage",
+						Title:         "Head package-lock.json lookup failed",
+						Detail:        fmt.Sprintf("could not inspect %s (%s)", pkgPath, errMsg),
+						File:          pkgPath,
+						CoverageCheck: "lockfiles",
 					})
 				case npmFileSymlink:
 					if !reportedLockSymlink[pkgPath] {
 						reportedLockSymlink[pkgPath] = true
 						res.NewFindings = append(res.NewFindings, finding.Finding{
-							RuleID:   "VLT014",
-							Severity: finding.SeverityHigh,
-							Category: "coverage",
-							Title:    "Symlinked package-lock.json at head could not be inspected",
-							Detail:   "vetlo does not follow symlinks; inspect " + pkgPath + " manually",
-							File:     pkgPath,
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Category:      "coverage",
+							Title:         "Symlinked package-lock.json at head could not be inspected",
+							Detail:        "vetlo does not follow symlinks; inspect " + pkgPath + " manually",
+							File:          pkgPath,
+							CoverageCheck: "lockfiles",
 						})
 					}
 				}
@@ -873,12 +1140,13 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 						detail = fmt.Sprintf("could not inspect baseline %s at %s (%s)", swPath, effectiveBase, lockfile.RedactErrorText(baseSWErr.Error()))
 					}
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Baseline npm-shrinkwrap.json could not be inspected for diff comparison",
-						Detail:   detail,
-						File:     reportFile,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Category:      "coverage",
+						Title:         "Baseline npm-shrinkwrap.json could not be inspected for diff comparison",
+						Detail:        detail,
+						File:          reportFile,
+						CoverageCheck: "lockfiles",
 					})
 				case npmFileEffective:
 					baseLockPath = baseSnap.swPath
@@ -895,12 +1163,13 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 							detail = fmt.Sprintf("could not inspect baseline %s at %s (%s)", pkgPath, effectiveBase, lockfile.RedactErrorText(basePkgErr.Error()))
 						}
 						res.NewFindings = append(res.NewFindings, finding.Finding{
-							RuleID:   "VLT014",
-							Severity: finding.SeverityHigh,
-							Category: "coverage",
-							Title:    "Baseline package-lock.json could not be inspected for diff comparison",
-							Detail:   detail,
-							File:     reportFile,
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Category:      "coverage",
+							Title:         "Baseline package-lock.json could not be inspected for diff comparison",
+							Detail:        detail,
+							File:          reportFile,
+							CoverageCheck: "lockfiles",
 						})
 					case npmFileEffective, npmFileEmpty:
 						baseLockPath = baseSnap.pkgPath
@@ -910,11 +1179,12 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 
 			if baseLockPath != "" && headLockPath == "" && (npmLockDeleted[baseLockPath] || !headSWIndeterminate) {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Lockfile removed or moved in diff",
-					Detail:   "removing or moving a lockfile changes dependency pinning and cooldown coverage",
-					File:     baseLockPath,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Lockfile removed or moved in diff",
+					Detail:        "removing or moving a lockfile changes dependency pinning and cooldown coverage",
+					File:          baseLockPath,
+					CoverageCheck: "lockfiles",
 				})
 				continue
 			}
@@ -949,11 +1219,12 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			// `package-lock.json` -> `Package-Lock.json` removes Linux dependency pinning).
 			if exactBaseLock != "" && exactHeadLock == "" && !headSWIndeterminate && headLockPath != "" {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Lockfile removed or moved in diff",
-					Detail:   fmt.Sprintf("exact-case Linux lockfile %s is no longer present at head; case-only rename removes Linux dependency pinning", exactBaseLock),
-					File:     exactBaseLock,
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Lockfile removed or moved in diff",
+					Detail:        fmt.Sprintf("exact-case Linux lockfile %s is no longer present at head; case-only rename removes Linux dependency pinning", exactBaseLock),
+					File:          exactBaseLock,
+					CoverageCheck: "lockfiles",
 				})
 			}
 			if exactHeadLock != "" {
@@ -965,42 +1236,75 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				if !needsDiff {
 					continue
 				}
-				headData, readErr := readFileAt(workTreeRoot, rng.Head, lp.headPath, maxDiffLockfileBytes)
+				headData, readErr := readFileAt(rx, rng.Head, lp.headPath, maxDiffLockfileBytes)
 				if readErr != nil {
-					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Changed lockfile could not be read safely",
-						Detail:   lockfile.RedactErrorText(readErr.Error()),
-						File:     lp.headPath,
-					})
+					if !reportedNPMLockReadErr[lp.headPath] {
+						reportedNPMLockReadErr[lp.headPath] = true
+						res.NewFindings = append(res.NewFindings, finding.Finding{
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Category:      "coverage",
+							Title:         "Changed lockfile could not be read safely",
+							Detail:        lockfile.RedactErrorText(readErr.Error()),
+							File:          lp.headPath,
+							CoverageCheck: "lockfiles",
+						})
+					}
 					continue
 				}
 				res.Lockfiles = append(res.Lockfiles, lp.headPath)
+				var headUni []finding.Finding
+				if !scannedNPMLockUni[lp.headPath] {
+					headUni = scanner.ScanHiddenUnicode(lp.headPath, headData)
+				}
 				headPkgs, parseErr := lockfile.Parse(lp.headPath, headData)
 				if parseErr != nil {
+					if !scannedNPMLockUni[lp.headPath] {
+						scannedNPMLockUni[lp.headPath] = true
+						if len(headUni) > 0 {
+							var baseUni []finding.Finding
+							if lp.basePath != "" && lp.basePath == lp.headPath && effectiveBase != "" {
+								if bd, rdErr := readFileAt(rx, effectiveBase, lp.basePath, maxDiffLockfileBytes); rdErr == nil && len(bd) > 0 {
+									baseUni = scanner.ScanHiddenUnicode(lp.headPath, bd)
+								}
+							}
+							res.NewFindings = append(res.NewFindings, diffFindings(baseUni, headUni)...)
+						}
+					}
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Category: "coverage",
-						Title:    "Changed lockfile could not be parsed",
-						Detail:   parseErr.Error(),
-						File:     lp.headPath,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Category:      "coverage",
+						Title:         "Changed lockfile could not be parsed",
+						Detail:        parseErr.Error(),
+						File:          lp.headPath,
+						CoverageCheck: "lockfiles",
 					})
 					continue
 				}
 				var basePkgs []lockfile.Package
+				var baseData []byte
 				if lp.basePath != "" {
-					basePkgs, res.NewFindings = loadBaselineLockfile(workTreeRoot, effectiveBase, lp.basePath, lp.headPath, maxDiffLockfileBytes, res.NewFindings)
+					basePkgs, baseData, res.NewFindings = loadBaselineLockfile(rx, effectiveBase, lp.basePath, lp.headPath, maxDiffLockfileBytes, res.NewFindings)
+				}
+				if !scannedNPMLockUni[lp.headPath] {
+					scannedNPMLockUni[lp.headPath] = true
+					if len(headUni) > 0 {
+						var baseUni []finding.Finding
+						if lp.basePath != "" && lp.basePath == lp.headPath && len(baseData) > 0 {
+							baseUni = scanner.ScanHiddenUnicode(lp.headPath, baseData)
+						}
+						res.NewFindings = append(res.NewFindings, diffFindings(baseUni, headUni)...)
+					}
 				}
 				if len(basePkgs) > 0 && len(headPkgs) == 0 {
 					res.NewFindings = append(res.NewFindings, finding.Finding{
-						RuleID:   "VLT014",
-						Severity: finding.SeverityHigh,
-						Title:    "Lockfile had packages at base but parsed 0 packages at head",
-						Detail:   fmt.Sprintf("base %s had %d package(s); verify %s was not truncated or reformatted to evade inspection", lp.basePath, len(basePkgs), lp.headPath),
-						File:     lp.headPath,
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Lockfile had packages at base but parsed 0 packages at head",
+						Detail:        fmt.Sprintf("base %s had %d package(s); verify %s was not truncated or reformatted to evade inspection", lp.basePath, len(basePkgs), lp.headPath),
+						File:          lp.headPath,
+						CoverageCheck: "lockfiles",
 					})
 					continue
 				}
@@ -1019,8 +1323,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		}
 		sort.Strings(cargoDirs)
 		for _, d := range cargoDirs {
-			baseEff, basePrimary, baseUncertain, baseReason := loadEffectiveCargoSourceReplacementsAt(workTreeRoot, effectiveBase, d, nil)
-			headEff, headPrimary, headUncertain, headReason := loadEffectiveCargoSourceReplacementsAt(workTreeRoot, rng.Head, d, symlinkSet)
+			baseEff, basePrimary, baseUncertain, baseReason := loadEffectiveCargoSourceReplacementsAt(rx, effectiveBase, d, nil)
+			headEff, headPrimary, headUncertain, headReason := loadEffectiveCargoSourceReplacementsAt(rx, rng.Head, d, symlinkSet)
 			reportFile := headPrimary
 			if reportFile == "" {
 				reportFile = basePrimary
@@ -1100,7 +1404,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		for _, tomlPath := range tomlPaths {
 			isSym := false
 			if rng.Head == "" {
-				isSym = workTreeRoot.IsSymlink(tomlPath)
+				isSym = workTreeRoot.IsSymlink(tomlPath) || symlinkSet[tomlPath]
 			} else {
 				isSym = symlinkSet[tomlPath]
 			}
@@ -1114,16 +1418,11 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				})
 				continue
 			}
-			headData, readErr := readFileAt(workTreeRoot, rng.Head, tomlPath, maxDiffFileBytes)
+			headData, readErr := readFileAt(rx, rng.Head, tomlPath, maxDiffFileBytes)
 			if readErr != nil {
 				// Absence of sibling .cargo/config.toml is normal; only report real read/size/lookup errors.
-				if errors.Is(readErr, os.ErrNotExist) {
+				if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, ErrFileNotFound) {
 					continue
-				}
-				if rng.Head != "" {
-					if exists, checkErr := gitPathExistsAtRef(workTreeRoot, rng.Head, tomlPath); checkErr == nil && !exists {
-						continue
-					}
 				}
 				res.NewFindings = append(res.NewFindings, finding.Finding{
 					RuleID:   "VLT014",
@@ -1151,7 +1450,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		for _, pnpmPath := range pnpmPaths {
 			isSym := false
 			if rng.Head == "" {
-				isSym = workTreeRoot.IsSymlink(pnpmPath)
+				isSym = workTreeRoot.IsSymlink(pnpmPath) || symlinkSet[pnpmPath]
 			} else {
 				isSym = symlinkSet[pnpmPath]
 			}
@@ -1160,27 +1459,22 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					RuleID:   "VLT014",
 					Severity: finding.SeverityHigh,
 					Category: "coverage",
-					Title:    fmt.Sprintf("Activated symlinked %s could not be inspected", filepath.Base(pnpmPath)),
+					Title:    fmt.Sprintf("Activated symlinked %s could not be inspected", path.Base(pnpmPath)),
 					Detail:   "precedence change activated symlinked " + pnpmPath + "; inspect manually",
 					File:     pnpmPath,
 				})
 				continue
 			}
-			headData, readErr := readFileAt(workTreeRoot, rng.Head, pnpmPath, maxDiffFileBytes)
+			headData, readErr := readFileAt(rx, rng.Head, pnpmPath, maxDiffFileBytes)
 			if readErr != nil {
-				if errors.Is(readErr, os.ErrNotExist) {
+				if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, ErrFileNotFound) {
 					continue
-				}
-				if rng.Head != "" {
-					if exists, checkErr := gitPathExistsAtRef(workTreeRoot, rng.Head, pnpmPath); checkErr == nil && !exists {
-						continue
-					}
 				}
 				res.NewFindings = append(res.NewFindings, finding.Finding{
 					RuleID:   "VLT014",
 					Severity: finding.SeverityHigh,
 					Category: "coverage",
-					Title:    fmt.Sprintf("Activated %s could not be read safely", filepath.Base(pnpmPath)),
+					Title:    fmt.Sprintf("Activated %s could not be read safely", path.Base(pnpmPath)),
 					Detail:   lockfile.RedactErrorText(readErr.Error()),
 					File:     pnpmPath,
 				})
@@ -1210,9 +1504,11 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	if len(touchedFiles) > 0 {
 		var baseSymlinkSet map[string]bool
 		if effectiveBase != "" {
-			if bs, err := listSymlinksAtRef(workTreeRoot, effectiveBase); err == nil {
-				baseSymlinkSet = bs
+			bs, _, err := listTreeSpecialEntriesAtRef(rx, effectiveBase)
+			if err != nil {
+				return res, fmt.Errorf("inspect baseline tree entries at %s: %w", effectiveBase, err)
 			}
+			baseSymlinkSet = bs
 		}
 		reportedVLT014 := map[string]bool{}
 		for _, f := range res.NewFindings {
@@ -1221,7 +1517,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			}
 		}
 
-		hookManifests, discoveryFindings, err := listHookManifests(workTreeRoot, rng.Head, symlinkSet)
+		hookManifests, discoveryFindings, err := listHookManifests(rx, rng.Head, symlinkSet)
 		if err != nil {
 			res.NewFindings = append(res.NewFindings, finding.Finding{
 				RuleID:   "VLT014",
@@ -1260,11 +1556,11 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			if headFileIdx.loaded {
 				return
 			}
-			headFileIdx = loadRepoFileIndex(workTreeRoot, rng.Head, wtDeletedOnly)
+			headFileIdx = loadRepoFileIndex(rx, rng.Head, wtDeletedOnly)
 			if headFileIdx.loadErr == nil {
 				trackedByLower = headFileIdx.allByLower
 				trackedPrefixesByLower = headFileIdx.prefixesByLower
-				if rng.Head == "" && len(symlinkByLower) == 0 {
+				if rng.Head == "" {
 					symlinkByLower = headFileIdx.symlinkByLower
 				}
 			}
@@ -1274,7 +1570,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				return nil
 			}
 			if !baseFileIdx.loaded {
-				baseFileIdx = loadRepoFileIndex(workTreeRoot, effectiveBase, nil)
+				baseFileIdx = loadRepoFileIndex(rx, effectiveBase, nil)
 			}
 			return &baseFileIdx
 		}
@@ -1287,11 +1583,11 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			// at head (checking the retained working-tree handle for unstaged deletions).
 			if isCargoConfigTOMLPath(manifestPath) {
 				sibCargo := siblingPath(manifestPath, "config")
-				if sibExists, sibSym, sibErr := pathExistsAtHead(workTreeRoot, rng.Head, sibCargo, symlinkSet); sibErr == nil && sibExists && !sibSym {
+				if sibExists, sibSym, sibErr := pathExistsAtHead(rx, rng.Head, sibCargo, symlinkSet); sibErr == nil && sibExists && !sibSym {
 					continue
 				}
 			}
-			data, readErr := readFileAt(workTreeRoot, rng.Head, manifestPath, maxDiffFileBytes)
+			data, readErr := readFileAt(rx, rng.Head, manifestPath, maxDiffFileBytes)
 			if readErr != nil {
 				if rng.Head == "" && errors.Is(readErr, os.ErrNotExist) {
 					continue
@@ -1318,7 +1614,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				if composeCfgErr != nil {
 					extractOpts.ComposeMountErr = composeCfgErr
 				} else {
-					mounts, mErr := loadComposeServiceMountsAtHead(workTreeRoot, rng.Head, symlinkSet, composeFiles, composeService)
+					mounts, mErr := loadComposeServiceMountsAtHead(rx, rng.Head, symlinkSet, composeFiles, composeService)
 					extractOpts.ComposeMounts = mounts
 					extractOpts.ComposeMountErr = mErr
 					extractOpts.HasComposeMounts = mErr == nil
@@ -1344,10 +1640,10 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			// pnpm 11 stopped reading `pnpmfile=` from .npmrc: when a sibling package.json
 			// positively pins pnpm >= 11, drop inactive .npmrc pnpmfile hook refs so editing
 			// an obsolete custom file does not produce a false VLT008.
-			if strings.EqualFold(filepath.Base(manifestPath), ".npmrc") && len(refs) > 0 {
+			if strings.EqualFold(path.Base(manifestPath), ".npmrc") && len(refs) > 0 {
 				pkgSibling := siblingPath(manifestPath, "package.json")
-				if ex, isSym, exErr := pathExistsAtHead(workTreeRoot, rng.Head, pkgSibling, symlinkSet); exErr == nil && ex && !isSym {
-					if pkgData, rdErr := readFileAt(workTreeRoot, rng.Head, pkgSibling, maxDiffFileBytes); rdErr == nil && len(pkgData) > 0 {
+				if ex, isSym, exErr := pathExistsAtHead(rx, rng.Head, pkgSibling, symlinkSet); exErr == nil && ex && !isSym {
+					if pkgData, rdErr := readFileAt(rx, rng.Head, pkgSibling, maxDiffFileBytes); rdErr == nil && len(pkgData) > 0 {
 						if headMaj, headHas := extractPNPMMajorVersion(pkgData); headHas && headMaj >= 11 {
 							filtered := refs[:0]
 							for _, r := range refs {
@@ -1367,10 +1663,10 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			if isCompose && effectiveBase != "" && extractOpts.HasComposeMounts {
 				headDelegated = map[string]delegatedScriptIdentity{}
 			}
-			refs = expandDelegatedPackageScriptRefs(workTreeRoot, effectiveBase, rng.Head, symlinkSet, baseSymlinkSet, refs, touchedFiles, &res.NewFindings, seenHookTargets, headDelegated)
+			refs = expandDelegatedPackageScriptRefs(rx, effectiveBase, rng.Head, symlinkSet, baseSymlinkSet, ensureTrackedIndex, &headFileIdx, ensureBaseFileIndex, refs, touchedFiles, touchedByLower, &res.NewFindings, seenHookTargets, headDelegated)
 			// Resolve Node module hooks against base and head snapshots so only active entry
 			// points (and execution-relevant manifest/scope selector changes) are watched.
-			refs = resolveNodeModuleRefs(workTreeRoot, ensureTrackedIndex, &headFileIdx, ensureBaseFileIndex, refs, dirPkgCache, scopeCache, &res.NewFindings, seenHookTargets)
+			refs = resolveNodeModuleRefs(rx, ensureTrackedIndex, &headFileIdx, ensureBaseFileIndex, refs, dirPkgCache, scopeCache, &res.NewFindings, seenHookTargets)
 			// When a PR modifies a referenced Docker Compose file without modifying devcontainer.json
 			// or any script, re-binding a volume mount can silently redirect an unchanged lifecycle
 			// hook to a different repository file, Node main entry point, or package script body.
@@ -1384,7 +1680,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				}
 				if composeTouched {
 					diffComposeMountHookRedirects(
-						workTreeRoot, effectiveBase, baseSymlinkSet, manifestPath, composeFiles,
+						rx, effectiveBase, baseSymlinkSet, manifestPath, composeFiles,
 						headDelegated, refs, ensureBaseFileIndex, &res.NewFindings, seenHookTargets,
 					)
 				}
@@ -1454,7 +1750,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 						var baseLinks []string
 						if ref.DevcontainerBaseDir != "" && ref.NodeSpec != "" {
 							_, resolvedBaseCP, bl, bu := resolveContainerPathInRepo(
-								workTreeRoot, &headFileIdx, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
+								rx, &headFileIdx, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
 							)
 							if bu != "" {
 								unsafeReason = bu
@@ -1468,12 +1764,12 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 						if unsafeReason == "" {
 							var rLinks []string
 							resolved, _, rLinks, unsafeReason = resolveContainerPathInRepo(
-								workTreeRoot, &headFileIdx, cpToWalk, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
+								rx, &headFileIdx, cpToWalk, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
 							)
 							traversedLinks = append(baseLinks, rLinks...)
 						}
 					} else {
-						resolved, traversedLinks, unsafeReason = resolveHookTargetInRepo(workTreeRoot, rng.Head, symlinkSet, symlinkByLower, trackedPrefixesByLower, ref.TargetPath, ref.CaseInsensitive)
+						resolved, traversedLinks, unsafeReason = resolveHookTargetInRepo(rx, rng.Head, symlinkSet, symlinkByLower, trackedPrefixesByLower, ref.TargetPath, ref.CaseInsensitive)
 					}
 					if unsafeReason != "" {
 						covKey := "hook-target-symlink:" + ref.Manifest + "|" + ref.TargetPath
@@ -1531,7 +1827,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 								bUnsafe := ""
 								if ref.DevcontainerBaseDir != "" && ref.NodeSpec != "" {
 									_, resolvedBaseCP, bl, bu := resolveContainerPathInRepo(
-										workTreeRoot, bIdx, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
+										rx, bIdx, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
 									)
 									bUnsafe = bu
 									bBaseLinks = bl
@@ -1542,13 +1838,13 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 								if bUnsafe == "" {
 									var rLinks []string
 									baseResolved, _, rLinks, _ = resolveContainerPathInRepo(
-										workTreeRoot, bIdx, cpToWalk, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
+										rx, bIdx, cpToWalk, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, ref.CaseInsensitive,
 									)
 									baseLinks = append(bBaseLinks, rLinks...)
 								}
 							}
 						} else {
-							baseResolved, baseLinks, _ = resolveHookTargetInRepo(workTreeRoot, effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, ref.TargetPath, ref.CaseInsensitive)
+							baseResolved, baseLinks, _ = resolveHookTargetInRepo(rx, effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, ref.TargetPath, ref.CaseInsensitive)
 						}
 						if baseResolved != "" {
 							if deletedFiles[baseResolved] {
@@ -1619,6 +1915,11 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		sort.Strings(res.UnsupportedLockfiles)
 	}
 	res.NewPackages = lockfile.DeduplicateByFile(res.NewPackages)
+	for i := range res.NewFindings {
+		if res.NewFindings[i].RuleID == "VLT014" && res.NewFindings[i].CoverageCheck == "" {
+			res.NewFindings[i].CoverageCheck = "static"
+		}
+	}
 	return res, nil
 }
 
@@ -1626,7 +1927,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 // (or tracked + untracked non-ignored files in the working tree when headRef == ""),
 // reporting symlinked manifests AND symlinked hook configuration directories
 // (.vscode, .claude, .cursor, .devcontainer, .cargo) as coverage findings.
-func listHookManifests(workTreeRoot *safefs.Dir, headRef string, symlinkSet map[string]bool) ([]string, []finding.Finding, error) {
+func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) ([]string, []finding.Finding, error) {
+	workTreeRoot := rx.repoDir
 	var manifests []string
 	var covFindings []finding.Finding
 	seenCov := map[string]bool{}
@@ -1660,7 +1962,7 @@ func listHookManifests(workTreeRoot *safefs.Dir, headRef string, symlinkSet map[
 			}
 		}
 
-		out, err := runGitInDir(workTreeRoot, "ls-tree", "-r", "--name-only", "-z", headRef)
+		out, err := rx.runGit("ls-tree", "-r", "--name-only", "-z", headRef)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1681,16 +1983,16 @@ func listHookManifests(workTreeRoot *safefs.Dir, headRef string, symlinkSet map[
 	// Check top-level hook configuration directories directly via retained handle in case
 	// a symlinked config directory is untracked or gitignored.
 	for _, dirName := range []string{".vscode", ".claude", ".cursor", ".devcontainer", ".cargo"} {
-		if workTreeRoot.IsSymlink(dirName) {
+		if workTreeRoot.IsSymlink(dirName) || symlinkSet[dirName] {
 			addCov(dirName, "Existing symlinked hook configuration directory could not be inspected for script edits")
 		}
 	}
 
-	tracked, err := runGitInDir(workTreeRoot, "ls-files", "-z")
+	tracked, err := rx.runGit("ls-files", "-z")
 	if err != nil {
 		return nil, nil, fmt.Errorf("list tracked files: %w", err)
 	}
-	untracked, err := runGitInDir(workTreeRoot, "ls-files", "--others", "--exclude-standard", "-z")
+	untracked, err := rx.runGit("ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, nil, fmt.Errorf("list untracked files: %w", err)
 	}
@@ -1705,14 +2007,14 @@ func listHookManifests(workTreeRoot *safefs.Dir, headRef string, symlinkSet map[
 				continue
 			}
 			seen[p] = true
-			if scanner.IsHookConfigDir(p) && workTreeRoot.IsSymlink(p) {
+			if scanner.IsHookConfigDir(p) && (workTreeRoot.IsSymlink(p) || symlinkSet[p]) {
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
 				continue
 			}
 			if !scanner.IsHookManifest(p) {
 				continue
 			}
-			if workTreeRoot.IsSymlink(p) {
+			if workTreeRoot.IsSymlink(p) || symlinkSet[p] {
 				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
 				continue
 			}
@@ -1731,7 +2033,8 @@ func listHookManifests(workTreeRoot *safefs.Dir, headRef string, symlinkSet map[
 // is true (Windows hook variants), every path component checks case-folded symlink and
 // directory-prefix candidates BEFORE choosing a symlink so an exact-case spelling never
 // bypasses case-collision ambiguity detection.
-func resolveHookTargetInRepo(workTreeRoot *safefs.Dir, headRef string, symlinkSet map[string]bool, symlinkByLower, trackedPrefixesByLower map[string][]string, targetPath string, caseInsensitive bool) (string, []string, string) {
+func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]bool, symlinkByLower, trackedPrefixesByLower map[string][]string, targetPath string, caseInsensitive bool) (string, []string, string) {
+	workTreeRoot := rx.repoDir
 	const (
 		maxSymlinkHops        = 8
 		maxHookPathBytes      = 4096
@@ -1814,7 +2117,7 @@ func resolveHookTargetInRepo(workTreeRoot *safefs.Dir, headRef string, symlinkSe
 			return "", traversed, "symlink chain exceeded maximum resolution depth"
 		}
 		traversed = append(traversed, linkPath)
-		linkTarget, err := readSymlinkTargetNoFollow(workTreeRoot, headRef, linkPath)
+		linkTarget, err := readSymlinkTargetNoFollow(rx, headRef, linkPath)
 		if err != nil {
 			return "", traversed, fmt.Sprintf("unable to read symlink %s safely", linkPath)
 		}
@@ -1902,10 +2205,133 @@ func buildLowerPrefixIndex(paths []string) map[string][]string {
 	return idx
 }
 
-func listTrackedPathsAtRef(repoDir *safefs.Dir, headRef string) ([]string, error) {
+type gitTreeEntryKind int
+
+const (
+	gitTreeEntryMissing gitTreeEntryKind = iota
+	gitTreeEntryRegular
+	gitTreeEntrySymlink
+	gitTreeEntryTree
+	gitTreeEntrySubmodule
+	gitTreeEntryOther
+)
+
+type gitTreeEntry struct {
+	exists  bool
+	kind    gitTreeEntryKind
+	mode    string
+	objType string
+	oid     string
+	size    int64
+	path    string
+}
+
+func inspectGitTreeEntry(ctx context.Context, repoDir *safefs.Dir, ref, relPath string) (gitTreeEntry, error) {
+	if repoDir == nil {
+		return gitTreeEntry{}, fmt.Errorf("verified repository handle unavailable")
+	}
+	if err := validateRef(ref); err != nil {
+		return gitTreeEntry{}, err
+	}
+	if relPath == "" || relPath == "." {
+		return gitTreeEntry{}, nil
+	}
+	queryPath := relPath
+	trailingSlash := strings.HasSuffix(queryPath, "/")
+	if trailingSlash {
+		queryPath = strings.TrimRight(queryPath, "/")
+		if queryPath == "" {
+			return gitTreeEntry{}, nil
+		}
+	}
+	out, err := runGitInDirCtx(ctx, repoDir, maxGitMetaStdoutBytes, "--literal-pathspecs", "ls-tree", "-l", "-z", ref, "--", queryPath)
+	if err != nil {
+		if looksLikeMissingGitObjectStderr(err.Error()) {
+			return gitTreeEntry{}, fmt.Errorf("%w: %v", ErrMissingGitObject, err)
+		}
+		return gitTreeEntry{}, err
+	}
+	var records [][]byte
+	for _, rec := range bytes.Split(out, []byte{0}) {
+		if len(rec) > 0 {
+			records = append(records, rec)
+		}
+	}
+	if len(records) == 0 {
+		return gitTreeEntry{}, nil
+	}
+	if len(records) > 1 {
+		return gitTreeEntry{exists: true, kind: gitTreeEntryTree, path: queryPath}, nil
+	}
+	rec := records[0]
+	tab := bytes.IndexByte(rec, '\t')
+	if tab <= 0 || tab+1 >= len(rec) {
+		return gitTreeEntry{}, fmt.Errorf("unexpected git ls-tree output for %s:%s", ref, relPath)
+	}
+	fields := strings.Fields(string(rec[:tab]))
+	if len(fields) < 4 {
+		return gitTreeEntry{}, fmt.Errorf("unexpected git ls-tree metadata for %s:%s", ref, relPath)
+	}
+	mode, objType, oid, sizeStr := fields[0], fields[1], fields[2], fields[3]
+	if oid == "" || strings.HasPrefix(oid, "-") {
+		return gitTreeEntry{}, fmt.Errorf("invalid git object id %q for %s:%s", oid, ref, relPath)
+	}
+	entryPath := string(rec[tab+1:])
+	ent := gitTreeEntry{
+		exists:  true,
+		mode:    mode,
+		objType: objType,
+		oid:     oid,
+		path:    entryPath,
+	}
+	switch {
+	case mode == "120000" && objType == "blob":
+		ent.kind = gitTreeEntrySymlink
+	case objType == "blob" && (mode == "100644" || mode == "100755"):
+		ent.kind = gitTreeEntryRegular
+	case mode == "040000" && objType == "tree":
+		ent.kind = gitTreeEntryTree
+	case mode == "160000" && objType == "commit":
+		ent.kind = gitTreeEntrySubmodule
+	default:
+		ent.kind = gitTreeEntryOther
+	}
+	if trailingSlash && ent.kind != gitTreeEntryTree {
+		return gitTreeEntry{}, nil
+	}
+	if objType == "blob" {
+		if sizeStr == "BAD" {
+			return gitTreeEntry{}, fmt.Errorf("%w: blob %s for %s:%s is unavailable locally (partial clone / promisor object)", ErrMissingGitObject, oid, ref, relPath)
+		}
+		sz, parseErr := strconv.ParseInt(sizeStr, 10, 64)
+		if parseErr != nil || sz < 0 {
+			return gitTreeEntry{}, fmt.Errorf("invalid blob size %q for %s:%s", sizeStr, ref, relPath)
+		}
+		ent.size = sz
+	}
+	return ent, nil
+}
+
+func normalizeWindowsSymlinkTarget(target string) (string, error) {
+	if target == "" || strings.ContainsAny(target, "\x00\r\n") {
+		return "", fmt.Errorf("unsupported Windows symlink target syntax")
+	}
+	if strings.HasPrefix(target, `\`) || strings.HasPrefix(target, "/") {
+		return "", fmt.Errorf("Windows symlink points to absolute, UNC, or root-relative target")
+	}
+	if len(target) >= 2 && target[1] == ':' {
+		return "", fmt.Errorf("Windows symlink points to drive-letter target")
+	}
+	if strings.Contains(target, ":") {
+		return "", fmt.Errorf("Windows symlink contains unsupported colon syntax")
+	}
+	return strings.ReplaceAll(target, `\`, "/"), nil
+}
+
+func listTrackedPathsAtRef(rx repoExec, headRef string) ([]string, error) {
 	var paths []string
 	if headRef != "" {
-		out, err := runGitInDir(repoDir, "ls-tree", "-r", "-z", "--name-only", headRef)
+		out, err := rx.runGit("ls-tree", "-r", "-z", "--name-only", headRef)
 		if err != nil {
 			return nil, err
 		}
@@ -1916,11 +2342,14 @@ func listTrackedPathsAtRef(repoDir *safefs.Dir, headRef string) ([]string, error
 		}
 		return paths, nil
 	}
-	tracked, err := runGitInDir(repoDir, "ls-files", "-z")
+	tracked, err := rx.runGit("ls-files", "-z")
 	if err != nil {
 		return nil, err
 	}
-	untracked, _ := runGitInDir(repoDir, "ls-files", "--others", "--exclude-standard", "-z")
+	untracked, err := rx.runGit("ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("list untracked files: %w", err)
+	}
 	for _, buf := range [][]byte{tracked, untracked} {
 		for _, entry := range bytes.Split(buf, []byte{0}) {
 			if p := string(entry); p != "" {
@@ -1931,51 +2360,97 @@ func listTrackedPathsAtRef(repoDir *safefs.Dir, headRef string) ([]string, error
 	return paths, nil
 }
 
-func readSymlinkTargetNoFollow(workTreeRoot *safefs.Dir, headRef, relLink string) (string, error) {
+func readSymlinkTargetNoFollow(rx repoExec, headRef, relLink string) (string, error) {
+	const maxSymlinkTargetBytes = 4096
 	if headRef != "" {
-		b, err := runGitBoundedInDir(workTreeRoot, 4096, "show", "--end-of-options", headRef+":"+relLink)
+		ent, err := inspectGitTreeEntry(rx.ctx, rx.repoDir, headRef, relLink)
+		if err != nil {
+			return "", err
+		}
+		if !ent.exists {
+			return "", ErrFileNotFound
+		}
+		if ent.kind != gitTreeEntrySymlink {
+			return "", fmt.Errorf("not a git symlink (%s %s) at %s:%s", ent.mode, ent.objType, headRef, relLink)
+		}
+		if ent.size > maxSymlinkTargetBytes {
+			return "", fmt.Errorf("symlink target size %d exceeds limit of %d bytes", ent.size, maxSymlinkTargetBytes)
+		}
+		b, err := rx.runGitBounded(maxSymlinkTargetBytes, "cat-file", "blob", ent.oid)
 		if err != nil {
 			return "", err
 		}
 		return string(b), nil
 	}
-	return workTreeRoot.Readlink(relLink)
+	if rx.repoDir == nil {
+		return "", fmt.Errorf("verified repository handle unavailable")
+	}
+	target, err := rx.repoDir.Readlink(relLink)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		return normalizeWindowsSymlinkTarget(target)
+	}
+	return target, nil
 }
 
-func gitPathExistsAtRef(repoDir *safefs.Dir, ref, relPath string) (bool, error) {
-	out, err := runGitInDir(repoDir, "--literal-pathspecs", "ls-tree", "-z", ref, "--", relPath)
+func listTreeSpecialEntriesAtRef(rx repoExec, ref string) (symlinks map[string]bool, submodules map[string]bool, err error) {
+	out, err := rx.runGit("ls-tree", "-r", "-z", ref)
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
-	return len(out) > 0, nil
-}
-
-func listSymlinksAtRef(repoDir *safefs.Dir, ref string) (map[string]bool, error) {
-	out, err := runGitInDir(repoDir, "ls-tree", "-r", "-z", ref)
-	if err != nil {
-		return nil, err
-	}
-	res := map[string]bool{}
+	symlinks = map[string]bool{}
+	submodules = map[string]bool{}
 	for _, entry := range bytes.Split(out, []byte{0}) {
-		if !bytes.HasPrefix(entry, []byte("120000 ")) {
+		if len(entry) == 0 {
 			continue
 		}
-		if tab := bytes.IndexByte(entry, '\t'); tab >= 0 && tab+1 < len(entry) {
-			res[string(entry[tab+1:])] = true
+		tab := bytes.IndexByte(entry, '\t')
+		if tab <= 0 || tab+1 >= len(entry) {
+			continue
+		}
+		p := string(entry[tab+1:])
+		if p == "" {
+			continue
+		}
+		switch {
+		case bytes.HasPrefix(entry, []byte("120000 ")):
+			symlinks[p] = true
+		case bytes.HasPrefix(entry, []byte("160000 ")):
+			submodules[p] = true
 		}
 	}
-	return res, nil
+	return symlinks, submodules, nil
 }
 
-func isSymlinkAt(repoDir *safefs.Dir, ref, relPath string) bool {
-	if ref == "" {
-		return repoDir.IsSymlink(relPath)
-	}
-	out, err := runGitInDir(repoDir, "--literal-pathspecs", "ls-tree", ref, "--", relPath)
+func listWorkingTreeSpecialEntries(rx repoExec) (symlinks map[string]bool, submodules map[string]bool, err error) {
+	out, err := rx.runGit("ls-files", "-s", "-z")
 	if err != nil {
-		return false
+		return nil, nil, err
 	}
-	return strings.HasPrefix(strings.TrimSpace(string(out)), "120000 ")
+	symlinks = map[string]bool{}
+	submodules = map[string]bool{}
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(entry, '\t')
+		if tab <= 0 || tab+1 >= len(entry) {
+			continue
+		}
+		p := string(entry[tab+1:])
+		if p == "" {
+			continue
+		}
+		switch {
+		case bytes.HasPrefix(entry, []byte("120000 ")):
+			symlinks[p] = true
+		case bytes.HasPrefix(entry, []byte("160000 ")):
+			submodules[p] = true
+		}
+	}
+	return symlinks, submodules, nil
 }
 
 func shouldScanDiffPath(relPath string) bool {
@@ -1988,14 +2463,69 @@ type changedFile struct {
 	newPath string
 }
 
-func listChangedFiles(repoDir *safefs.Dir, baseRef, headRef string) ([]changedFile, error) {
-	args := []string{"diff", "--name-status", "-z"}
+func listConfiguredGitFilters(rx repoExec) ([]string, error) {
+	out, err := rx.runGit("config", "--null", "--get-regexp", `^filter\..*\.(clean|process|smudge)$`)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect configured git filters: %w", err)
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, rec := range bytes.Split(out, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		key := string(rec)
+		if nl := strings.IndexByte(key, '\n'); nl >= 0 {
+			key = key[:nl]
+		}
+		if !strings.HasPrefix(key, "filter.") {
+			continue
+		}
+		rest := key[len("filter."):]
+		lastDot := strings.LastIndexByte(rest, '.')
+		if lastDot <= 0 {
+			continue
+		}
+		name := rest[:lastDot]
+		if strings.ContainsAny(name, "=\x00\r\n") {
+			return nil, fmt.Errorf("refusing unsupported git filter name %q in config", name)
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func listChangedFiles(rx repoExec, baseRef, headRef string) ([]changedFile, error) {
+	var args []string
+	if headRef == "" {
+		filters, err := listConfiguredGitFilters(rx)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range filters {
+			args = append(args,
+				"-c", "filter."+name+".clean=",
+				"-c", "filter."+name+".process=",
+				"-c", "filter."+name+".smudge=",
+				"-c", "filter."+name+".required=false",
+			)
+		}
+	}
+	args = append(args, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--name-status", "-z", "--end-of-options")
 	if headRef != "" {
-		args = append(args, baseRef+".."+headRef, "--")
+		args = append(args, baseRef, headRef, "--")
 	} else {
 		args = append(args, baseRef, "--")
 	}
-	out, err := runGitInDir(repoDir, args...)
+	out, err := rx.runGit(args...)
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
@@ -2033,8 +2563,8 @@ func listChangedFiles(repoDir *safefs.Dir, baseRef, headRef string) ([]changedFi
 	return files, nil
 }
 
-func listUntrackedFiles(repoDir *safefs.Dir) ([]string, error) {
-	out, err := runGitInDir(repoDir, "ls-files", "--others", "--exclude-standard", "-z")
+func listUntrackedFiles(rx repoExec) ([]string, error) {
+	out, err := rx.runGit("ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("list untracked files: %w", err)
 	}
@@ -2048,7 +2578,8 @@ func listUntrackedFiles(repoDir *safefs.Dir) ([]string, error) {
 	return files, nil
 }
 
-func readFileAt(workTreeRoot *safefs.Dir, ref, relPath string, maxBytes int64) ([]byte, error) {
+func readFileAt(rx repoExec, ref, relPath string, maxBytes int64) ([]byte, error) {
+	workTreeRoot := rx.repoDir
 	if workTreeRoot == nil {
 		return nil, fmt.Errorf("verified repository handle unavailable")
 	}
@@ -2079,19 +2610,36 @@ func readFileAt(workTreeRoot *safefs.Dir, ref, relPath string, maxBytes int64) (
 		return data, nil
 	}
 
-	if isSymlinkAt(workTreeRoot, ref, relPath) {
-		return nil, fmt.Errorf("refusing to follow git symlink")
+	ent, err := inspectGitTreeEntry(rx.ctx, workTreeRoot, ref, relPath)
+	if err != nil {
+		return nil, err
 	}
-
-	return runGitBoundedInDir(workTreeRoot, maxBytes, "show", "--end-of-options", ref+":"+relPath)
-}
-
-func runGitInDir(repoDir *safefs.Dir, args ...string) ([]byte, error) {
-	return runGitBoundedInDir(repoDir, maxGitMetaStdoutBytes, args...)
-}
-
-func runGitBoundedInDir(repoDir *safefs.Dir, maxBytes int64, args ...string) ([]byte, error) {
-	return runGitInDirCtx(contextForDir(repoDir), repoDir, maxBytes, args...)
+	if !ent.exists {
+		return nil, ErrFileNotFound
+	}
+	switch ent.kind {
+	case gitTreeEntryRegular:
+		// proceed to read blob by OID
+	case gitTreeEntrySymlink:
+		return nil, fmt.Errorf("refusing to follow git symlink at %s:%s", ref, relPath)
+	case gitTreeEntryTree:
+		return nil, fmt.Errorf("refusing to read git tree (directory) at %s:%s", ref, relPath)
+	case gitTreeEntrySubmodule:
+		return nil, fmt.Errorf("refusing to read git submodule at %s:%s", ref, relPath)
+	default:
+		return nil, fmt.Errorf("refusing to read non-regular git entry (%s %s) at %s:%s", ent.mode, ent.objType, ref, relPath)
+	}
+	if ent.size > maxBytes {
+		return nil, fmt.Errorf("blob size %d exceeds limit of %d bytes", ent.size, maxBytes)
+	}
+	data, err := rx.runGitBounded(maxBytes, "cat-file", "blob", ent.oid)
+	if err != nil {
+		if looksLikeMissingGitObjectStderr(err.Error()) {
+			return nil, fmt.Errorf("%w: blob %s for %s:%s: %v", ErrMissingGitObject, ent.oid, ref, relPath, err)
+		}
+		return nil, err
+	}
+	return data, nil
 }
 
 func runGitInDirCtx(ctx context.Context, repoDir *safefs.Dir, maxBytes int64, args ...string) ([]byte, error) {
@@ -2106,36 +2654,26 @@ func runGitInDirCtx(ctx context.Context, repoDir *safefs.Dir, maxBytes int64, ar
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, defaultGitCmdTimeout)
 	defer cancel()
-	safeArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
+	safeArgs := hardenedGitArgs(args...)
 	cmd := exec.CommandContext(cmdCtx, "git", safeArgs...)
 	cmd.WaitDelay = 5 * time.Second
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
+	cmd.Env = hardenedGitEnv(os.Environ())
+	stdoutBuf := &limitedAbortWriter{max: maxBytes, cancel: cancel}
 	stderr := &limitedBuffer{max: maxGitStderrBytes}
+	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderr
 	if err := repoDir.StartCommand(cmd); err != nil {
 		return nil, err
 	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
-	if int64(len(data)) > maxBytes {
-		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
+	waitErr := cmd.Wait()
+	if stdoutBuf.Exceeded() {
 		if maxBytes == maxGitMetaStdoutBytes {
 			return nil, fmt.Errorf("git output exceeds limit of %d bytes", maxBytes)
 		}
 		return nil, fmt.Errorf("blob size exceeds limit of %d bytes", maxBytes)
 	}
-	waitErr := cmd.Wait()
 	if cmdCtx.Err() != nil {
 		return nil, fmt.Errorf("git command timed out or canceled: %w", cmdCtx.Err())
-	}
-	if readErr != nil {
-		return nil, readErr
 	}
 	if waitErr != nil {
 		msg := stderr.String()
@@ -2144,19 +2682,7 @@ func runGitInDirCtx(ctx context.Context, repoDir *safefs.Dir, maxBytes int64, ar
 		}
 		return nil, waitErr
 	}
-	return data, nil
-}
-
-// runGitBounded streams git stdout through an io.LimitReader capped at maxBytes+1 so an
-// oversized committed blob cannot exhaust memory before the size check fails closed.
-func runGitBounded(repoDir string, maxBytes int64, args ...string) ([]byte, error) {
-	return runGitCtx(context.Background(), repoDir, maxBytes, args...)
-}
-
-// runGit disables fsmonitor and hooks so untrusted .git/config entries cannot
-// execute arbitrary code during diff inspection.
-func runGit(repoDir string, args ...string) ([]byte, error) {
-	return runGitCtx(context.Background(), repoDir, maxGitMetaStdoutBytes, args...)
+	return stdoutBuf.Bytes(), nil
 }
 
 func runGitCtx(ctx context.Context, repoDir string, maxBytes int64, args ...string) ([]byte, error) {
@@ -2168,37 +2694,27 @@ func runGitCtx(ctx context.Context, repoDir string, maxBytes int64, args ...stri
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, defaultGitCmdTimeout)
 	defer cancel()
-	safeArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
+	safeArgs := hardenedGitArgs(args...)
 	cmd := exec.CommandContext(cmdCtx, "git", safeArgs...)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = repoDir
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
+	cmd.Env = hardenedGitEnv(os.Environ())
+	stdoutBuf := &limitedAbortWriter{max: maxBytes, cancel: cancel}
 	stderr := &limitedBuffer{max: maxGitStderrBytes}
+	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
-	if int64(len(data)) > maxBytes {
-		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
+	waitErr := cmd.Wait()
+	if stdoutBuf.Exceeded() {
 		if maxBytes == maxGitMetaStdoutBytes {
 			return nil, fmt.Errorf("git output exceeds limit of %d bytes", maxBytes)
 		}
 		return nil, fmt.Errorf("blob size exceeds limit of %d bytes", maxBytes)
 	}
-	waitErr := cmd.Wait()
 	if cmdCtx.Err() != nil {
 		return nil, fmt.Errorf("git command timed out or canceled: %w", cmdCtx.Err())
-	}
-	if readErr != nil {
-		return nil, readErr
 	}
 	if waitErr != nil {
 		msg := stderr.String()
@@ -2207,7 +2723,7 @@ func runGitCtx(ctx context.Context, repoDir string, maxBytes int64, args ...stri
 		}
 		return nil, waitErr
 	}
-	return data, nil
+	return stdoutBuf.Bytes(), nil
 }
 
 func diffFindings(base, head []finding.Finding) []finding.Finding {
@@ -2240,13 +2756,29 @@ func isCargoConfigTOMLPath(relPath string) bool {
 	return lower == ".cargo/config.toml" || strings.HasSuffix(lower, "/.cargo/config.toml")
 }
 
-func pathExistsAtHead(workTreeRoot *safefs.Dir, headRef, relPath string, symlinkSet map[string]bool) (exists bool, isSym bool, err error) {
+func pathExistsAtHead(rx repoExec, headRef, relPath string, symlinkSet map[string]bool) (exists bool, isSym bool, err error) {
+	workTreeRoot := rx.repoDir
 	if headRef != "" {
 		if symlinkSet[relPath] {
 			return true, true, nil
 		}
-		ex, err := gitPathExistsAtRef(workTreeRoot, headRef, relPath)
-		return ex, false, err
+		ent, err := inspectGitTreeEntry(rx.ctx, workTreeRoot, headRef, relPath)
+		if err != nil {
+			return false, false, err
+		}
+		if !ent.exists {
+			return false, false, nil
+		}
+		switch ent.kind {
+		case gitTreeEntryRegular:
+			return true, false, nil
+		case gitTreeEntrySymlink:
+			return true, true, nil
+		case gitTreeEntryTree, gitTreeEntrySubmodule, gitTreeEntryOther:
+			return false, false, nil
+		default:
+			return false, false, nil
+		}
 	}
 	if workTreeRoot == nil {
 		return false, false, fmt.Errorf("verified repository handle unavailable")
@@ -2270,7 +2802,7 @@ func pathExistsAtHead(workTreeRoot *safefs.Dir, headRef, relPath string, symlink
 }
 
 func isNPMLockfileName(relPath string) bool {
-	base := filepath.Base(relPath)
+	base := path.Base(relPath)
 	return strings.EqualFold(base, "package-lock.json") || strings.EqualFold(base, "npm-shrinkwrap.json")
 }
 
@@ -2296,10 +2828,10 @@ func isCargoConfigFile(relPath string) bool {
 		strings.HasSuffix(lower, "/.cargo/config") || strings.HasSuffix(lower, "/.cargo/config.toml")
 }
 
-func effectiveCargoConfigPathAt(workTreeRoot *safefs.Dir, ref, cargoDir string, symlinkSet map[string]bool) (string, bool, error) {
+func effectiveCargoConfigPathAt(rx repoExec, ref, cargoDir string, symlinkSet map[string]bool) (string, bool, error) {
 	for _, name := range []string{"config", "config.toml"} {
 		p := joinDirPath(cargoDir, name)
-		exists, isSym, err := pathExistsAtHead(workTreeRoot, ref, p, symlinkSet)
+		exists, isSym, err := pathExistsAtHead(rx, ref, p, symlinkSet)
 		if err != nil {
 			return "", false, err
 		}
@@ -2326,7 +2858,7 @@ type cargoEffectiveReplacement struct {
 // resolving config-relative directory paths, `[registries.<name>].index` URLs, and effective
 // registry/directory/git attributes behind each replacement target.
 func loadEffectiveCargoSourceReplacementsAt(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	ref, cargoDir string,
 	symlinkSet map[string]bool,
 ) (map[string]cargoEffectiveReplacement, string, bool, string) {
@@ -2337,7 +2869,7 @@ func loadEffectiveCargoSourceReplacementsAt(
 	projDir := path.Dir(cargoDir)
 	for {
 		ancCargo := joinDirPath(projDir, ".cargo")
-		cfgPath, isSym, lookupErr := effectiveCargoConfigPathAt(workTreeRoot, ref, ancCargo, symlinkSet)
+		cfgPath, isSym, lookupErr := effectiveCargoConfigPathAt(rx, ref, ancCargo, symlinkSet)
 		if lookupErr != nil {
 			return nil, primaryPath, true, fmt.Sprintf("could not look up Cargo config under %s (%s)", ancCargo, lockfile.RedactErrorText(lookupErr.Error()))
 		}
@@ -2348,7 +2880,7 @@ func loadEffectiveCargoSourceReplacementsAt(
 			if ancCargo == cargoDir && primaryPath == "" {
 				primaryPath = cfgPath
 			}
-			data, readErr := readFileAt(workTreeRoot, ref, cfgPath, maxDiffFileBytes)
+			data, readErr := readFileAt(rx, ref, cfgPath, maxDiffFileBytes)
 			if readErr != nil {
 				return nil, primaryPath, true, fmt.Sprintf("could not read Cargo config %s (%s)", cfgPath, lockfile.RedactErrorText(readErr.Error()))
 			}
@@ -2568,7 +3100,7 @@ func diffNPMRCIgnoreScripts(filePath string, baseData, headData []byte) []findin
 }
 
 func loadComposeServiceMountsAtHead(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	headRef string,
 	symlinkSet map[string]bool,
 	composeFiles []string,
@@ -2583,7 +3115,7 @@ func loadComposeServiceMountsAtHead(
 	byTarget := map[string]int{}
 	var merged []scanner.DevcontainerComposeMount
 	for _, cf := range composeFiles {
-		ex, isSym, err := pathExistsAtHead(workTreeRoot, headRef, cf, symlinkSet)
+		ex, isSym, err := pathExistsAtHead(rx, headRef, cf, symlinkSet)
 		if err != nil {
 			return nil, fmt.Errorf("could not inspect Compose file %s: %w", cf, err)
 		}
@@ -2593,7 +3125,7 @@ func loadComposeServiceMountsAtHead(
 		if !ex {
 			return nil, fmt.Errorf("Compose file %s referenced by devcontainer.json does not exist", cf)
 		}
-		data, readErr := readFileAt(workTreeRoot, headRef, cf, maxDiffFileBytes)
+		data, readErr := readFileAt(rx, headRef, cf, maxDiffFileBytes)
 		if readErr != nil {
 			return nil, fmt.Errorf("could not read Compose file %s: %w", cf, readErr)
 		}
@@ -2627,7 +3159,7 @@ type delegatedScriptIdentity struct {
 // own Compose mount table when a referenced Compose file changed in the diff, reusing
 // the bounded, cached expansion results from expandDelegatedPackageScriptRefs.
 func diffComposeMountHookRedirects(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	effectiveBase string,
 	baseSymlinkSet map[string]bool,
 	manifestPath string,
@@ -2638,8 +3170,26 @@ func diffComposeMountHookRedirects(
 	findings *[]finding.Finding,
 	seenHookTargets map[string]bool,
 ) {
-	baseDCData, err := readFileAt(workTreeRoot, effectiveBase, manifestPath, maxDiffFileBytes)
-	if err != nil || len(baseDCData) == 0 {
+	baseDCData, err := readFileAt(rx, effectiveBase, manifestPath, maxDiffFileBytes)
+	if err != nil {
+		if !errors.Is(err, ErrFileNotFound) && !errors.Is(err, os.ErrNotExist) {
+			covKey := "compose-base-dc-err:" + manifestPath
+			if !seenHookTargets[covKey] {
+				seenHookTargets[covKey] = true
+				*findings = append(*findings, finding.Finding{
+					RuleID:      "VLT014",
+					Severity:    finding.SeverityHigh,
+					Category:    "coverage",
+					Title:       "Baseline devcontainer manifest could not be read for Compose hook redirect comparison",
+					Detail:      lockfile.RedactErrorText(err.Error()),
+					File:        manifestPath,
+					Fingerprint: covKey,
+				})
+			}
+		}
+		return
+	}
+	if len(baseDCData) == 0 {
 		// Newly added devcontainer.json is already reported directly by ScanFile.
 		return
 	}
@@ -2647,7 +3197,7 @@ func diffComposeMountHookRedirects(
 	if !baseIsCompose || baseCfgErr != nil {
 		return
 	}
-	baseMounts, baseMErr := loadComposeServiceMountsAtHead(workTreeRoot, effectiveBase, baseSymlinkSet, baseCF, baseSvc)
+	baseMounts, baseMErr := loadComposeServiceMountsAtHead(rx, effectiveBase, baseSymlinkSet, baseCF, baseSvc)
 	if baseMErr != nil {
 		covKey := "compose-base-mount-err:" + manifestPath
 		if !seenHookTargets[covKey] {
@@ -2674,7 +3224,11 @@ func diffComposeMountHookRedirects(
 	// delegated script identities and child refs under the base Compose mount table.
 	var dummyFindings []finding.Finding
 	baseDelegated := map[string]delegatedScriptIdentity{}
-	baseExpanded := expandDelegatedPackageScriptRefs(workTreeRoot, "", effectiveBase, baseSymlinkSet, nil, baseRawRefs, nil, &dummyFindings, map[string]bool{}, baseDelegated)
+	baseExpanded := expandDelegatedPackageScriptRefs(
+		rx, "", effectiveBase, baseSymlinkSet, nil,
+		func() {}, ensureBaseFileIndex(), func() *repoFileIndex { return nil },
+		baseRawRefs, nil, nil, &dummyFindings, map[string]bool{}, baseDelegated,
+	)
 
 	// 1. Compare delegated package scripts (package path + script name + body fingerprint)
 	//    so inline scripts and file-specific package.json bind mounts are both caught.
@@ -2712,7 +3266,7 @@ func diffComposeMountHookRedirects(
 	//    entry-point resolution) and compare against resolved head refs.
 	if bIdx := ensureBaseFileIndex(); bIdx != nil && bIdx.loadErr == nil {
 		baseExpanded = resolveNodeModuleRefs(
-			workTreeRoot,
+			rx,
 			func() {},
 			bIdx,
 			func() *repoFileIndex { return nil },
@@ -2759,11 +3313,15 @@ func diffComposeMountHookRedirects(
 }
 
 func expandDelegatedPackageScriptRefs(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	effectiveBase, headRef string,
 	symlinkSet, baseSymlinkSet map[string]bool,
+	ensureHeadIndex func(),
+	headIdx *repoFileIndex,
+	ensureBaseIndex func() *repoFileIndex,
 	refs []scanner.HookRef,
 	touchedFiles map[string]bool,
+	touchedByLower map[string][]string,
 	findings *[]finding.Finding,
 	seenHookTargets map[string]bool,
 	resolvedDelegatedOut ...map[string]delegatedScriptIdentity,
@@ -2798,18 +3356,43 @@ func expandDelegatedPackageScriptRefs(
 		data         []byte
 		readErr      error
 	}
-	headPkgCache := map[string]pkgSnap{}
-	basePkgCache := map[string]pkgSnap{}
-	inspectPkgAt := func(ref string, syms map[string]bool, pkgPath string) pkgSnap {
+	type pkgCacheKey struct {
+		path            string
+		caseInsensitive bool
+	}
+	headPkgCache := map[pkgCacheKey]pkgSnap{}
+	basePkgCache := map[pkgCacheKey]pkgSnap{}
+	getHeadIdx := func() *repoFileIndex {
+		if ensureHeadIndex != nil {
+			ensureHeadIndex()
+		}
+		return headIdx
+	}
+	inspectPkgAt := func(ref string, syms map[string]bool, getIdx func() *repoFileIndex, pkgPath string, caseInsensitive bool) pkgSnap {
 		// Resolve parent-directory symlinks first (in both commit-range and working-tree
 		// modes), then inspect the leaf manifest path without following it so a leaf symlink
 		// always fails closed with VLT014 even when accessed through a symlinked parent dir.
+		var idx *repoFileIndex
+		var symByLower, prefByLower map[string][]string
+		if caseInsensitive && getIdx != nil {
+			idx = getIdx()
+			if idx != nil {
+				if idx.loadErr != nil {
+					return pkgSnap{resolvedPath: pkgPath, statErr: idx.loadErr}
+				}
+				symByLower = idx.symlinkByLower
+				prefByLower = idx.prefixesByLower
+				if ref == "" && len(idx.symlinkSet) > 0 {
+					syms = idx.symlinkSet
+				}
+			}
+		}
 		var traversed []string
 		effectivePath := pkgPath
 		parentDir := path.Dir(pkgPath)
 		leafName := path.Base(pkgPath)
 		if parentDir != "." && parentDir != "" && parentDir != "/" {
-			resolvedParent, parentTraversed, unsafeReason := resolveHookTargetInRepo(workTreeRoot, ref, syms, nil, nil, parentDir, false)
+			resolvedParent, parentTraversed, unsafeReason := resolveHookTargetInRepo(rx, ref, syms, symByLower, prefByLower, parentDir, caseInsensitive)
 			if unsafeReason != "" {
 				return pkgSnap{resolvedPath: pkgPath, traversed: parentTraversed, unsafeReason: unsafeReason}
 			}
@@ -2822,7 +3405,21 @@ func expandDelegatedPackageScriptRefs(
 				}
 			}
 		}
-		ex, sym, err := pathExistsAtHead(workTreeRoot, ref, effectivePath, syms)
+		if caseInsensitive && idx != nil {
+			lowerEff := strings.ToLower(effectivePath)
+			allCands := idx.allByLower[lowerEff]
+			if len(allCands) > 1 {
+				return pkgSnap{
+					resolvedPath: effectivePath,
+					traversed:    traversed,
+					unsafeReason: fmt.Sprintf("ambiguous case-colliding paths for %s (%s)", effectivePath, strings.Join(allCands, ", ")),
+				}
+			}
+			if len(allCands) == 1 {
+				effectivePath = allCands[0]
+			}
+		}
+		ex, sym, err := pathExistsAtHead(rx, ref, effectivePath, syms)
 		if err != nil {
 			return pkgSnap{resolvedPath: effectivePath, traversed: traversed, statErr: err}
 		}
@@ -2831,27 +3428,29 @@ func expandDelegatedPackageScriptRefs(
 		}
 		s := pkgSnap{resolvedPath: effectivePath, traversed: traversed, exists: ex}
 		if ex {
-			s.data, s.readErr = readFileAt(workTreeRoot, ref, effectivePath, maxDiffFileBytes)
+			s.data, s.readErr = readFileAt(rx, ref, effectivePath, maxDiffFileBytes)
 		}
 		return s
 	}
-	getHeadPkg := func(pkgPath string) pkgSnap {
-		if s, ok := headPkgCache[pkgPath]; ok {
+	getHeadPkg := func(pkgPath string, caseInsensitive bool) pkgSnap {
+		ck := pkgCacheKey{path: pkgPath, caseInsensitive: caseInsensitive}
+		if s, ok := headPkgCache[ck]; ok {
 			return s
 		}
-		s := inspectPkgAt(headRef, symlinkSet, pkgPath)
-		headPkgCache[pkgPath] = s
+		s := inspectPkgAt(headRef, symlinkSet, getHeadIdx, pkgPath, caseInsensitive)
+		headPkgCache[ck] = s
 		return s
 	}
-	getBasePkg := func(pkgPath string) pkgSnap {
-		if s, ok := basePkgCache[pkgPath]; ok {
+	getBasePkg := func(pkgPath string, caseInsensitive bool) pkgSnap {
+		ck := pkgCacheKey{path: pkgPath, caseInsensitive: caseInsensitive}
+		if s, ok := basePkgCache[ck]; ok {
 			return s
 		}
 		var s pkgSnap
 		if effectiveBase != "" {
-			s = inspectPkgAt(effectiveBase, baseSymlinkSet, pkgPath)
+			s = inspectPkgAt(effectiveBase, baseSymlinkSet, ensureBaseIndex, pkgPath, caseInsensitive)
 		}
-		basePkgCache[pkgPath] = s
+		basePkgCache[ck] = s
 		return s
 	}
 
@@ -2895,7 +3494,7 @@ func expandDelegatedPackageScriptRefs(
 			origPkgPath = joinDirPath(r.DelegatedPkgDir, "package.json")
 		}
 		pkgPath := origPkgPath
-		headSnap := getHeadPkg(origPkgPath)
+		headSnap := getHeadPkg(origPkgPath, r.CaseInsensitive)
 		if headSnap.statErr != nil {
 			covKey := "delegated-pkg-stat-err:" + r.Manifest + "|" + r.HookName + "|" + pkgPath
 			if !seenHookTargets[covKey] {
@@ -3049,10 +3648,22 @@ func expandDelegatedPackageScriptRefs(
 			out = append(out, cr)
 		}
 
-		pkgOrLinkTouched := touchedFiles[pkgPath] || touchedFiles[origPkgPath]
+		isTouched := func(p string) bool {
+			if p == "" {
+				return false
+			}
+			if touchedFiles[p] {
+				return true
+			}
+			if r.CaseInsensitive && len(touchedByLower[strings.ToLower(p)]) > 0 {
+				return true
+			}
+			return false
+		}
+		pkgOrLinkTouched := isTouched(pkgPath) || isTouched(origPkgPath)
 		if !pkgOrLinkTouched {
 			for _, link := range headSnap.traversed {
-				if touchedFiles[link] {
+				if isTouched(link) {
 					pkgOrLinkTouched = true
 					break
 				}
@@ -3060,7 +3671,7 @@ func expandDelegatedPackageScriptRefs(
 		}
 		if pkgOrLinkTouched && len(entry.scripts) > 0 {
 			baseBodies, baseCached := baseExpandCache[ek]
-			baseSnap := getBasePkg(origPkgPath)
+			baseSnap := getBasePkg(origPkgPath, r.CaseInsensitive)
 			if !baseCached {
 				baseBodies = map[string]string{}
 				if baseSnap.exists {
@@ -3115,7 +3726,7 @@ func expandDelegatedPackageScriptRefs(
 	return out
 }
 
-func selectedPNPMHookAt(workTreeRoot *safefs.Dir, ref, dir string, major int, hasPNPM bool, symlinkSet map[string]bool, allowUnpinned bool) (string, bool, string) {
+func selectedPNPMHookAt(rx repoExec, ref, dir string, major int, hasPNPM bool, symlinkSet map[string]bool, allowUnpinned bool) (string, bool, string) {
 	if !hasPNPM && !allowUnpinned {
 		return "", false, ""
 	}
@@ -3126,7 +3737,7 @@ func selectedPNPMHookAt(workTreeRoot *safefs.Dir, ref, dir string, major int, ha
 	// (or unpinned projects when .npmrc explicitly changed pnpmfile=).
 	if (hasPNPM && major < 11) || (!hasPNPM && allowUnpinned) {
 		npmrcPath := joinDirPath(dir, ".npmrc")
-		exists, isSym, err := pathExistsAtHead(workTreeRoot, ref, npmrcPath, symlinkSet)
+		exists, isSym, err := pathExistsAtHead(rx, ref, npmrcPath, symlinkSet)
 		if err != nil {
 			return "", true, fmt.Sprintf("could not inspect %s (%s)", npmrcPath, lockfile.RedactErrorText(err.Error()))
 		}
@@ -3134,7 +3745,7 @@ func selectedPNPMHookAt(workTreeRoot *safefs.Dir, ref, dir string, major int, ha
 			return "", true, fmt.Sprintf("%s is a symlink; configured pnpmfile cannot be resolved safely", npmrcPath)
 		}
 		if exists {
-			data, readErr := readFileAt(workTreeRoot, ref, npmrcPath, maxDiffFileBytes)
+			data, readErr := readFileAt(rx, ref, npmrcPath, maxDiffFileBytes)
 			if readErr != nil {
 				return "", true, fmt.Sprintf("could not read %s (%s)", npmrcPath, lockfile.RedactErrorText(readErr.Error()))
 			}
@@ -3152,7 +3763,7 @@ func selectedPNPMHookAt(workTreeRoot *safefs.Dir, ref, dir string, major int, ha
 					return "", true, fmt.Sprintf("%s configures unresolvable pnpmfile target", npmrcPath)
 				}
 				cfgPath := joinDirPath(dir, cleaned)
-				cExists, cSym, cErr := pathExistsAtHead(workTreeRoot, ref, cfgPath, symlinkSet)
+				cExists, cSym, cErr := pathExistsAtHead(rx, ref, cfgPath, symlinkSet)
 				if cErr != nil {
 					return "", true, fmt.Sprintf("could not inspect configured pnpmfile %s (%s)", cfgPath, lockfile.RedactErrorText(cErr.Error()))
 				}
@@ -3172,7 +3783,7 @@ func selectedPNPMHookAt(workTreeRoot *safefs.Dir, ref, dir string, major int, ha
 	}
 	for _, name := range order {
 		p := joinDirPath(dir, name)
-		ex, sym, pErr := pathExistsAtHead(workTreeRoot, ref, p, symlinkSet)
+		ex, sym, pErr := pathExistsAtHead(rx, ref, p, symlinkSet)
 		if pErr != nil {
 			return "", true, fmt.Sprintf("could not inspect %s (%s)", p, lockfile.RedactErrorText(pErr.Error()))
 		}
@@ -3257,7 +3868,8 @@ type npmLockDirSnapshot struct {
 // to locate case-variant `npm-shrinkwrap.json` and `package-lock.json` entries, preserving
 // their exact Git/filesystem paths, classifying directories/symlinks/0-byte files accurately,
 // and reporting ambiguity if multiple case-colliding spellings exist.
-func inspectNPMLockDirAt(workTreeRoot *safefs.Dir, ref, dir string) npmLockDirSnapshot {
+func inspectNPMLockDirAt(rx repoExec, ref, dir string) npmLockDirSnapshot {
+	workTreeRoot := rx.repoDir
 	type cand struct {
 		path  string
 		state npmFileState
@@ -3269,9 +3881,9 @@ func inspectNPMLockDirAt(workTreeRoot *safefs.Dir, ref, dir string) npmLockDirSn
 		var out []byte
 		var err error
 		if dir == "." || dir == "" {
-			out, err = runGitInDir(workTreeRoot, "ls-tree", "-l", "-z", ref)
+			out, err = rx.runGit("ls-tree", "-l", "-z", ref)
 		} else {
-			out, err = runGitInDir(workTreeRoot, "--literal-pathspecs", "ls-tree", "-l", "-z", ref, "--", dir+"/")
+			out, err = rx.runGit("--literal-pathspecs", "ls-tree", "-l", "-z", ref, "--", dir+"/")
 		}
 		if err != nil {
 			return npmLockDirSnapshot{swState: npmFileErr, swErr: err, pkgState: npmFileErr, pkgErr: err}
@@ -3305,6 +3917,13 @@ func inspectNPMLockDirAt(workTreeRoot *safefs.Dir, ref, dir string) npmLockDirSn
 			case objType != "blob" || (mode != "100644" && mode != "100755"):
 				st = npmFileNonRegular
 			default:
+				if sizeStr == "BAD" {
+					missErr := fmt.Errorf("%w: blob for %s is unavailable locally (partial clone / promisor object)", ErrMissingGitObject, entryPath)
+					if baseLower == "npm-shrinkwrap.json" {
+						return npmLockDirSnapshot{swPath: entryPath, swState: npmFileErr, swErr: missErr}
+					}
+					return npmLockDirSnapshot{pkgPath: entryPath, pkgState: npmFileErr, pkgErr: missErr}
+				}
 				sz, parseErr := strconv.ParseInt(sizeStr, 10, 64)
 				if parseErr != nil {
 					if baseLower == "npm-shrinkwrap.json" {
@@ -3414,40 +4033,42 @@ func inspectNPMLockDirAt(workTreeRoot *safefs.Dir, ref, dir string) npmLockDirSn
 
 // loadBaselineLockfile reads and parses an existing baseline lockfile at baseRef.
 // When the baseline lockfile cannot be read (e.g. exceeds size limit or git error) or
-// cannot be parsed, it appends a VLT014 coverage finding and returns nil so callers can
-// still perform independent head checks instead of silently losing same-version source comparison.
-func loadBaselineLockfile(workTreeRoot *safefs.Dir, baseRef, baseLockPath, reportFile string, limit int64, findings []finding.Finding) ([]lockfile.Package, []finding.Finding) {
+// cannot be parsed, it appends a VLT014 coverage finding and returns nil packages so callers
+// can still perform independent head checks instead of silently losing same-version source comparison.
+func loadBaselineLockfile(rx repoExec, baseRef, baseLockPath, reportFile string, limit int64, findings []finding.Finding) ([]lockfile.Package, []byte, []finding.Finding) {
 	if baseRef == "" || baseLockPath == "" {
-		return nil, findings
+		return nil, nil, findings
 	}
-	baseData, readErr := readFileAt(workTreeRoot, baseRef, baseLockPath, limit)
+	baseData, readErr := readFileAt(rx, baseRef, baseLockPath, limit)
 	if readErr != nil {
 		findings = append(findings, finding.Finding{
-			RuleID:   "VLT014",
-			Severity: finding.SeverityHigh,
-			Category: "coverage",
-			Title:    "Baseline lockfile could not be read for diff comparison",
-			Detail:   fmt.Sprintf("could not read baseline %s at %s (%s); same-version source swaps cannot be diffed against base", baseLockPath, baseRef, lockfile.RedactErrorText(readErr.Error())),
-			File:     reportFile,
+			RuleID:        "VLT014",
+			Severity:      finding.SeverityHigh,
+			Category:      "coverage",
+			Title:         "Baseline lockfile could not be read for diff comparison",
+			Detail:        fmt.Sprintf("could not read baseline %s at %s (%s); same-version source swaps cannot be diffed against base", baseLockPath, baseRef, lockfile.RedactErrorText(readErr.Error())),
+			File:          reportFile,
+			CoverageCheck: "lockfiles",
 		})
-		return nil, findings
+		return nil, nil, findings
 	}
 	if len(baseData) == 0 {
-		return nil, findings
+		return nil, baseData, findings
 	}
 	basePkgs, parseErr := lockfile.Parse(baseLockPath, baseData)
 	if parseErr != nil {
 		findings = append(findings, finding.Finding{
-			RuleID:   "VLT014",
-			Severity: finding.SeverityHigh,
-			Category: "coverage",
-			Title:    "Baseline lockfile could not be parsed for diff comparison",
-			Detail:   fmt.Sprintf("could not parse baseline %s at %s (%s); same-version source swaps cannot be diffed against base", baseLockPath, baseRef, lockfile.RedactErrorText(parseErr.Error())),
-			File:     reportFile,
+			RuleID:        "VLT014",
+			Severity:      finding.SeverityHigh,
+			Category:      "coverage",
+			Title:         "Baseline lockfile could not be parsed for diff comparison",
+			Detail:        fmt.Sprintf("could not parse baseline %s at %s (%s); same-version source swaps cannot be diffed against base", baseLockPath, baseRef, lockfile.RedactErrorText(parseErr.Error())),
+			File:          reportFile,
+			CoverageCheck: "lockfiles",
 		})
-		return nil, findings
+		return nil, baseData, findings
 	}
-	return basePkgs, findings
+	return basePkgs, baseData, findings
 }
 
 // diffRemovedPrivateNPMRCScopes reports VLT004 when a diff removes a scoped `:registry`
@@ -3617,22 +4238,25 @@ type repoFileIndex struct {
 	loadErr         error
 	fileSet         map[string]bool
 	symlinkSet      map[string]bool
+	submoduleSet    map[string]bool
 	symlinkByLower  map[string][]string
 	filesByLower    map[string][]string
 	allByLower      map[string][]string
 	prefixesByLower map[string][]string
 }
 
-func loadRepoFileIndex(workTreeRoot *safefs.Dir, ref string, wtDeletedOnly map[string]bool) repoFileIndex {
+func loadRepoFileIndex(rx repoExec, ref string, wtDeletedOnly map[string]bool) repoFileIndex {
+	workTreeRoot := rx.repoDir
 	idx := repoFileIndex{
-		ref:        ref,
-		loaded:     true,
-		fileSet:    map[string]bool{},
-		symlinkSet: map[string]bool{},
+		ref:          ref,
+		loaded:       true,
+		fileSet:      map[string]bool{},
+		symlinkSet:   map[string]bool{},
+		submoduleSet: map[string]bool{},
 	}
 	var allPaths []string
 	if ref != "" {
-		out, err := runGitInDir(workTreeRoot, "ls-tree", "-r", "-z", ref)
+		out, err := rx.runGit("ls-tree", "-r", "-z", ref)
 		if err != nil {
 			idx.loadErr = err
 			return idx
@@ -3653,24 +4277,62 @@ func loadRepoFileIndex(workTreeRoot *safefs.Dir, ref string, wtDeletedOnly map[s
 			switch {
 			case bytes.HasPrefix(entry, []byte("120000 ")):
 				idx.symlinkSet[p] = true
+			case bytes.HasPrefix(entry, []byte("160000 ")):
+				idx.submoduleSet[p] = true
 			case bytes.HasPrefix(entry, []byte("100644 ")), bytes.HasPrefix(entry, []byte("100755 ")):
 				idx.fileSet[p] = true
 			}
 		}
 	} else {
-		tracked, err := listTrackedPathsAtRef(workTreeRoot, "")
+		staged, err := rx.runGit("ls-files", "-s", "-z")
 		if err != nil {
 			idx.loadErr = err
 			return idx
 		}
+		untracked, err := rx.runGit("ls-files", "--others", "--exclude-standard", "-z")
+		if err != nil {
+			idx.loadErr = fmt.Errorf("list untracked files: %w", err)
+			return idx
+		}
 		seen := map[string]bool{}
-		for _, p := range tracked {
+		for _, entry := range bytes.Split(staged, []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			tab := bytes.IndexByte(entry, '\t')
+			if tab <= 0 || tab+1 >= len(entry) {
+				continue
+			}
+			p := string(entry[tab+1:])
 			if p == "" || seen[p] || wtDeletedOnly[p] {
 				continue
 			}
 			seen[p] = true
 			allPaths = append(allPaths, p)
-			if workTreeRoot.IsSymlink(p) {
+			switch {
+			case bytes.HasPrefix(entry, []byte("160000 ")):
+				idx.submoduleSet[p] = true
+				if workTreeRoot != nil && workTreeRoot.IsSymlink(p) {
+					idx.symlinkSet[p] = true
+				}
+			case bytes.HasPrefix(entry, []byte("120000 ")):
+				idx.symlinkSet[p] = true
+			default:
+				if workTreeRoot != nil && workTreeRoot.IsSymlink(p) {
+					idx.symlinkSet[p] = true
+				} else {
+					idx.fileSet[p] = true
+				}
+			}
+		}
+		for _, entry := range bytes.Split(untracked, []byte{0}) {
+			p := string(entry)
+			if p == "" || seen[p] || wtDeletedOnly[p] || strings.HasSuffix(p, "/") {
+				continue
+			}
+			seen[p] = true
+			allPaths = append(allPaths, p)
+			if workTreeRoot != nil && workTreeRoot.IsSymlink(p) {
 				idx.symlinkSet[p] = true
 			} else {
 				idx.fileSet[p] = true
@@ -3830,12 +4492,13 @@ type containerMountMatch struct {
 // source path (retaining traversed links or failing closed if unsafe).
 // Returns (resolvedHostPath, resolvedContainerPath, traversedLinks, unsafeReason).
 func resolveContainerPathInRepo(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	idx *repoFileIndex,
 	containerPath, wsTarget, wsSource string,
 	extraMounts []scanner.DevcontainerExtraMount,
 	caseInsensitive bool,
 ) (string, string, []string, string) {
+	workTreeRoot := rx.repoDir
 	const (
 		maxSymlinkHops        = 8
 		maxHookPathBytes      = 4096
@@ -3874,7 +4537,7 @@ func resolveContainerPathInRepo(
 				effSource = cached
 			} else {
 				physSrc, srcLinks, srcUnsafe := resolveHookTargetInRepo(
-					workTreeRoot, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, effSource, caseInsensitive,
+					rx, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, effSource, caseInsensitive,
 				)
 				for _, l := range srcLinks {
 					addTraversed(l)
@@ -3949,6 +4612,9 @@ func resolveContainerPathInRepo(
 		if linkPath == "" && idx.symlinkSet[hostPrefix] {
 			linkPath = hostPrefix
 		}
+		if linkPath == "" && idx.ref == "" && workTreeRoot != nil && workTreeRoot.IsSymlink(hostPrefix) {
+			linkPath = hostPrefix
+		}
 		if linkPath == "" {
 			continue
 		}
@@ -3957,7 +4623,7 @@ func resolveContainerPathInRepo(
 			return "", "", traversed, "symlink chain exceeded maximum resolution depth"
 		}
 		addTraversed(linkPath)
-		linkTarget, err := readSymlinkTargetNoFollow(workTreeRoot, idx.ref, linkPath)
+		linkTarget, err := readSymlinkTargetNoFollow(rx, idx.ref, linkPath)
 		if err != nil {
 			return "", "", traversed, fmt.Sprintf("unable to read symlink %s safely", linkPath)
 		}
@@ -4136,7 +4802,7 @@ func compactRawJSON(raw json.RawMessage) string {
 }
 
 func resolveNodeModuleAtSnapshot(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	idx *repoFileIndex,
 	manifest, hookName, spec, nodeBaseDir, nodeSpec string,
 	dirOnly bool,
@@ -4163,7 +4829,7 @@ func resolveNodeModuleAtSnapshot(
 	if inContainer {
 		if dcBaseDir != "" && nodeSpec != "" {
 			_, resolvedBaseCP, links, unsafeReason := resolveContainerPathInRepo(
-				workTreeRoot, idx, dcBaseDir, dcWorkspaceTarget, dcWorkspaceSource, dcExtraMounts, caseInsensitive,
+				rx, idx, dcBaseDir, dcWorkspaceTarget, dcWorkspaceSource, dcExtraMounts, caseInsensitive,
 			)
 			if unsafeReason != "" {
 				sel.covIssues = append(sel.covIssues, nodeCovIssue{
@@ -4189,7 +4855,7 @@ func resolveNodeModuleAtSnapshot(
 		toClean := spec
 		if nodeBaseDir != "" && nodeSpec != "" {
 			physBase, links, unsafeReason := resolveHookTargetInRepo(
-				workTreeRoot, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, nodeBaseDir, caseInsensitive,
+				rx, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, nodeBaseDir, caseInsensitive,
 			)
 			if unsafeReason != "" {
 				sel.covIssues = append(sel.covIssues, nodeCovIssue{
@@ -4243,11 +4909,11 @@ func resolveNodeModuleAtSnapshot(
 		var unsafeReason string
 		if inContainer {
 			resolved, resolvedCP, traversed, unsafeReason = resolveContainerPathInRepo(
-				workTreeRoot, idx, cand, dcWorkspaceTarget, dcWorkspaceSource, dcExtraMounts, caseInsensitive,
+				rx, idx, cand, dcWorkspaceTarget, dcWorkspaceSource, dcExtraMounts, caseInsensitive,
 			)
 		} else {
 			resolved, traversed, unsafeReason = resolveHookTargetInRepo(
-				workTreeRoot, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, cand, caseInsensitive,
+				rx, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, cand, caseInsensitive,
 			)
 		}
 		if unsafeReason != "" {
@@ -4502,7 +5168,7 @@ func resolveNodeModuleAtSnapshot(
 				sck := pkgScopeCacheKey{ref: idx.ref, pkgPath: pkgPath}
 				smeta, cached := scopeCache[sck]
 				if !cached {
-					smeta = loadNodePkgScopeMeta(workTreeRoot, idx.ref, pkgPath)
+					smeta = loadNodePkgScopeMeta(rx, idx.ref, pkgPath)
 					scopeCache[sck] = smeta
 				}
 				if smeta.errTitle != "" {
@@ -4632,7 +5298,7 @@ func resolveNodeModuleAtSnapshot(
 		}
 		meta, cached := cache[ck]
 		if !cached {
-			meta = loadNodeDirPkgMeta(workTreeRoot, idx.ref, actualPkgPath, requestDir, caseInsensitive, maxMainFieldBytes, maxMainComponents)
+			meta = loadNodeDirPkgMeta(rx, idx.ref, actualPkgPath, requestDir, caseInsensitive, maxMainFieldBytes, maxMainComponents)
 			cache[ck] = meta
 		}
 		sel.manifestSig = meta.manifestSig
@@ -4680,7 +5346,7 @@ func resolveNodeModuleAtSnapshot(
 // relevant manifest/scope selector changes are watched (eliminating false positives on shadowed
 // fallback candidates and description-only package.json edits).
 func resolveNodeModuleRefs(
-	workTreeRoot *safefs.Dir,
+	rx repoExec,
 	ensureHeadIndex func(),
 	headIdx *repoFileIndex,
 	ensureBaseIndex func() *repoFileIndex,
@@ -4777,10 +5443,10 @@ func resolveNodeModuleRefs(
 			continue
 		}
 		manifestForBudget = ref.Manifest
-		headSel := resolveNodeModuleAtSnapshot(workTreeRoot, headIdx, ref.Manifest, ref.HookName, ref.TargetPath, ref.NodeBaseDir, ref.NodeSpec, ref.NodeDirOnly, ref.NodeRuntime, ref.CaseInsensitive, ref.DevcontainerContainerPath, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, cache, scopeCache)
+		headSel := resolveNodeModuleAtSnapshot(rx, headIdx, ref.Manifest, ref.HookName, ref.TargetPath, ref.NodeBaseDir, ref.NodeSpec, ref.NodeDirOnly, ref.NodeRuntime, ref.CaseInsensitive, ref.DevcontainerContainerPath, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, cache, scopeCache)
 		var baseSel nodeModuleSelection
 		if baseIdx != nil && baseIdx.loadErr == nil {
-			baseSel = resolveNodeModuleAtSnapshot(workTreeRoot, baseIdx, ref.Manifest, ref.HookName, ref.TargetPath, ref.NodeBaseDir, ref.NodeSpec, ref.NodeDirOnly, ref.NodeRuntime, ref.CaseInsensitive, ref.DevcontainerContainerPath, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, cache, scopeCache)
+			baseSel = resolveNodeModuleAtSnapshot(rx, baseIdx, ref.Manifest, ref.HookName, ref.TargetPath, ref.NodeBaseDir, ref.NodeSpec, ref.NodeDirOnly, ref.NodeRuntime, ref.CaseInsensitive, ref.DevcontainerContainerPath, ref.DevcontainerBaseDir, ref.DevcontainerWorkspaceTarget, ref.DevcontainerWorkspaceSource, ref.DevcontainerExtraMounts, cache, scopeCache)
 		}
 
 		for _, ci := range headSel.covIssues {
@@ -4852,20 +5518,15 @@ func resolveNodeModuleRefs(
 	return out
 }
 
-func loadNodePkgScopeMeta(workTreeRoot *safefs.Dir, ref, pkgPath string) nodePkgScopeMeta {
-	data, err := readFileAt(workTreeRoot, ref, pkgPath, maxDiffFileBytes)
+func loadNodePkgScopeMeta(rx repoExec, ref, pkgPath string) nodePkgScopeMeta {
+	data, err := readFileAt(rx, ref, pkgPath, maxDiffFileBytes)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrFileNotFound) || errors.Is(err, syscall.ENOTDIR) {
 			return nodePkgScopeMeta{}
 		}
 		if ref == "" && os.PathSeparator == '\\' {
 			var errno syscall.Errno
 			if errors.As(err, &errno) && errno == 267 {
-				return nodePkgScopeMeta{}
-			}
-		}
-		if ref != "" {
-			if exists, checkErr := gitPathExistsAtRef(workTreeRoot, ref, pkgPath); checkErr == nil && !exists {
 				return nodePkgScopeMeta{}
 			}
 		}
@@ -4887,20 +5548,15 @@ func loadNodePkgScopeMeta(workTreeRoot *safefs.Dir, ref, pkgPath string) nodePkg
 	return nodePkgScopeMeta{scopeSig: typeSig + "\x00" + importsSig}
 }
 
-func loadNodeDirPkgMeta(workTreeRoot *safefs.Dir, ref, pkgPath, requestDir string, windowsSep bool, maxBytes, maxComps int) nodeDirPkgMeta {
-	data, err := readFileAt(workTreeRoot, ref, pkgPath, maxDiffFileBytes)
+func loadNodeDirPkgMeta(rx repoExec, ref, pkgPath, requestDir string, windowsSep bool, maxBytes, maxComps int) nodeDirPkgMeta {
+	data, err := readFileAt(rx, ref, pkgPath, maxDiffFileBytes)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrFileNotFound) || errors.Is(err, syscall.ENOTDIR) {
 			return nodeDirPkgMeta{}
 		}
 		if ref == "" && os.PathSeparator == '\\' {
 			var errno syscall.Errno
 			if errors.As(err, &errno) && errno == 267 { // Windows ERROR_DIRECTORY
-				return nodeDirPkgMeta{}
-			}
-		}
-		if ref != "" {
-			if exists, checkErr := gitPathExistsAtRef(workTreeRoot, ref, pkgPath); checkErr == nil && !exists {
 				return nodeDirPkgMeta{}
 			}
 		}

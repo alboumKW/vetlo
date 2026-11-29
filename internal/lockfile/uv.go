@@ -27,17 +27,44 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 	hasLocalSource := false
 	hasRemoteSource := false
 	var curArtifacts []uvArtifact
+	var curHashes []string
+	inArtifactSub := false
+	pendingArtWheel := false
+	pendingArtURL := ""
+	pendingArtHash := ""
+	hasPendingArtURL := false
+	hasPendingArtHash := false
 
-	recordArtifactURL := func(u string, wheel bool) {
+	recordArtifact := func(u, h string, wheel bool) {
 		u = strings.TrimSpace(u)
-		if u == "" {
+		h = strings.TrimSpace(h)
+		if u != "" {
+			cur.ArtifactURLs = append(cur.ArtifactURLs, u)
+			curArtifacts = append(curArtifacts, uvArtifact{url: u, wheel: wheel})
+			if isNonStandardPyPISource(u) {
+				cur.NonStandardSource = true
+			}
+		}
+		if h != "" {
+			if u != "" {
+				curHashes = append(curHashes, u+"="+h)
+			} else {
+				curHashes = append(curHashes, h)
+			}
+		}
+	}
+
+	flushArtifactSub := func() {
+		if !inArtifactSub {
 			return
 		}
-		cur.ArtifactURLs = append(cur.ArtifactURLs, u)
-		curArtifacts = append(curArtifacts, uvArtifact{url: u, wheel: wheel})
-		if isNonStandardPyPISource(u) {
-			cur.NonStandardSource = true
-		}
+		recordArtifact(pendingArtURL, pendingArtHash, pendingArtWheel)
+		inArtifactSub = false
+		pendingArtWheel = false
+		pendingArtURL = ""
+		pendingArtHash = ""
+		hasPendingArtURL = false
+		hasPendingArtHash = false
 	}
 
 	applySourceField := func(k, v string) {
@@ -59,6 +86,7 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 	}
 
 	flush := func() {
+		flushArtifactSub()
 		// Treat a package as local ONLY when it has a local source marker AND no
 		// remote source (registry/git/url) and no artifact URLs.
 		isPureLocal := hasLocalSource && !hasRemoteSource && len(cur.ArtifactURLs) == 0
@@ -70,6 +98,7 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 				} else {
 					cur = Package{}
 					curArtifacts = nil
+					curHashes = nil
 					hasLocalSource = false
 					hasRemoteSource = false
 					inWheelsArray = false
@@ -82,6 +111,10 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 			cur.File = relPath
 			if len(cur.ArtifactURLs) > 1 {
 				sort.Strings(cur.ArtifactURLs)
+			}
+			if len(curHashes) > 0 {
+				sort.Strings(curHashes)
+				cur.Integrity = strings.Join(curHashes, ";")
 			}
 			// Keep SourceURL deterministic and independent of wheel/sdist ordering in uv.lock:
 			// prefer DeclaredSource, falling back to the lexicographically first artifact URL.
@@ -110,6 +143,7 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 		}
 		cur = Package{}
 		curArtifacts = nil
+		curHashes = nil
 		hasLocalSource = false
 		hasRemoteSource = false
 		inWheelsArray = false
@@ -135,12 +169,12 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 
 		if arrayDepth > 0 {
 			if inWheelsArray {
-				urls, err := extractURLsFromInlineTablesStrict(line)
+				arts, err := extractArtifactsFromInlineTablesStrict(line)
 				if err != nil {
 					return nil, fmt.Errorf("parse %s: %w", relPath, err)
 				}
-				for _, u := range urls {
-					recordArtifactURL(u, true)
+				for _, a := range arts {
+					recordArtifact(a.url, a.hash, true)
 				}
 			}
 			arrayDepth += netBracketDeltaOutsideQuotes(line)
@@ -154,6 +188,7 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 		}
 
 		if strings.HasPrefix(line, "[") {
+			flushArtifactSub()
 			if isBareTOMLArrayHeader(line, "package") {
 				flush()
 				inPackage = true
@@ -163,10 +198,14 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 			if inPackage {
 				if isBareTOMLArrayHeader(line, "package.wheels") {
 					subSection = "wheels"
+					inArtifactSub = true
+					pendingArtWheel = true
 					continue
 				}
 				if isBareTOMLTableHeader(line, "package.sdist") {
 					subSection = "sdist"
+					inArtifactSub = true
+					pendingArtWheel = false
 					continue
 				}
 				if isBareTOMLTableHeader(line, "package.source") {
@@ -212,7 +251,20 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 				if hasQuotedEscape(val) {
 					return nil, fmt.Errorf("parse %s: escaped URL string not supported (fail-closed)", relPath)
 				}
-				recordArtifactURL(unquoteTOMLString(val), subSection == "wheels")
+				if hasPendingArtURL {
+					return nil, fmt.Errorf("parse %s: duplicate url key in package.%s (fail-closed)", relPath, subSection)
+				}
+				hasPendingArtURL = true
+				pendingArtURL = unquoteTOMLString(val)
+			} else if rawKey == "hash" {
+				if hasQuotedEscape(val) {
+					return nil, fmt.Errorf("parse %s: escaped hash string not supported (fail-closed)", relPath)
+				}
+				if hasPendingArtHash {
+					return nil, fmt.Errorf("parse %s: duplicate hash key in package.%s (fail-closed)", relPath, subSection)
+				}
+				hasPendingArtHash = true
+				pendingArtHash = unquoteTOMLString(val)
 			}
 			if strings.HasPrefix(val, "[") {
 				arrayDepth += netBracketDeltaOutsideQuotes(val)
@@ -256,16 +308,14 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 			if err != nil {
 				return nil, fmt.Errorf("parse %s sdist: %w", relPath, err)
 			}
-			if u, ok := fields["url"]; ok {
-				recordArtifactURL(u, false)
-			}
+			recordArtifact(fields["url"], fields["hash"], false)
 		case "wheels":
-			urls, err := extractURLsFromInlineTablesStrict(val)
+			arts, err := extractArtifactsFromInlineTablesStrict(val)
 			if err != nil {
 				return nil, fmt.Errorf("parse %s wheels: %w", relPath, err)
 			}
-			for _, u := range urls {
-				recordArtifactURL(u, true)
+			for _, a := range arts {
+				recordArtifact(a.url, a.hash, true)
 			}
 			if strings.HasPrefix(val, "[") {
 				d := netBracketDeltaOutsideQuotes(val)
@@ -365,8 +415,13 @@ func isAllowedUVPackageSubHeader(line string) bool {
 	return false
 }
 
-func extractURLsFromInlineTablesStrict(s string) ([]string, error) {
-	var urls []string
+type uvInlineArtifact struct {
+	url  string
+	hash string
+}
+
+func extractArtifactsFromInlineTablesStrict(s string) ([]uvInlineArtifact, error) {
+	var out []uvInlineArtifact
 	var quote byte
 	escaped := false
 	start := -1
@@ -402,8 +457,10 @@ func extractURLsFromInlineTablesStrict(s string) ([]string, error) {
 				if err != nil {
 					return nil, err
 				}
-				if u, ok := fields["url"]; ok && u != "" {
-					urls = append(urls, u)
+				u := strings.TrimSpace(fields["url"])
+				h := strings.TrimSpace(fields["hash"])
+				if u != "" || h != "" {
+					out = append(out, uvInlineArtifact{url: u, hash: h})
 				}
 				start = -1
 			}
@@ -412,7 +469,7 @@ func extractURLsFromInlineTablesStrict(s string) ([]string, error) {
 	if depth != 0 {
 		return nil, fmt.Errorf("unclosed '{' in multi-line inline table (fail-closed)")
 	}
-	return urls, nil
+	return out, nil
 }
 
 // parseInlineTOMLTableStrict keeps keys exact/case-sensitive and rejects duplicates

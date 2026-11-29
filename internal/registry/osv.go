@@ -12,14 +12,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/alboumKW/vetlo/internal/lockfile"
 )
 
 const (
-	defaultOSVURL       = "https://api.osv.dev/v1/querybatch"
-	defaultOSVSingleURL = "https://api.osv.dev/v1/vulns"
-	osvBatchLimit       = 500
+	defaultOSVURL         = "https://api.osv.dev/v1/querybatch"
+	defaultOSVSingleURL   = "https://api.osv.dev/v1/vulns"
+	osvBatchLimit         = 500
+	maxOSVBatchBodyBytes  = 16 * 1024 * 1024
+	maxOSVSingleBodyBytes = 8 * 1024 * 1024
+	maxOSVSeverityLookups = 100
 )
 
 type osvBatchRequest struct {
@@ -85,6 +89,12 @@ func (c *Client) queryOSV(ctx context.Context, pkgs []lockfile.Package) (map[str
 
 	var firstErr error
 	for start := 0; start < len(publicPkgs); start += osvBatchLimit {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
 		end := start + osvBatchLimit
 		if end > len(publicPkgs) {
 			end = len(publicPkgs)
@@ -123,13 +133,25 @@ func (c *Client) queryOSV(ctx context.Context, pkgs []lockfile.Package) (map[str
 			if firstErr == nil {
 				firstErr = err
 			}
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxOSVBatchBodyBytes+1))
 		resp.Body.Close()
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if int64(len(raw)) > maxOSVBatchBodyBytes {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("OSV API batch response exceeded %d bytes", maxOSVBatchBodyBytes)
 			}
 			continue
 		}
@@ -175,20 +197,18 @@ func (c *Client) queryOSV(ctx context.Context, pkgs []lockfile.Package) (map[str
 	return out, firstErr
 }
 
-// fetchOSVSeverities fetches upstream severity labels ("CRITICAL", "HIGH", "MODERATE", "LOW")
-// from OSV's /v1/vulns/{id} endpoint for the given unique non-MAL advisory IDs.
-func (c *Client) fetchOSVSeverities(ctx context.Context, ids []string) map[string]string {
-	out := make(map[string]string, len(ids))
-	if len(ids) == 0 || ctx.Err() != nil {
-		return out
-	}
-	baseURL := strings.TrimRight(c.OSVSingleURL, "/")
-	if baseURL == "" {
-		return out
-	}
-	// Avoid accidental live calls to api.osv.dev when tests mock only OSVURL.
-	if c.OSVURL != defaultOSVURL && c.OSVSingleURL == defaultOSVSingleURL {
-		return out
+func (c *Client) osvSingleSkippedByMock() bool {
+	return c.OSVURL != defaultOSVURL && c.OSVSingleURL == defaultOSVSingleURL
+}
+
+// fetchOSVSeverities fetches upstream severity metadata from OSV's /v1/vulns/{id}
+// endpoint for the given unique non-MAL advisory IDs, returning a map of parsed
+// per-advisory severity records (so per-package affected[] severities never leak
+// across unrelated packages) and the count of failed, truncated, or skipped lookups.
+func (c *Client) fetchOSVSeverities(ctx context.Context, ids []string) (map[string]osvSeverityRecord, int) {
+	out := make(map[string]osvSeverityRecord, len(ids))
+	if len(ids) == 0 {
+		return out, 0
 	}
 
 	seen := make(map[string]bool, len(ids))
@@ -201,66 +221,116 @@ func (c *Client) fetchOSVSeverities(ctx context.Context, ids []string) map[strin
 		unique = append(unique, id)
 	}
 	if len(unique) == 0 {
-		return out
+		return out, 0
+	}
+
+	// Avoid accidental live calls to api.osv.dev when tests mock only OSVURL.
+	if c.osvSingleSkippedByMock() {
+		return out, 0
+	}
+
+	baseURL := strings.TrimRight(c.OSVSingleURL, "/")
+	if baseURL == "" || ctx.Err() != nil {
+		return out, len(unique)
+	}
+
+	skipped := 0
+	if len(unique) > maxOSVSeverityLookups {
+		skipped = len(unique) - maxOSVSeverityLookups
+		unique = unique[:maxOSVSeverityLookups]
 	}
 
 	sem := make(chan struct{}, maxFallbackWorkers)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var failed atomic.Int64
+	started := 0
+
 loop:
 	for _, id := range unique {
+		if ctx.Err() != nil {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			break loop
 		case sem <- struct{}{}:
 		}
+		started++
 		wg.Add(1)
 		go func(vulnID string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			u := fmt.Sprintf("%s/%s", baseURL, url.PathEscape(vulnID))
 			var rec osvVulnRecord
-			if !c.getJSON(ctx, u, 512*1024, &rec) {
+			if !c.getJSON(ctx, u, maxOSVSingleBodyBytes, &rec) {
+				failed.Add(1)
 				return
 			}
-			if sev := extractOSVRecordSeverity(rec); sev != "" {
-				mu.Lock()
-				out[vulnID] = sev
-				mu.Unlock()
-			}
+			summary := buildOSVSeverityRecord(rec)
+			mu.Lock()
+			out[vulnID] = summary
+			mu.Unlock()
 		}(id)
 	}
 	wg.Wait()
-	return out
+	unstarted := len(unique) - started
+	return out, skipped + unstarted + int(failed.Load())
 }
 
-type osvVulnRecord struct {
-	Severity []struct {
-		Type  string `json:"type"`
-		Score string `json:"score"`
-	} `json:"severity"`
+type osvSeverityEntry struct {
+	Type  string `json:"type"`
+	Score string `json:"score"`
+}
+
+type osvAffectedEntry struct {
+	Package struct {
+		Ecosystem string `json:"ecosystem"`
+		Name      string `json:"name"`
+	} `json:"package"`
+	Ranges            []osvRange         `json:"ranges"`
+	Versions          []string           `json:"versions"`
+	Severity          []osvSeverityEntry `json:"severity"`
+	EcosystemSpecific struct {
+		Severity string `json:"severity"`
+	} `json:"ecosystem_specific"`
 	DatabaseSpecific struct {
 		Severity string `json:"severity"`
 	} `json:"database_specific"`
-	Affected []struct {
-		EcosystemSpecific struct {
-			Severity string `json:"severity"`
-		} `json:"ecosystem_specific"`
-		DatabaseSpecific struct {
-			Severity string `json:"severity"`
-		} `json:"database_specific"`
-	} `json:"affected"`
+}
+
+type osvVulnRecord struct {
+	Severity         []osvSeverityEntry `json:"severity"`
+	DatabaseSpecific struct {
+		Severity string `json:"severity"`
+	} `json:"database_specific"`
+	Affected []osvAffectedEntry `json:"affected"`
+}
+
+type osvAffectedSeverity struct {
+	Ecosystem string
+	Name      string
+	Ranges    []osvRange
+	Versions  map[string]struct{}
+	Severity  string
+}
+
+type osvSeverityRecord struct {
+	TopSeverity string
+	Affected    []osvAffectedSeverity
 }
 
 func osvSeverityRank(s string) int {
 	switch strings.ToUpper(strings.TrimSpace(s)) {
 	case "CRITICAL":
-		return 4
+		return 5
 	case "HIGH":
-		return 3
+		return 4
 	case "MODERATE", "MEDIUM":
-		return 2
+		return 3
 	case "LOW":
+		return 2
+	case "NONE":
 		return 1
 	default:
 		return 0
@@ -277,6 +347,8 @@ func normalizeOSVSeverityLabel(s string) string {
 		return "MODERATE"
 	case "LOW":
 		return "LOW"
+	case "NONE":
+		return "NONE"
 	default:
 		return ""
 	}
@@ -292,12 +364,14 @@ func cvssScoreToSeverity(score float64) string {
 		return "MODERATE"
 	case score > 0:
 		return "LOW"
+	case score == 0:
+		return "NONE"
 	default:
 		return ""
 	}
 }
 
-func extractOSVRecordSeverity(rec osvVulnRecord) string {
+func resolveOSVSeverity(entries []osvSeverityEntry, labels ...string) string {
 	best := ""
 	consider := func(raw string) {
 		norm := normalizeOSVSeverityLabel(raw)
@@ -305,12 +379,10 @@ func extractOSVRecordSeverity(rec osvVulnRecord) string {
 			best = norm
 		}
 	}
-	consider(rec.DatabaseSpecific.Severity)
-	for _, a := range rec.Affected {
-		consider(a.EcosystemSpecific.Severity)
-		consider(a.DatabaseSpecific.Severity)
+	for _, lbl := range labels {
+		consider(lbl)
 	}
-	for _, s := range rec.Severity {
+	for _, s := range entries {
 		scoreStr := strings.TrimSpace(s.Score)
 		if scoreStr == "" {
 			continue
@@ -321,8 +393,17 @@ func extractOSVRecordSeverity(rec osvVulnRecord) string {
 			}
 			continue
 		}
-		if strings.HasPrefix(scoreStr, "CVSS:3.") {
+		switch {
+		case strings.HasPrefix(scoreStr, "CVSS:4."):
+			if f, ok := computeCVSS4BaseScore(scoreStr); ok {
+				consider(cvssScoreToSeverity(f))
+			}
+		case strings.HasPrefix(scoreStr, "CVSS:3."):
 			if f, ok := computeCVSS3BaseScore(scoreStr); ok {
+				consider(cvssScoreToSeverity(f))
+			}
+		default:
+			if f, ok := computeCVSS2BaseScore(scoreStr); ok {
 				consider(cvssScoreToSeverity(f))
 			}
 		}
@@ -330,79 +411,99 @@ func extractOSVRecordSeverity(rec osvVulnRecord) string {
 	return best
 }
 
-// computeCVSS3BaseScore calculates the standard CVSS v3.0/v3.1 base score from a vector string.
-func computeCVSS3BaseScore(vec string) (float64, bool) {
-	parts := strings.Split(vec, "/")
-	if len(parts) < 9 || !strings.HasPrefix(parts[0], "CVSS:3.") {
-		return 0, false
+func buildOSVSeverityRecord(rec osvVulnRecord) osvSeverityRecord {
+	summary := osvSeverityRecord{
+		TopSeverity: resolveOSVSeverity(rec.Severity, rec.DatabaseSpecific.Severity),
 	}
-	m := make(map[string]string, len(parts)-1)
-	for _, p := range parts[1:] {
-		k, v, ok := strings.Cut(p, ":")
-		if ok {
-			m[k] = v
+	if len(rec.Affected) > 0 {
+		summary.Affected = make([]osvAffectedSeverity, 0, len(rec.Affected))
+		for _, a := range rec.Affected {
+			sev := resolveOSVSeverity(a.Severity, a.EcosystemSpecific.Severity, a.DatabaseSpecific.Severity)
+			var vers map[string]struct{}
+			if len(a.Versions) > 0 {
+				vers = make(map[string]struct{}, len(a.Versions))
+				for _, v := range a.Versions {
+					if v != "" {
+						vers[v] = struct{}{}
+					}
+				}
+			}
+			summary.Affected = append(summary.Affected, osvAffectedSeverity{
+				Ecosystem: strings.TrimSpace(a.Package.Ecosystem),
+				Name:      strings.TrimSpace(a.Package.Name),
+				Ranges:    a.Ranges,
+				Versions:  vers,
+				Severity:  sev,
+			})
 		}
 	}
-	avMap := map[string]float64{"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}
-	acMap := map[string]float64{"L": 0.77, "H": 0.44}
-	uiMap := map[string]float64{"N": 0.85, "R": 0.62}
-	ciaMap := map[string]float64{"H": 0.56, "L": 0.22, "N": 0.0}
+	return summary
+}
 
-	av, ok1 := avMap[m["AV"]]
-	ac, ok2 := acMap[m["AC"]]
-	ui, ok3 := uiMap[m["UI"]]
-	c, ok4 := ciaMap[m["C"]]
-	i, ok5 := ciaMap[m["I"]]
-	a, ok6 := ciaMap[m["A"]]
-	sVal := m["S"]
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || (sVal != "U" && sVal != "C") {
-		return 0, false
-	}
-
-	var pr float64
-	switch m["PR"] {
-	case "N":
-		pr = 0.85
-	case "L":
-		if sVal == "C" {
-			pr = 0.68
-		} else {
-			pr = 0.62
-		}
-	case "H":
-		if sVal == "C" {
-			pr = 0.50
-		} else {
-			pr = 0.27
-		}
+func normalizeOSVPackageName(eco lockfile.Ecosystem, name string) string {
+	name = strings.TrimSpace(name)
+	switch eco {
+	case lockfile.EcosystemPyPI:
+		return lockfile.NormalizePyPIName(name)
+	case lockfile.EcosystemCargo:
+		return strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	case lockfile.EcosystemGo:
+		return name
 	default:
-		return 0, false
+		return strings.ToLower(name)
 	}
+}
 
-	iss := 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
-	if iss <= 0 {
-		return 0, true
+// severityFor selects the upstream severity label for a specific package and version.
+// Matching affected[] entries take precedence when they carry an explicit severity and
+// never pull severity from unrelated packages in the same advisory; top-level advisory
+// severity is used only when matching affected[] entries carry no severity of their own.
+func (r osvSeverityRecord) severityFor(p lockfile.Package) string {
+	wantEco := osvEcosystem(p.Ecosystem)
+	wantName := normalizeOSVPackageName(p.Ecosystem, p.Name)
+
+	bestPkg := ""
+	bestWildcard := ""
+	for _, a := range r.Affected {
+		if a.Ecosystem == "" && a.Name == "" {
+			if !osvAffectedMatches(p.Ecosystem, p.Version, a.Versions, a.Ranges) {
+				continue
+			}
+			if osvSeverityRank(a.Severity) > osvSeverityRank(bestWildcard) {
+				bestWildcard = a.Severity
+			}
+			continue
+		}
+		if strings.TrimSpace(a.Name) == "*" {
+			if a.Ecosystem == "" || !strings.EqualFold(a.Ecosystem, wantEco) {
+				continue
+			}
+			if !osvAffectedMatches(p.Ecosystem, p.Version, a.Versions, a.Ranges) {
+				continue
+			}
+			if osvSeverityRank(a.Severity) > osvSeverityRank(bestWildcard) {
+				bestWildcard = a.Severity
+			}
+			continue
+		}
+		if a.Ecosystem != "" && !strings.EqualFold(a.Ecosystem, wantEco) {
+			continue
+		}
+		if a.Name == "" || normalizeOSVPackageName(p.Ecosystem, a.Name) != wantName {
+			continue
+		}
+		if !osvAffectedMatches(p.Ecosystem, p.Version, a.Versions, a.Ranges) {
+			continue
+		}
+		if osvSeverityRank(a.Severity) > osvSeverityRank(bestPkg) {
+			bestPkg = a.Severity
+		}
 	}
-	var impact float64
-	if sVal == "U" {
-		impact = 6.42 * iss
-	} else {
-		impact = 7.52*(iss-0.029) - 3.25*math.Pow(iss-0.02, 15)
+	if bestPkg != "" {
+		return bestPkg
 	}
-	if impact <= 0 {
-		return 0, true
+	if bestWildcard != "" {
+		return bestWildcard
 	}
-	exploitability := 8.22 * av * ac * pr * ui
-	var base float64
-	if sVal == "U" {
-		base = math.Min(impact+exploitability, 10.0)
-	} else {
-		base = math.Min(1.08*(impact+exploitability), 10.0)
-	}
-	// Official FIRST CVSS v3.1 Roundup function to avoid IEEE-754 boundary drift.
-	intInput := math.Round(base * 100000)
-	if math.Mod(intInput, 10000) == 0 {
-		return intInput / 100000.0, true
-	}
-	return (math.Floor(intInput/10000.0) + 1.0) / 10.0, true
+	return r.TopSeverity
 }

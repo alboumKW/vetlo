@@ -3,6 +3,8 @@ package scanner
 import (
 	"bytes"
 	"fmt"
+	"slices"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -39,6 +41,8 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 		runes = append(runes, r)
 		i += size
 	}
+
+	benignBidi := benignBidiControls(runes)
 
 	var (
 		bidiCount   int
@@ -80,6 +84,9 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 		}
 
 		switch {
+		case isBidiOverride(r) && benignBidi[i]:
+			zwRun = 0
+			vsRun = 0
 		case isBidiOverride(r):
 			bidiCount++
 			if bidiLine == 0 {
@@ -98,7 +105,7 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 			// Ordinary ZWNJ/ZWJ joiners between complex-script letters (e.g. Persian/Arabic/Indic)
 			// or emoji ZWJ sequences are normal orthography, not steganography. Runs of 2+
 			// adjacent joiners or joiners in Latin/code text are still counted and flagged.
-			if isLegitimateScriptJoiner(runes, i) {
+			if isLegitimateScriptJoiner(runes, i) || isLegitimateWordSeparator(runes, i) {
 				zwRun = 0
 				vsRun = 0
 				continue
@@ -201,6 +208,299 @@ func matchStandardSubdivisionFlag(runes []rune, start int) (int, bool) {
 
 func isBidiOverride(r rune) bool {
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
+}
+
+// benignBidiControls returns the positions of bidi controls that cannot make a
+// line display in a misleading order.
+//
+// Arabic, Hebrew, Persian and Urdu text wraps numbers, names and placeholders in
+// isolates (FSI "{{name}}" PDI) or, in older text, embeddings (RLE ... PDF) so
+// they show in the right order. These controls can still hide code when they move
+// across a quote or a comment marker, so a line's controls are exempt only when
+//   - the line has no override (LRO, RLO), every isolate and embedding closes on
+//     the same line, every PDI and PDF has an opener, and embeddings do not nest;
+//   - nothing inside them can end a string, comment or shell word; and
+//   - a control that sits inside right-to-left text, and so may be shown away from
+//     its logical place, shares that text with no such delimiter.
+//
+// Lines are taken as shown left to right, as code views show them. Characters of
+// unknown direction count as right to left, so a wrong guess flags more, never less.
+func benignBidiControls(runes []rune) map[int]bool {
+	var out map[int]bool
+	if !slices.ContainsFunc(runes, isBidiOverride) {
+		return nil
+	}
+	for start := 0; start < len(runes); {
+		end := start
+		for end < len(runes) && runes[end] != '\n' {
+			end++
+		}
+		line := runes[start:end]
+		if n := len(line); n > 0 && line[n-1] == '\r' {
+			line = line[:n-1]
+		}
+		if bidiLineIsBenign(line) {
+			for k, r := range line {
+				if isBidiOverride(r) {
+					if out == nil {
+						out = make(map[int]bool)
+					}
+					out[start+k] = true
+				}
+			}
+		}
+		start = end + 1
+	}
+	return out
+}
+
+func bidiLineIsBenign(line []rune) bool {
+	const maxDepth = 16
+	var open []rune // open isolates (LRI) and embeddings (LRE), innermost last
+	braces, hasControl := 0, false
+	var prev rune
+	for _, r := range line {
+		switch {
+		case r == 0x202D || r == 0x202E: // LRO, RLO
+			return false
+		case r == 0x202A || r == 0x202B: // LRE, RLE: only at the top level
+			if len(open) > 0 {
+				return false
+			}
+			open, hasControl, prev = append(open, 0x202A), true, 0
+			continue
+		case r >= 0x2066 && r <= 0x2068: // LRI, RLI, FSI: not inside an embedding
+			if len(open) > 0 && open[0] == 0x202A || len(open) == maxDepth {
+				return false
+			}
+			open, hasControl, prev = append(open, 0x2066), true, 0
+			continue
+		case r == 0x202C || r == 0x2069: // PDF, PDI
+			want := rune(0x202A)
+			if r == 0x2069 {
+				want = 0x2066
+			}
+			if len(open) == 0 || open[len(open)-1] != want {
+				return false
+			}
+			if open = open[:len(open)-1]; len(open) == 0 && braces != 0 {
+				return false
+			}
+			prev = 0
+			continue
+		case r < 0x20 && r != '\t', r == 0x7F, r == 0x85, r == 0x2028, r == 0x2029:
+			return false // line or paragraph break inside the line
+		}
+		if len(open) > 0 {
+			if !isBidiContentSafe(r) || (r == prev && (r == '/' || r == '-')) {
+				return false
+			}
+			if r == '{' {
+				braces++
+			} else if r == '}' {
+				if braces--; braces < 0 {
+					return false
+				}
+			}
+		}
+		prev = r
+	}
+	if !hasControl || len(open) != 0 {
+		return false
+	}
+
+	// Outside the controls, an ASCII letter always keeps its place in a
+	// left-to-right line, and so does an ASCII digit whose nearest strong
+	// character before it is such a letter (UAX #9 rule W7). Text between two of
+	// these barriers may be reversed as one run, from its first character that can
+	// be right to left to its last. A control inside that part must not share it
+	// with a delimiter. An embedding does not shield its neighbours the way an
+	// isolate does, so it counts as right to left on both sides.
+	type cell struct{ rtl, delim, control bool }
+	var cells []cell
+	var rtlOpeners string // ASCII opening brackets in this part that may be right to left
+	flush := func() bool {
+		rtlOpeners = ""
+		first, last := -1, -1
+		for k, c := range cells {
+			if c.rtl {
+				if first < 0 {
+					first = k
+				}
+				last = k
+			}
+		}
+		control, delim := false, false
+		for k := first; first >= 0 && k <= last; k++ {
+			control = control || cells[k].control
+			delim = delim || cells[k].delim
+		}
+		cells = cells[:0]
+		return !(control && delim)
+	}
+	ltrPair := ltrBracketPairs(line)
+	afterLTR := true // the start of the line counts as left to right
+	depth := 0
+	prev = 0
+	for i, r := range line {
+		if isBidiOverride(r) {
+			embedding := r >= 0x202A && r <= 0x202C
+			if r != 0x2069 && r != 0x202C {
+				if depth == 0 {
+					cells = append(cells, cell{control: true, rtl: embedding})
+				}
+				depth++
+			} else {
+				depth--
+			}
+			if embedding {
+				afterLTR = false
+			}
+			prev = 0
+			continue
+		}
+		if depth > 0 {
+			continue
+		}
+		isDigit := r >= '0' && r <= '9'
+		switch {
+		case isASCIILetter(r):
+			afterLTR = true
+			if !flush() {
+				return false
+			}
+		case isDigit && afterLTR:
+			if !flush() {
+				return false
+			}
+		case isDigit, r >= 0x80:
+			cells = append(cells, cell{rtl: true})
+			if !isDigit {
+				afterLTR = false
+			}
+		default:
+			c := cell{delim: !isBidiNeighbourSafe(r)}
+			if r == prev && (r == '/' || r == '-') {
+				c.delim, cells[len(cells)-1].delim = true, true
+			}
+			// "#$%" can turn into digits (W5). A bracket pair takes the right-to-left
+			// direction (N0) only when its opener follows right-to-left text and no
+			// left-to-right letter sits between the two brackets.
+			if !afterLTR && !ltrPair[i] {
+				switch {
+				case strings.ContainsRune("#$%", r):
+					c.rtl = true
+				case strings.ContainsRune("([{", r):
+					c.rtl = true
+					rtlOpeners += string(r)
+				case strings.ContainsRune(")]}", r):
+					opener := rune("([{"[strings.IndexRune(")]}", r)])
+					c.rtl = strings.ContainsRune(rtlOpeners, opener)
+				}
+			}
+			cells = append(cells, c)
+		}
+		prev = r
+	}
+	return flush()
+}
+
+// ltrBracketPairs returns the positions of ASCII brackets, outside any control,
+// that UAX #9 pairs (BD16) around an ASCII letter: such a pair is left to right
+// (N0). It returns nil when it cannot be sure of the pairing: the line has an
+// embedding or a non-ASCII bracket, or more openers than BD16 tracks.
+func ltrBracketPairs(line []rune) map[int]bool {
+	var out map[int]bool
+	var stack []int // positions of open brackets
+	letters := 0    // ASCII letters seen so far, outside controls
+	seen := map[int]int{}
+	depth := 0
+	for i, r := range line {
+		switch {
+		case r >= 0x202A && r <= 0x202E:
+			return nil
+		case r >= 0x2066 && r <= 0x2068:
+			depth++
+			continue
+		case r == 0x2069:
+			depth--
+			continue
+		case depth > 0:
+			continue
+		case r >= 0x80 && unicode.In(r, unicode.Ps, unicode.Pe):
+			return nil
+		case isASCIILetter(r):
+			letters++
+		case r == '(' || r == '[' || r == '{':
+			if len(stack) == 63 {
+				return nil
+			}
+			stack = append(stack, i)
+			seen[i] = letters
+		case r == ')' || r == ']' || r == '}':
+			want := rune("([{"[strings.IndexRune(")]}", r)])
+			for k := len(stack) - 1; k >= 0; k-- {
+				if line[stack[k]] != want {
+					continue
+				}
+				if letters > seen[stack[k]] {
+					if out == nil {
+						out = make(map[int]bool)
+					}
+					out[stack[k]], out[i] = true, true
+				}
+				stack = stack[:k]
+				break
+			}
+		}
+	}
+	return out
+}
+
+func isASCIILetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+// isBidiContentSafe reports whether r may appear inside an exempt isolate or embedding:
+// it cannot end a string, comment or shell word in the languages vetlo scans.
+// "//" and "--" and unbalanced braces are rejected by the caller.
+func isBidiContentSafe(r rune) bool {
+	if r >= 0x80 || isASCIILetter(r) || (r >= '0' && r <= '9') {
+		return true
+	}
+	return strings.ContainsRune(" .,:!?%-_@+/={}", r)
+}
+
+// isBidiNeighbourSafe reports whether r may sit in the same right-to-left run
+// as an exempt isolate or embedding.
+func isBidiNeighbourSafe(r rune) bool {
+	return r == '\t' || strings.ContainsRune(" .,:!?%-_@+/=", r)
+}
+
+// isLegitimateWordSeparator accepts one ZERO WIDTH SPACE next to a letter of a
+// script written without spaces (Thai, Lao, Khmer, Myanmar), where it marks a word
+// break. The other neighbour must be visible text or a space, not another
+// invisible character.
+func isLegitimateWordSeparator(runes []rune, i int) bool {
+	if runes[i] != 0x200B || i <= 0 || i+1 >= len(runes) {
+		return false
+	}
+	prev, next := runes[i-1], runes[i+1]
+	if !isVisibleOrSpace(prev) || !isVisibleOrSpace(next) {
+		return false
+	}
+	return isNoSpaceScriptRune(prev) || isNoSpaceScriptRune(next)
+}
+
+func isVisibleOrSpace(r rune) bool {
+	if isNoSpaceScriptRune(r) {
+		return true
+	}
+	return !unicode.IsControl(r) && !unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me)
+}
+
+func isNoSpaceScriptRune(r rune) bool {
+	return unicode.In(r, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar)
 }
 
 func isInvisibleZeroWidth(r rune) bool {

@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: alboumKW/vetlo@v0.1.0
+      - uses: alboumKW/vetlo@v0.1.1
         with:
           mode: diff
           min-age: 7d
@@ -85,7 +85,7 @@ vetlo:
   variables:
     GIT_DEPTH: "0"
   script:
-    - go install github.com/alboumKW/vetlo/cmd/vetlo@v0.1.0
+    - go install github.com/alboumKW/vetlo/cmd/vetlo@v0.1.1
     - vetlo diff "$CI_MERGE_REQUEST_DIFF_BASE_SHA...HEAD" --min-age 7d --fail-on high --markdown-out vetlo.md --sarif-out vetlo.sarif
   artifacts:
     when: always
@@ -98,7 +98,7 @@ vetlo:
 | --- | --- | --- |
 | `VLT001` | critical | Known malicious package in OpenSSF Malicious Packages (`OSV MAL-*`) |
 | `VLT002` | low / med / high | Package newer than `--min-age` (default `7d`): clean updates emit a `low`/`medium` notice; risky fresh releases (npm install scripts/gypfile or first version, PyPI sdist-only/yanked, Cargo new/yanked crate, or concurrent OSV hit) escalate to `high` |
-| `VLT003` | medium | Known vulnerability in OSV (`GHSA-*`, `CVE-*`, `RUSTSEC-*`, `GO-*`) |
+| `VLT003` | low / med / high | Known vulnerability in OSV (`GHSA-*`, `CVE-*`, `RUSTSEC-*`, `GO-*`): upstream `CRITICAL` advisories escalate to `high`; `HIGH`/`MODERATE`/unknown stay `medium` with upstream rating noted; `LOW` stays `low` |
 | `VLT004` | high / crit | Non-standard registry/tarball/git source, same-version URL or integrity swap, URL mismatch, or `.npmrc` / `.cargo/config.toml` / `pnpm-workspace.yaml` / `.gitmodules` override |
 | `VLT005` | critical | Bidirectional Unicode overrides (Trojan Source), invisible Unicode Tag prompt injections, zero-width steganography |
 | `VLT006` | high / med | VS Code `folderOpen` tasks, risky workspace settings, and `.devcontainer/devcontainer.json` lifecycle commands |

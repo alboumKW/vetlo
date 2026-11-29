@@ -987,3 +987,82 @@ func TestVLT002RiskAwareNoticeVsHighEscalation(t *testing.T) {
 		}
 	}
 }
+
+func TestVLT003UpstreamOSVSeverityEscalatesCritical(t *testing.T) {
+	osvBatch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"vulns": []map[string]string{{"id": "GHSA-crit-0001"}}},
+				{"vulns": []map[string]string{{"id": "CVE-2026-9999"}}},
+				{"vulns": []map[string]string{{"id": "GHSA-high-0002"}}},
+				{"vulns": []map[string]string{{"id": "GHSA-low-0003"}}},
+			},
+		})
+	}))
+	defer osvBatch.Close()
+
+	osvVulns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/GHSA-crit-0001":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"database_specific": map[string]string{"severity": "CRITICAL"},
+			})
+		case "/CVE-2026-9999":
+			// CVSS 3.1 vector scoring 9.8 CRITICAL (no database_specific.severity)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"severity": []map[string]string{{
+					"type":  "CVSS_V3",
+					"score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+				}},
+			})
+		case "/GHSA-high-0002":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"database_specific": map[string]string{"severity": "HIGH"},
+			})
+		case "/GHSA-low-0003":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"database_specific": map[string]string{"severity": "LOW"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer osvVulns.Close()
+
+	client := NewClient(NewMemoryCache())
+	client.OSVURL = osvBatch.URL
+	client.OSVSingleURL = osvVulns.URL
+
+	pkgs := []lockfile.Package{
+		{Ecosystem: lockfile.EcosystemNPM, Name: "crit-ghsa", Version: "1.0.0", File: "package-lock.json"},
+		{Ecosystem: lockfile.EcosystemNPM, Name: "crit-cvss", Version: "1.0.0", File: "package-lock.json"},
+		{Ecosystem: lockfile.EcosystemNPM, Name: "high-pkg", Version: "1.0.0", File: "package-lock.json"},
+		{Ecosystem: lockfile.EcosystemNPM, Name: "low-pkg", Version: "1.0.0", File: "package-lock.json"},
+	}
+
+	got := client.CheckPackages(context.Background(), pkgs, CheckOptions{MinAge: 0})
+	byPkg := map[string]finding.Finding{}
+	for _, f := range got {
+		if f.RuleID == "VLT003" {
+			byPkg[f.Package] = f
+		}
+	}
+	want := map[string]struct {
+		sev  finding.Severity
+		note string
+	}{
+		"crit-ghsa": {finding.SeverityHigh, "CRITICAL"},
+		"crit-cvss": {finding.SeverityHigh, "CRITICAL"},
+		"high-pkg":  {finding.SeverityMedium, "HIGH"},
+		"low-pkg":   {finding.SeverityLow, "LOW"},
+	}
+	for pkg, w := range want {
+		f, ok := byPkg[pkg]
+		if !ok {
+			t.Fatalf("missing VLT003 for %s (got %+v)", pkg, got)
+		}
+		if f.Severity != w.sev || !strings.Contains(f.Detail, w.note) {
+			t.Errorf("%s: expected severity=%s with %q in detail, got %s (%s)", pkg, w.sev, w.note, f.Severity, f.Detail)
+		}
+	}
+}

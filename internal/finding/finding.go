@@ -62,7 +62,7 @@ type RuleMeta struct {
 var RuleCatalog = map[string]RuleMeta{
 	"VLT001": {ID: "VLT001", DefaultSeverity: SeverityCritical, Summary: "Known malicious package in OpenSSF Malicious Packages (OSV MAL-*)", SecurityScore: "9.8"},
 	"VLT002": {ID: "VLT002", DefaultSeverity: SeverityMedium, Summary: "Package published more recently than the minimum release age cooldown (notice for clean updates; HIGH if registry metadata shows risk)", SecurityScore: "6.5"},
-	"VLT003": {ID: "VLT003", DefaultSeverity: SeverityMedium, Summary: "Known vulnerability in OSV advisories", SecurityScore: "5.5"},
+	"VLT003": {ID: "VLT003", DefaultSeverity: SeverityMedium, Summary: "Known vulnerability in OSV advisories (upstream CRITICAL escalates to HIGH)", SecurityScore: "6.5"},
 	"VLT004": {ID: "VLT004", DefaultSeverity: SeverityHigh, Summary: "Non-standard package source, URL swap/mismatch, or registry redirect (.npmrc / Cargo config)", SecurityScore: "7.8"},
 	"VLT005": {ID: "VLT005", DefaultSeverity: SeverityCritical, Summary: "Hidden bidirectional or invisible Unicode characters (Trojan Source / prompt injection)", SecurityScore: "9.1"},
 	"VLT006": {ID: "VLT006", DefaultSeverity: SeverityHigh, Summary: "VS Code auto-run task (folderOpen), workspace executable override, or devcontainer lifecycle command", SecurityScore: "8.2"},

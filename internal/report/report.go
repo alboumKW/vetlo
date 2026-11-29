@@ -12,27 +12,34 @@ import (
 	"github.com/alboumKW/vetlo/internal/finding"
 )
 
+type CheckStatus struct {
+	Status string `json:"status"` // "ran", "skipped", "partial", "failed"
+	Reason string `json:"reason,omitempty"`
+}
+
 type Summary struct {
-	Tool                   string            `json:"tool"`
-	Version                string            `json:"version"`
-	Mode                   string            `json:"mode"`
-	Target                 string            `json:"target"`
-	Files                  int               `json:"files_scanned"`
-	Lockfiles              int               `json:"lockfiles_scanned"`
-	UnsupportedLockfiles   []string          `json:"unsupported_lockfiles,omitempty"`
-	SkippedDirs            []string          `json:"skipped_dirs,omitempty"`
-	Packages               int               `json:"packages_checked"`
-	PrivatePackagesSkipped int               `json:"private_packages_skipped,omitempty"`
-	MinAge                 string            `json:"min_age"`
-	Offline                bool              `json:"offline"`
-	Duration               time.Duration     `json:"-"`
-	DurationS              string            `json:"duration"`
-	TotalFindings          int               `json:"total_findings"`
-	HiddenFindings         int               `json:"hidden_findings"`
-	SuppressedFindings     int               `json:"suppressed_findings"`
-	Counts                 map[string]int    `json:"counts"`
-	Findings               []finding.Finding `json:"findings"`
-	Passed                 bool              `json:"passed"`
+	Tool                   string                 `json:"tool"`
+	Version                string                 `json:"version"`
+	Mode                   string                 `json:"mode"`
+	Target                 string                 `json:"target"`
+	Files                  int                    `json:"files_scanned"`
+	Lockfiles              int                    `json:"lockfiles_scanned"`
+	UnsupportedLockfiles   []string               `json:"unsupported_lockfiles,omitempty"`
+	SkippedDirs            []string               `json:"skipped_dirs,omitempty"`
+	Packages               int                    `json:"packages_checked"`
+	PrivatePackagesSkipped int                    `json:"private_packages_skipped,omitempty"`
+	MinAge                 string                 `json:"min_age"`
+	Offline                bool                   `json:"offline"`
+	SkipOSV                bool                   `json:"skip_osv"`
+	Checks                 map[string]CheckStatus `json:"checks,omitempty"`
+	Duration               time.Duration          `json:"-"`
+	DurationS              string                 `json:"duration"`
+	TotalFindings          int                    `json:"total_findings"`
+	HiddenFindings         int                    `json:"hidden_findings"`
+	SuppressedFindings     int                    `json:"suppressed_findings"`
+	Counts                 map[string]int         `json:"counts"`
+	Findings               []finding.Finding      `json:"findings"`
+	Passed                 bool                   `json:"passed"`
 }
 
 func NewSummary(base Summary, allFindings, displayed []finding.Finding) Summary {
@@ -56,7 +63,75 @@ func NewSummary(base Summary, allFindings, displayed []finding.Finding) Summary 
 	}
 	base.Findings = displayed
 	base.DurationS = formatDuration(base.Duration)
+	if len(base.Checks) == 0 {
+		base.Checks = buildCheckCoverage(base, allFindings)
+	}
 	return base
+}
+
+func buildCheckCoverage(sum Summary, allFindings []finding.Finding) map[string]CheckStatus {
+	var hasAgeUnverified, hasOSVFailed bool
+	for _, f := range allFindings {
+		if f.RuleID != "VLT015" {
+			continue
+		}
+		lt := strings.ToLower(f.Title)
+		if strings.Contains(lt, "osv") {
+			hasOSVFailed = true
+		} else {
+			hasAgeUnverified = true
+		}
+	}
+
+	staticStatus := CheckStatus{Status: "ran"}
+	if len(sum.SkippedDirs) > 0 {
+		staticStatus = CheckStatus{
+			Status: "partial",
+			Reason: fmt.Sprintf("skipped %d dependency/cache dir(s) via --skip-installed-deps", len(sum.SkippedDirs)),
+		}
+	}
+
+	lockStatus := CheckStatus{Status: "ran"}
+	if len(sum.UnsupportedLockfiles) > 0 {
+		if sum.Lockfiles == 0 {
+			lockStatus = CheckStatus{
+				Status: "skipped",
+				Reason: fmt.Sprintf("only unsupported lockfile(s) present: %s", strings.Join(sum.UnsupportedLockfiles, ", ")),
+			}
+		} else {
+			lockStatus = CheckStatus{
+				Status: "partial",
+				Reason: fmt.Sprintf("unsupported lockfile(s) not checked: %s", strings.Join(sum.UnsupportedLockfiles, ", ")),
+			}
+		}
+	}
+
+	cooldownStatus := CheckStatus{Status: "ran"}
+	switch {
+	case sum.Offline:
+		cooldownStatus = CheckStatus{Status: "skipped", Reason: "offline mode (--offline)"}
+	case sum.MinAge == "0" || sum.MinAge == "0s":
+		cooldownStatus = CheckStatus{Status: "skipped", Reason: "disabled (--min-age 0)"}
+	case hasAgeUnverified:
+		cooldownStatus = CheckStatus{Status: "partial", Reason: "some package release ages could not be verified online"}
+	}
+
+	osvStatus := CheckStatus{Status: "ran"}
+	switch {
+	case sum.Offline:
+		osvStatus = CheckStatus{Status: "skipped", Reason: "offline mode (--offline)"}
+	case sum.SkipOSV:
+		osvStatus = CheckStatus{Status: "skipped", Reason: "disabled (--skip-osv)"}
+	case hasOSVFailed:
+		osvStatus = CheckStatus{Status: "failed", Reason: "OSV verification failed"}
+	}
+
+	return map[string]CheckStatus{
+		"static":    staticStatus,
+		"lockfiles": lockStatus,
+		"cooldown":  cooldownStatus,
+		"osv":       osvStatus,
+	}
 }
 
 type errWriter struct {
@@ -84,10 +159,15 @@ func RenderText(w io.Writer, sum Summary, useColor bool) error {
 	modeLine := fmt.Sprintf("vetlo %s (%s)", sanitizeTerminal(sum.Mode), sanitizeTerminal(sum.Target))
 	if sum.Offline {
 		modeLine += " [offline]"
+	} else if sum.SkipOSV {
+		modeLine += " [skip-osv]"
 	}
 	fmt.Fprintf(w, "%s%s%s\n", c.bold, modeLine, c.reset)
 	fmt.Fprintf(w, "%sScanned %d file(s), %d lockfile(s), %d package(s) in %s (min-age: %s)%s\n",
 		c.dim, sum.Files, sum.Lockfiles, sum.Packages, formatDuration(sum.Duration), sanitizeTerminal(sum.MinAge), c.reset)
+	if !sum.Offline && sum.SkipOSV {
+		fmt.Fprintf(w, "%sNote: OSV malware and vulnerability checks skipped (--skip-osv)%s\n", c.yellow, c.reset)
+	}
 	if len(sum.UnsupportedLockfiles) > 0 {
 		fmt.Fprintf(w, "%sNote: unsupported lockfile(s) not checked: %s%s\n",
 			c.yellow, sanitizeTerminal(strings.Join(sum.UnsupportedLockfiles, ", ")), c.reset)
@@ -133,6 +213,8 @@ func RenderText(w io.Writer, sum Summary, useColor bool) error {
 		msg := "0 findings detected"
 		if sum.Offline {
 			msg += " (offline: registry cooldown and OSV checks skipped)"
+		} else if sum.SkipOSV {
+			msg += " (OSV checks skipped)"
 		}
 		if extra != "" {
 			msg += " (" + extra + ")"
@@ -182,6 +264,9 @@ func RenderJSON(w io.Writer, sum Summary) error {
 	if sum.Counts == nil {
 		sum = NewSummary(sum, sum.Findings, sum.Findings)
 	}
+	if len(sum.Checks) == 0 {
+		sum.Checks = buildCheckCoverage(sum, sum.Findings)
+	}
 	if sum.Findings == nil {
 		sum.Findings = []finding.Finding{}
 	}
@@ -198,10 +283,21 @@ func RenderMarkdown(w io.Writer, sum Summary) error {
 	if !sum.Passed {
 		status = "FAIL"
 	}
+	if len(sum.Checks) == 0 {
+		sum.Checks = buildCheckCoverage(sum, sum.Findings)
+	}
 	fmt.Fprintf(w, "## vetlo supply-chain check: %s\n\n", status)
 	fmt.Fprintf(w, "Scanned **%d** file(s), **%d** lockfile(s), and **%d** package(s) in `%s` (cooldown: `%s`).\n\n",
 		sum.Files, sum.Lockfiles, sum.Packages, formatDuration(sum.Duration), escapeMarkdown(sum.MinAge))
+	fmt.Fprintf(w, "Coverage: `static=%s`, `lockfiles=%s`, `cooldown=%s`, `osv=%s`.\n\n",
+		escapeMarkdown(sum.Checks["static"].Status),
+		escapeMarkdown(sum.Checks["lockfiles"].Status),
+		escapeMarkdown(sum.Checks["cooldown"].Status),
+		escapeMarkdown(sum.Checks["osv"].Status))
 
+	if !sum.Offline && sum.SkipOSV {
+		fmt.Fprint(w, "> Note: OSV malware and vulnerability checks skipped (`--skip-osv`).\n\n")
+	}
 	if len(sum.UnsupportedLockfiles) > 0 {
 		fmt.Fprintf(w, "> Note: unsupported lockfile(s) not checked: `%s`\n\n", escapeMarkdown(strings.Join(sum.UnsupportedLockfiles, ", ")))
 	}
@@ -218,6 +314,8 @@ func RenderMarkdown(w io.Writer, sum Summary) error {
 	if sum.TotalFindings == 0 && sum.Passed {
 		if sum.Offline {
 			fmt.Fprintln(w, "0 findings detected (offline mode: registry cooldown and OSV checks skipped).")
+		} else if sum.SkipOSV {
+			fmt.Fprintln(w, "0 findings detected (OSV checks skipped).")
 		} else {
 			fmt.Fprintln(w, "0 findings detected.")
 		}
@@ -318,6 +416,71 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 		})
 	}
 
+	if len(sum.Checks) == 0 {
+		sum.Checks = buildCheckCoverage(sum, sum.Findings)
+	}
+	var notifications []map[string]any
+	for _, name := range []string{"static", "lockfiles", "cooldown", "osv"} {
+		st, ok := sum.Checks[name]
+		if !ok || st.Status == "ran" {
+			continue
+		}
+		level := "warning"
+		if st.Status == "failed" {
+			level = "error"
+		}
+		msg := fmt.Sprintf("Check %q status: %s", name, st.Status)
+		if st.Reason != "" {
+			msg += " (" + st.Reason + ")"
+		}
+		notifications = append(notifications, map[string]any{
+			"descriptor": map[string]string{
+				"id": "vetlo.coverage." + name,
+			},
+			"level": level,
+			"message": map[string]string{
+				"text": msg,
+			},
+		})
+	}
+	if sum.PrivatePackagesSkipped > 0 {
+		notifications = append(notifications, map[string]any{
+			"descriptor": map[string]string{
+				"id": "vetlo.coverage.private_packages",
+			},
+			"level": "note",
+			"message": map[string]string{
+				"text": fmt.Sprintf("Skipped %d private package(s) before public registry/OSV lookups", sum.PrivatePackagesSkipped),
+			},
+		})
+	}
+	invocation := map[string]any{
+		"executionSuccessful": true,
+	}
+	if len(notifications) > 0 {
+		invocation["toolExecutionNotifications"] = notifications
+	}
+
+	runProps := map[string]any{
+		"mode":                     sum.Mode,
+		"target":                   sum.Target,
+		"offline":                  sum.Offline,
+		"skip_osv":                 sum.SkipOSV,
+		"min_age":                  sum.MinAge,
+		"passed":                   sum.Passed,
+		"files_scanned":            sum.Files,
+		"lockfiles_scanned":        sum.Lockfiles,
+		"packages_checked":         sum.Packages,
+		"checks":                   sum.Checks,
+		"private_packages_skipped": sum.PrivatePackagesSkipped,
+	}
+	if len(sum.UnsupportedLockfiles) > 0 {
+		runProps["unsupported_lockfiles"] = sum.UnsupportedLockfiles
+	}
+	if len(sum.SkippedDirs) > 0 {
+		runProps["skipped_dirs"] = sum.SkippedDirs
+	}
+
 	doc := map[string]any{
 		"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
 		"version": "2.1.0",
@@ -331,7 +494,9 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 						"rules":          rules,
 					},
 				},
-				"results": results,
+				"invocations": []map[string]any{invocation},
+				"properties":  runProps,
+				"results":     results,
 			},
 		},
 	}

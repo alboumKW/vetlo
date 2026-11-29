@@ -1,6 +1,7 @@
 package gitdiff
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2716,5 +2717,36 @@ func TestExhaustiveReleaseBlockersGitDiff(t *testing.T) {
 	}
 	if !sawCommitLeafVLT014 {
 		t.Fatalf("expected HIGH VLT014 for commit-range symlinked package.json under symlinked parent, got %+v", res7.NewFindings)
+	}
+}
+
+func TestGitSubprocessDeadlineAndBoundedBuffers(t *testing.T) {
+	dir, _, _ := initTestRepo(t)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := OpenRepoContext(canceled, dir); err == nil {
+		t.Fatalf("expected OpenRepoContext with canceled context to fail")
+	}
+	repoDir, err := OpenRepo(dir)
+	if err != nil {
+		t.Fatalf("OpenRepo: %v", err)
+	}
+	defer repoDir.Close()
+
+	rng, _ := ParseRange("HEAD")
+	if _, err := AnalyzeDirContext(canceled, repoDir, rng); err == nil {
+		t.Fatalf("expected AnalyzeDirContext with canceled context to fail")
+	}
+	if _, err := ReadFileAtRefInDirContext(canceled, repoDir, "HEAD", ".vetlo.json"); err == nil {
+		t.Fatalf("expected ReadFileAtRefInDirContext with canceled context to fail")
+	}
+
+	lb := &limitedBuffer{max: 16}
+	_, _ = lb.Write([]byte("0123456789"))
+	_, _ = lb.Write([]byte("abcdefghijklmno"))
+	if !lb.truncated || lb.buf.Len() != 16 || !strings.Contains(lb.String(), "0123456789abcdef") || !strings.Contains(lb.String(), "truncated") {
+		t.Fatalf("unexpected limitedBuffer state: len=%d trunc=%v str=%q", lb.buf.Len(), lb.truncated, lb.String())
 	}
 }

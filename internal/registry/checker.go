@@ -15,15 +15,16 @@ import (
 )
 
 type Client struct {
-	HTTPClient *http.Client
-	Cache      *PublishCache
-	DepsDevURL string
-	OSVURL     string
-	NPMURL     string
-	CratesURL  string
-	PyPIURL    string
-	GoProxyURL string
-	Now        func() time.Time
+	HTTPClient   *http.Client
+	Cache        *PublishCache
+	DepsDevURL   string
+	OSVURL       string
+	OSVSingleURL string
+	NPMURL       string
+	CratesURL    string
+	PyPIURL      string
+	GoProxyURL   string
+	Now          func() time.Time
 }
 
 func NewClient(cache *PublishCache) *Client {
@@ -31,15 +32,16 @@ func NewClient(cache *PublishCache) *Client {
 		cache = NewMemoryCache()
 	}
 	return &Client{
-		HTTPClient: &http.Client{Timeout: 15 * time.Second},
-		Cache:      cache,
-		DepsDevURL: defaultDepsDevURL,
-		OSVURL:     defaultOSVURL,
-		NPMURL:     defaultNPMURL,
-		CratesURL:  defaultCratesURL,
-		PyPIURL:    defaultPyPIURL,
-		GoProxyURL: defaultGoProxyURL,
-		Now:        func() time.Time { return time.Now().UTC() },
+		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
+		Cache:        cache,
+		DepsDevURL:   defaultDepsDevURL,
+		OSVURL:       defaultOSVURL,
+		OSVSingleURL: defaultOSVSingleURL,
+		NPMURL:       defaultNPMURL,
+		CratesURL:    defaultCratesURL,
+		PyPIURL:      defaultPyPIURL,
+		GoProxyURL:   defaultGoProxyURL,
+		Now:          func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -482,6 +484,16 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 		})
 	}
 
+	var allVulnIDs []string
+	for _, p := range lookupPkgs {
+		for _, id := range osvHits[p.Key()] {
+			if !strings.HasPrefix(strings.ToUpper(id), "MAL-") {
+				allVulnIDs = append(allVulnIDs, id)
+			}
+		}
+	}
+	osvSeverities := c.fetchOSVSeverities(ctx, allVulnIDs)
+
 	for _, p := range lookupPkgs {
 		ids := osvHits[p.Key()]
 		if len(ids) == 0 {
@@ -512,17 +524,34 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 			})
 		}
 		if len(vulns) > 0 {
+			maxUpstream := ""
+			for _, vid := range vulns {
+				if up := osvSeverities[vid]; osvSeverityRank(up) > osvSeverityRank(maxUpstream) {
+					maxUpstream = up
+				}
+			}
+			sev := finding.SeverityMedium
+			switch maxUpstream {
+			case "CRITICAL":
+				sev = finding.SeverityHigh
+			case "LOW":
+				sev = finding.SeverityLow
+			}
 			display := vulns
 			suffix := ""
 			if len(display) > 3 {
 				suffix = fmt.Sprintf(" (+%d more)", len(display)-3)
 				display = display[:3]
 			}
+			detail := fmt.Sprintf("OSV advisories: %s%s", strings.Join(display, ", "), suffix)
+			if maxUpstream != "" {
+				detail += fmt.Sprintf(" (max upstream severity: %s)", maxUpstream)
+			}
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT003",
-				Severity:  finding.SeverityMedium,
+				Severity:  sev,
 				Title:     fmt.Sprintf("Known vulnerability in %s@%s", safeName, safeVer),
-				Detail:    fmt.Sprintf("OSV advisories: %s%s", strings.Join(display, ", "), suffix),
+				Detail:    detail,
 				File:      p.File,
 				Ecosystem: string(p.Ecosystem),
 				Package:   safeName,

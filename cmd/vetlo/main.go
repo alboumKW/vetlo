@@ -21,7 +21,7 @@ import (
 	"github.com/alboumKW/vetlo/internal/scanner"
 )
 
-var version = "0.1.0"
+var version = "0.1.1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -260,6 +260,7 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		PrivatePackagesSkipped: privateSkipped,
 		MinAge:                 formatMinAge(cfg.MinAge),
 		Offline:                flags.offline,
+		SkipOSV:                flags.skipOSV,
 		Duration:               time.Since(start),
 		SuppressedFindings:     suppressed,
 		Passed:                 passed,
@@ -318,7 +319,10 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	repoHandle, err := gitdiff.OpenRepo(absRepo)
+	scanCtx, scanCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer scanCancel()
+
+	repoHandle, err := gitdiff.OpenRepoContext(scanCtx, absRepo)
 	if err != nil {
 		fmt.Fprintf(stderr, "vetlo: diff failed: %v\n", err)
 		return 2
@@ -333,7 +337,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	defer planned.Close()
 
 	start := time.Now()
-	diffRes, err := gitdiff.AnalyzeDir(repoHandle, rng)
+	diffRes, err := gitdiff.AnalyzeDirContext(scanCtx, repoHandle, rng)
 	if err != nil {
 		fmt.Fprintf(stderr, "vetlo: diff failed: %v\n", err)
 		return 2
@@ -349,7 +353,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		policyRef = diffRes.ResolvedBaseRef
 	}
 	if flags.configPath == "" && policyRef != "" {
-		baseData, err := gitdiff.ReadFileAtRefInDir(repoHandle, policyRef, ".vetlo.json")
+		baseData, err := gitdiff.ReadFileAtRefInDirContext(scanCtx, repoHandle, policyRef, ".vetlo.json")
 		if err != nil {
 			if !errors.Is(err, gitdiff.ErrFileNotFound) {
 				fmt.Fprintf(stderr, "vetlo: base .vetlo.json error: %v\n", err)
@@ -371,7 +375,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	}
 
 	client := newRegistryClient(flags.noCache)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(scanCtx, 45*time.Second)
 	defer cancel()
 
 	privateSkipped := 0
@@ -415,6 +419,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		PrivatePackagesSkipped: privateSkipped,
 		MinAge:                 formatMinAge(cfg.MinAge),
 		Offline:                flags.offline,
+		SkipOSV:                flags.skipOSV,
 		Duration:               time.Since(start),
 		SuppressedFindings:     suppressed,
 		Passed:                 passed,
@@ -863,7 +868,7 @@ func printRules(w io.Writer) {
 	fmt.Fprintln(w, `Rule    Severity  Description
 VLT001  critical  Known malicious package in OpenSSF Malicious Packages (OSV MAL-*)
 VLT002  med/high  Package published within --min-age cooldown (notice if clean; HIGH if risky metadata)
-VLT003  medium    Known vulnerability in OSV advisories (GHSA / CVE / RUSTSEC / GO)
+VLT003  med/high  Known vulnerability in OSV advisories (upstream CRITICAL escalates to HIGH)
 VLT004  high/crit Non-standard package source, URL swap/mismatch, or .npmrc / Cargo registry redirect
 VLT005  critical  Hidden bidirectional or invisible Unicode characters (Trojan Source / prompt injection)
 VLT006  high/med  VS Code folderOpen task, workspace executable override, or devcontainer lifecycle command

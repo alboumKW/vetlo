@@ -2,6 +2,7 @@ package gitdiff
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/alboumKW/vetlo/internal/finding"
 	"github.com/alboumKW/vetlo/internal/lockfile"
@@ -23,9 +26,78 @@ import (
 )
 
 const (
-	maxDiffFileBytes     = 2 * 1024 * 1024
-	maxDiffLockfileBytes = 25 * 1024 * 1024
+	maxDiffFileBytes      = 2 * 1024 * 1024
+	maxDiffLockfileBytes  = 25 * 1024 * 1024
+	maxGitMetaStdoutBytes = 32 * 1024 * 1024
+	maxGitStderrBytes     = 64 * 1024
+	defaultGitCmdTimeout  = 30 * time.Second
+	defaultDiffTimeout    = 90 * time.Second
 )
+
+// dirContexts binds a caller-provided context deadline to a specific *safefs.Dir handle
+// for the duration of AnalyzeDirContext / ReadFileAtRefInDirContext without racing across
+// concurrent calls on distinct handles.
+var dirContexts sync.Map
+
+func bindDirContext(d *safefs.Dir, ctx context.Context) func() {
+	if d == nil || ctx == nil {
+		return func() {}
+	}
+	prev, hadPrev := dirContexts.Load(d)
+	dirContexts.Store(d, ctx)
+	return func() {
+		if hadPrev {
+			dirContexts.Store(d, prev)
+		} else {
+			dirContexts.Delete(d)
+		}
+	}
+}
+
+func contextForDir(d *safefs.Dir) context.Context {
+	if d != nil {
+		if v, ok := dirContexts.Load(d); ok {
+			if ctx, ok := v.(context.Context); ok && ctx != nil {
+				return ctx
+			}
+		}
+	}
+	return context.Background()
+}
+
+// limitedBuffer captures at most max bytes so noisy subprocess stderr cannot exhaust memory.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.max <= 0 {
+		l.truncated = true
+		return origLen, nil
+	}
+	rem := l.max - l.buf.Len()
+	if rem <= 0 {
+		l.truncated = true
+		return origLen, nil
+	}
+	if len(p) > rem {
+		p = p[:rem]
+		l.truncated = true
+	}
+	_, _ = l.buf.Write(p)
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string {
+	s := strings.TrimSpace(l.buf.String())
+	if l.truncated && s != "" {
+		return s + " (stderr truncated)"
+	}
+	return s
+}
 
 type DiffResult struct {
 	NewFindings          []finding.Finding
@@ -103,7 +175,12 @@ func validateRef(ref string) error {
 
 // RepoTopLevel returns the canonical root directory of the git repository containing dir.
 func RepoTopLevel(dir string) (string, error) {
-	out, err := runGit(dir, "rev-parse", "--show-toplevel")
+	return RepoTopLevelContext(context.Background(), dir)
+}
+
+// RepoTopLevelContext resolves the git repository root honoring ctx's deadline.
+func RepoTopLevelContext(ctx context.Context, dir string) (string, error) {
+	out, err := runGitCtx(ctx, dir, maxGitMetaStdoutBytes, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", fmt.Errorf("resolve git repository root: %w", err)
 	}
@@ -131,12 +208,21 @@ func ReadFileAtRef(repoRoot, ref, relPath string) ([]byte, error) {
 // ReadFileAtRefInDir reads a file from ref bound to the retained repository directory handle
 // repoDir, verifying repository directory identity before and after each git invocation.
 func ReadFileAtRefInDir(repoDir *safefs.Dir, ref, relPath string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitCmdTimeout)
+	defer cancel()
+	return ReadFileAtRefInDirContext(ctx, repoDir, ref, relPath)
+}
+
+// ReadFileAtRefInDirContext reads a file from ref bound to repoDir within ctx's deadline.
+func ReadFileAtRefInDirContext(ctx context.Context, repoDir *safefs.Dir, ref, relPath string) ([]byte, error) {
 	if repoDir == nil {
 		return nil, fmt.Errorf("verified repository handle unavailable")
 	}
 	if err := validateRef(ref); err != nil {
 		return nil, err
 	}
+	unbind := bindDirContext(repoDir, ctx)
+	defer unbind()
 	slashPath := filepath.ToSlash(relPath)
 	entry, err := runGitInDir(repoDir, "ls-tree", "-z", ref, "--", slashPath)
 	if err != nil {
@@ -154,7 +240,14 @@ func ReadFileAtRefInDir(repoDir *safefs.Dir, ref, relPath string) ([]byte, error
 // OpenRepo resolves the git repository root for dir and returns a verified retained
 // *safefs.Dir handle bound to that checkout.
 func OpenRepo(dir string) (*safefs.Dir, error) {
-	repoRoot, err := RepoTopLevel(dir)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitCmdTimeout)
+	defer cancel()
+	return OpenRepoContext(ctx, dir)
+}
+
+// OpenRepoContext resolves the git repository root for dir within ctx's deadline.
+func OpenRepoContext(ctx context.Context, dir string) (*safefs.Dir, error) {
+	repoRoot, err := RepoTopLevelContext(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -172,11 +265,13 @@ func OpenRepo(dir string) (*safefs.Dir, error) {
 // Analyze inspects only files changed between base and head (or working tree if head == "")
 // and returns newly added/updated packages and newly introduced static findings.
 func Analyze(dir string, rng ParsedRange) (DiffResult, error) {
-	repoDir, err := OpenRepo(dir)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultDiffTimeout)
+	defer cancel()
+	repoDir, err := OpenRepoContext(ctx, dir)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	res, err := AnalyzeDir(repoDir, rng)
+	res, err := AnalyzeDirContext(ctx, repoDir, rng)
 	if err != nil {
 		_ = repoDir.Close()
 		return DiffResult{}, err
@@ -186,12 +281,21 @@ func Analyze(dir string, rng ParsedRange) (DiffResult, error) {
 }
 
 // AnalyzeDir inspects changed files strictly bound to the retained repository directory
-// handle workTreeRoot. The caller owns workTreeRoot's lifetime.
+// handle workTreeRoot with a default overall deadline. The caller owns workTreeRoot's lifetime.
 func AnalyzeDir(workTreeRoot *safefs.Dir, rng ParsedRange) (DiffResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultDiffTimeout)
+	defer cancel()
+	return AnalyzeDirContext(ctx, workTreeRoot, rng)
+}
+
+// AnalyzeDirContext inspects changed files strictly bound to workTreeRoot within ctx's deadline.
+func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng ParsedRange) (DiffResult, error) {
 	var res DiffResult
 	if workTreeRoot == nil {
 		return res, fmt.Errorf("verified repository handle unavailable")
 	}
+	unbind := bindDirContext(workTreeRoot, ctx)
+	defer unbind()
 	res.RepoRoot = workTreeRoot.Path()
 
 	effectiveBase := rng.Base
@@ -1983,39 +2087,34 @@ func readFileAt(workTreeRoot *safefs.Dir, ref, relPath string, maxBytes int64) (
 }
 
 func runGitInDir(repoDir *safefs.Dir, args ...string) ([]byte, error) {
-	if repoDir == nil {
-		return nil, fmt.Errorf("verified repository handle unavailable")
-	}
-	safeArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
-	cmd := exec.Command("git", safeArgs...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := repoDir.StartCommand(cmd); err != nil {
-		return nil, err
-	}
-	if err := cmd.Wait(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return nil, fmt.Errorf("%w: %s", err, msg)
-		}
-		return nil, err
-	}
-	return stdout.Bytes(), nil
+	return runGitBoundedInDir(repoDir, maxGitMetaStdoutBytes, args...)
 }
 
 func runGitBoundedInDir(repoDir *safefs.Dir, maxBytes int64, args ...string) ([]byte, error) {
+	return runGitInDirCtx(contextForDir(repoDir), repoDir, maxBytes, args...)
+}
+
+func runGitInDirCtx(ctx context.Context, repoDir *safefs.Dir, maxBytes int64, args ...string) ([]byte, error) {
 	if repoDir == nil {
 		return nil, fmt.Errorf("verified repository handle unavailable")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("git command canceled before start: %w", err)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultGitCmdTimeout)
+	defer cancel()
 	safeArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
-	cmd := exec.Command("git", safeArgs...)
+	cmd := exec.CommandContext(cmdCtx, "git", safeArgs...)
+	cmd.WaitDelay = 5 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{max: maxGitStderrBytes}
+	cmd.Stderr = stderr
 	if err := repoDir.StartCommand(cmd); err != nil {
 		return nil, err
 	}
@@ -2026,14 +2125,20 @@ func runGitBoundedInDir(repoDir *safefs.Dir, maxBytes int64, args ...string) ([]
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
+		if maxBytes == maxGitMetaStdoutBytes {
+			return nil, fmt.Errorf("git output exceeds limit of %d bytes", maxBytes)
+		}
 		return nil, fmt.Errorf("blob size exceeds limit of %d bytes", maxBytes)
 	}
 	waitErr := cmd.Wait()
+	if cmdCtx.Err() != nil {
+		return nil, fmt.Errorf("git command timed out or canceled: %w", cmdCtx.Err())
+	}
 	if readErr != nil {
 		return nil, readErr
 	}
 	if waitErr != nil {
-		msg := strings.TrimSpace(stderr.String())
+		msg := stderr.String()
 		if msg != "" {
 			return nil, fmt.Errorf("%w: %s", waitErr, msg)
 		}
@@ -2045,15 +2150,34 @@ func runGitBoundedInDir(repoDir *safefs.Dir, maxBytes int64, args ...string) ([]
 // runGitBounded streams git stdout through an io.LimitReader capped at maxBytes+1 so an
 // oversized committed blob cannot exhaust memory before the size check fails closed.
 func runGitBounded(repoDir string, maxBytes int64, args ...string) ([]byte, error) {
+	return runGitCtx(context.Background(), repoDir, maxBytes, args...)
+}
+
+// runGit disables fsmonitor and hooks so untrusted .git/config entries cannot
+// execute arbitrary code during diff inspection.
+func runGit(repoDir string, args ...string) ([]byte, error) {
+	return runGitCtx(context.Background(), repoDir, maxGitMetaStdoutBytes, args...)
+}
+
+func runGitCtx(ctx context.Context, repoDir string, maxBytes int64, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("git command canceled before start: %w", err)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultGitCmdTimeout)
+	defer cancel()
 	safeArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
-	cmd := exec.Command("git", safeArgs...)
+	cmd := exec.CommandContext(cmdCtx, "git", safeArgs...)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = repoDir
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{max: maxGitStderrBytes}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -2064,39 +2188,26 @@ func runGitBounded(repoDir string, maxBytes int64, args ...string) ([]byte, erro
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
+		if maxBytes == maxGitMetaStdoutBytes {
+			return nil, fmt.Errorf("git output exceeds limit of %d bytes", maxBytes)
+		}
 		return nil, fmt.Errorf("blob size exceeds limit of %d bytes", maxBytes)
 	}
 	waitErr := cmd.Wait()
+	if cmdCtx.Err() != nil {
+		return nil, fmt.Errorf("git command timed out or canceled: %w", cmdCtx.Err())
+	}
 	if readErr != nil {
 		return nil, readErr
 	}
 	if waitErr != nil {
-		msg := strings.TrimSpace(stderr.String())
+		msg := stderr.String()
 		if msg != "" {
 			return nil, fmt.Errorf("%w: %s", waitErr, msg)
 		}
 		return nil, waitErr
 	}
 	return data, nil
-}
-
-// runGit disables fsmonitor and hooks so untrusted .git/config entries cannot
-// execute arbitrary code during diff inspection.
-func runGit(repoDir string, args ...string) ([]byte, error) {
-	safeArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
-	cmd := exec.Command("git", safeArgs...)
-	cmd.Dir = repoDir
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return nil, fmt.Errorf("%w: %s", err, msg)
-		}
-		return nil, err
-	}
-	return stdout.Bytes(), nil
 }
 
 func diffFindings(base, head []finding.Finding) []finding.Finding {

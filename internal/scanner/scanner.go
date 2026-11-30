@@ -705,6 +705,12 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	if isYarnPnPFilePath(base) {
 		out = append(out, scanYarnPnPFile(norm, data)...)
 	}
+	if isPythonBuildScriptPath(base) {
+		out = append(out, scanPythonBuildScript(norm, data)...)
+	}
+	if isPyProjectTOMLPath(base) {
+		out = append(out, scanPyProjectTOML(norm, data)...)
+	}
 	if base == ".gitmodules" {
 		out = append(out, scanGitmodules(norm, data)...)
 	}
@@ -789,6 +795,7 @@ func IsSecurityRelevant(norm string) bool {
 		base == "build.rs" || base == ".vetlo.json" || base == ".gitmodules" ||
 		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) ||
 		isYarnRCYMLPath(base) || isYarnRCV1Path(base) || isYarnEnvFilePath(base) || isYarnPnPFilePath(base) ||
+		isPythonBuildScriptPath(base) || isPyProjectTOMLPath(base) ||
 		isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
 		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) || isGeminiEnvPath(lower) ||
 		isGitHubWorkflowPath(lower) ||

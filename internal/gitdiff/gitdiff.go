@@ -476,6 +476,19 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		if err != nil {
 			return res, fmt.Errorf("inspect working tree index entries: %w", err)
 		}
+		// Reconcile index symlink entries against live disk state so a staged symlink replaced
+		// on disk by a regular file (which may diff as M against a regular baseline) or deleted
+		// is never treated as a symlink, while untracked working-tree symlinks are included.
+		for p := range symlinkSet {
+			if !workTreeRoot.IsSymlink(p) {
+				delete(symlinkSet, p)
+			}
+		}
+		for _, ch := range changed {
+			if ch.status != "D" && ch.newPath != "" && workTreeRoot.IsSymlink(ch.newPath) {
+				symlinkSet[ch.newPath] = true
+			}
+		}
 	}
 
 	modifiedFiles := make(map[string]bool, len(changed))
@@ -702,6 +715,17 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					if isYML {
 						res.NewFindings = append(res.NewFindings, diffYarnRCYMLActivationRemovals(ch.oldPath, baseData, nil)...)
 					}
+				}
+			}
+			if strings.EqualFold(path.Base(ch.oldPath), "pyproject.toml") && effectiveBase != "" {
+				stillExists := false
+				if ch.status != "D" {
+					exists, isSym, err := pathExistsAtHead(rx, rng.Head, ch.oldPath, symlinkSet)
+					stillExists = err == nil && (exists || isSym)
+				}
+				if !stillExists {
+					baseData, baseReadErr := readFileAt(rx, effectiveBase, ch.oldPath, maxDiffFileBytes)
+					res.NewFindings = append(res.NewFindings, diffPyProjectSiblingActivations(rx, rng.Head, effectiveBase, symlinkSet, ch.oldPath, ch.oldPath, "D", baseData, baseReadErr, nil)...)
 				}
 			}
 			if ch.status == "D" {
@@ -1012,6 +1036,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					res.NewFindings = append(res.NewFindings, diffYarnRCYMLActivationRemovals(ch.newPath, baseData, headData)...)
 				}
 			}
+		}
+		if strings.EqualFold(path.Base(ch.newPath), "pyproject.toml") {
+			res.NewFindings = append(res.NewFindings, diffPyProjectSiblingActivations(rx, rng.Head, effectiveBase, symlinkSet, ch.newPath, ch.oldPath, ch.status, baseData, baseReadErr, headData)...)
 		}
 		if len(headFindings) == 0 {
 			continue
@@ -1628,6 +1655,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		seenHookTargets := map[string]bool{}
 		dirPkgCache := map[dirPkgCacheKey]nodeDirPkgMeta{}
 		scopeCache := map[pkgScopeCacheKey]nodePkgScopeMeta{}
+		var pyHookResolver *pythonHookResolver
 
 		type manifestQueueItem struct {
 			path         string
@@ -2056,6 +2084,17 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			// Resolve Node module hooks against base and head snapshots so only active entry
 			// points (and execution-relevant manifest/scope selector changes) are watched.
 			refs = resolveNodeModuleRefs(rx, ensureTrackedIndex, &headFileIdx, ensureBaseFileIndex, refs, dirPkgCache, scopeCache, &res.NewFindings, seenHookTargets)
+			// Resolve Python module, archive-root, and search-path hooks against base and head
+			// snapshots using one shared diff-wide index and cumulative safety budget.
+			for _, r := range refs {
+				if r.PythonModule || r.PythonPackageOnly || r.PythonSearchDir || r.PythonArchiveRoot {
+					if pyHookResolver == nil {
+						pyHookResolver = newPythonHookResolver(touchedFiles, deletedFiles, symlinkSet, baseSymlinkSet)
+					}
+					refs = pyHookResolver.resolve(rx, rng.Head, effectiveBase, symlinkSet, symlinkByLower, trackedPrefixesByLower, baseSymlinkSet, baseSymlinkByLower, refs, &res.NewFindings, seenHookTargets)
+					break
+				}
+			}
 			// When a PR modifies a referenced Docker Compose file without modifying devcontainer.json
 			// or any script, re-binding a volume mount can silently redirect an unchanged lifecycle
 			// hook to a different repository file, Node main entry point, or package script body.
@@ -4888,7 +4927,11 @@ func loadRepoFileIndex(rx repoExec, ref string, wtDeletedOnly map[string]bool) r
 					idx.symlinkSet[p] = true
 				}
 			case bytes.HasPrefix(entry, []byte("120000 ")):
-				idx.symlinkSet[p] = true
+				if workTreeRoot == nil || workTreeRoot.IsSymlink(p) {
+					idx.symlinkSet[p] = true
+				} else {
+					idx.fileSet[p] = true
+				}
 			default:
 				if workTreeRoot != nil && workTreeRoot.IsSymlink(p) {
 					idx.symlinkSet[p] = true

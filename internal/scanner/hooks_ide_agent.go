@@ -45,6 +45,7 @@ type vsCodeHookSink struct {
 	extractRiskyEnv     func(ruleID, trigger, hookPrefix string, envMap map[string]any, baseDir, wsRoot string, platformOnlyWin, platformOnlyPOSIX bool)
 	addDirectTarget     func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool)
 	addNodeModuleTarget func(ruleID, trigger, hookName, targetPath string, dirOnly, caseInsensitive bool)
+	addPythonTarget     func(ruleID, trigger, hookName, targetPath string, isModule, isPackageOnly, isSearchDir, isArchiveRoot, caseInsensitive bool)
 	hasBunCall          func(calls []delegatedNPMCall) bool
 	setCoverageErr      func(err error)
 	refCountExceeded    func() bool

@@ -341,6 +341,9 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 	// while VLT004 above still checks every individual entry's resolved URL.
 	lookupPkgs := make([]lockfile.Package, 0, len(pkgs))
 	seenLookup := make(map[string]int, len(pkgs))
+	clonedArts := map[int]bool{}
+	integrityParts := map[int]*strings.Builder{}
+	integritySeen := map[int]map[string]struct{}{}
 	for _, p := range pkgs {
 		dedupKey := p.File + "\x00" + p.Key()
 		if idx, seen := seenLookup[dedupKey]; seen {
@@ -351,15 +354,46 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 				verifyPublic := lookupPkgs[idx].VerifyPublicIdentity || p.VerifyPublicIdentity
 				if !p.NonStandardSource && lookupPkgs[idx].NonStandardSource {
 					lookupPkgs[idx] = p
+					delete(clonedArts, idx)
+					delete(integrityParts, idx)
+					delete(integritySeen, idx)
 				} else if !p.NonStandardSource && !lookupPkgs[idx].NonStandardSource && len(p.ArtifactURLs) > 0 {
-					mergedArts := append([]string(nil), lookupPkgs[idx].ArtifactURLs...)
-					mergedArts = append(mergedArts, p.ArtifactURLs...)
-					lookupPkgs[idx].ArtifactURLs = mergedArts
+					if !clonedArts[idx] {
+						lookupPkgs[idx].ArtifactURLs = append([]string(nil), lookupPkgs[idx].ArtifactURLs...)
+						clonedArts[idx] = true
+					}
+					lookupPkgs[idx].ArtifactURLs = append(lookupPkgs[idx].ArtifactURLs, p.ArtifactURLs...)
 					if p.Integrity != "" {
-						if lookupPkgs[idx].Integrity == "" {
+						if lookupPkgs[idx].Integrity == "" && integrityParts[idx] == nil {
 							lookupPkgs[idx].Integrity = p.Integrity
-						} else if !strings.Contains(lookupPkgs[idx].Integrity, p.Integrity) {
-							lookupPkgs[idx].Integrity += ";" + p.Integrity
+						} else {
+							seenSet := integritySeen[idx]
+							sb := integrityParts[idx]
+							if seenSet == nil {
+								seenSet = make(map[string]struct{})
+								sb = &strings.Builder{}
+								for _, part := range strings.Split(lookupPkgs[idx].Integrity, ";") {
+									if part != "" {
+										seenSet[part] = struct{}{}
+									}
+								}
+								sb.WriteString(lookupPkgs[idx].Integrity)
+								integritySeen[idx] = seenSet
+								integrityParts[idx] = sb
+							}
+							for _, part := range strings.Split(p.Integrity, ";") {
+								if part == "" {
+									continue
+								}
+								if _, exists := seenSet[part]; exists {
+									continue
+								}
+								seenSet[part] = struct{}{}
+								if sb.Len() > 0 {
+									sb.WriteByte(';')
+								}
+								sb.WriteString(part)
+							}
 						}
 					}
 				}
@@ -376,6 +410,9 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 		}
 		seenLookup[dedupKey] = len(lookupPkgs)
 		lookupPkgs = append(lookupPkgs, p)
+	}
+	for idx, sb := range integrityParts {
+		lookupPkgs[idx].Integrity = sb.String()
 	}
 	if len(lookupPkgs) == 0 {
 		return findings

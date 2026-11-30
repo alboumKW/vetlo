@@ -4349,3 +4349,79 @@ func TestGoSumDBSignatureInclusionTimingStaleTreeAndCacheLockDeadline(t *testing
 		t.Fatalf("Client with leading U+00A0 in GoSumDBKey must fail closed")
 	}
 }
+
+func TestDuplicateArtifactAndIntegrityMerge(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-60 * 24 * time.Hour).Format(time.RFC3339)
+
+	// PyPI returns both files, with the second sdist having a mismatched digest compared
+	// to the second duplicate lockfile entry. Merging must preserve both ArtifactURLs and
+	// both Integrity entries without mutating caller slices and fail closed as VLT015.
+	pypiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"info": map[string]any{"name": "dup-pkg", "version": "1.0.0"},
+			"urls": []map[string]any{
+				{
+					"filename":        "dup_pkg-1.0.0-py3-none-any.whl",
+					"packagetype":     "bdist_wheel",
+					"url":             "https://files.pythonhosted.org/packages/aa/bb/dup_pkg-1.0.0-py3-none-any.whl",
+					"upload_time_iso": oldTime,
+					"digests":         map[string]string{"sha256": strings.Repeat("a", 64)},
+				},
+				{
+					"filename":        "dup_pkg-1.0.0.tar.gz",
+					"packagetype":     "sdist",
+					"url":             "https://files.pythonhosted.org/packages/cc/dd/dup_pkg-1.0.0.tar.gz",
+					"upload_time_iso": oldTime,
+					"digests":         map[string]string{"sha256": strings.Repeat("c", 64)},
+				},
+			},
+		})
+	}))
+	defer pypiSrv.Close()
+
+	depsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"responses": []map[string]any{
+				{"version": map[string]string{"publishedAt": oldTime}},
+			},
+		})
+	}))
+	defer depsSrv.Close()
+
+	client := NewClient(NewMemoryCache())
+	client.PyPIURL = pypiSrv.URL
+	client.DepsDevURL = depsSrv.URL
+	client.Now = func() time.Time { return now }
+
+	origArts := []string{"https://files.pythonhosted.org/packages/aa/bb/dup_pkg-1.0.0-py3-none-any.whl"}
+	pkgs := []lockfile.Package{
+		{
+			Ecosystem:    lockfile.EcosystemPyPI,
+			Name:         "dup-pkg",
+			Version:      "1.0.0",
+			File:         "uv.lock",
+			ArtifactURLs: origArts,
+			Integrity:    "https://files.pythonhosted.org/packages/aa/bb/dup_pkg-1.0.0-py3-none-any.whl=sha256:" + strings.Repeat("a", 64),
+		},
+		{
+			Ecosystem:    lockfile.EcosystemPyPI,
+			Name:         "dup-pkg",
+			Version:      "1.0.0",
+			File:         "uv.lock",
+			ArtifactURLs: []string{"https://files.pythonhosted.org/packages/cc/dd/dup_pkg-1.0.0.tar.gz"},
+			Integrity:    "https://files.pythonhosted.org/packages/cc/dd/dup_pkg-1.0.0.tar.gz=sha256:" + strings.Repeat("b", 64),
+		},
+	}
+
+	got := client.CheckPackages(context.Background(), pkgs, CheckOptions{
+		MinAge:  7 * 24 * time.Hour,
+		SkipOSV: true,
+	})
+	if len(origArts) != 1 {
+		t.Fatalf("caller ArtifactURLs slice was mutated: len=%d", len(origArts))
+	}
+	if len(got) == 0 || got[0].RuleID != "VLT015" || !strings.Contains(got[0].Detail, "dup_pkg-1.0.0.tar.gz") {
+		t.Fatalf("expected VLT015 for mismatched second duplicate artifact digest, got %+v", got)
+	}
+}

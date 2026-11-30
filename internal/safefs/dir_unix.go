@@ -323,6 +323,9 @@ func (d *Dir) OpenFileReadOnly(rel string) (*os.File, error) {
 // IsSymlink reports whether rel or any parent component of rel inside d is a symlink or
 // irregular link, inspected strictly handle-relative without blocking on FIFOs.
 func (d *Dir) IsSymlink(rel string) bool {
+	if d == nil || d.root == nil {
+		return false
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return false
@@ -352,6 +355,9 @@ func (d *Dir) IsSymlink(rel string) bool {
 // Readlink reads the target of the symlink at rel strictly relative to a verified parent
 // directory handle (via OpenSubdirNoFollow + fchdir to parent FD + single-component Readlink).
 func (d *Dir) Readlink(rel string) (string, error) {
+	if d == nil || d.root == nil {
+		return "", os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return "", err

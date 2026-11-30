@@ -2535,7 +2535,7 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 				if symlinkSet[prefix] {
 					linkPath = prefix
 				}
-			} else {
+			} else if workTreeRoot != nil {
 				if workTreeRoot.IsSymlink(prefix) {
 					linkPath = prefix
 				}

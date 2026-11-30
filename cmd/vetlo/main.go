@@ -971,7 +971,7 @@ VLT003  low/med/high   Known vulnerability in OSV advisories (upstream LOW -> lo
 VLT004  med/high/crit  Non-standard package source, URL swap/mismatch, or .npmrc / pnpm-workspace.yaml / .gitmodules / Cargo registry redirect
 VLT005  critical       Hidden bidirectional or invisible Unicode characters (Trojan Source / prompt injection)
 VLT006  high/med       VS Code folderOpen task, workspace executable override (.vscode, *.code-workspace), or devcontainer lifecycle command
-VLT007  med/high       Repository MCP server command/URL (.mcp.json, .vscode, *.code-workspace) or automatic agent hook (.claude/settings.json)
+VLT007  med/high       Repository MCP server command/URL (.mcp.json, .vscode, *.code-workspace, .gemini/settings.json) or automatic agent hook (.claude/settings.json, .gemini/settings.json)
 VLT008  med/high       npm/pnpm install lifecycle script, binding.gyp, .pnpmfile.cjs/.pnpmfile.mjs, or .npmrc execution hook
 VLT009  high           Suspicious Rust build.rs pattern or .cargo/config.toml wrapper/runner/linker override
 VLT010  low/med        Unpinned GitHub Action (mutable version tag or floating @main/@master)

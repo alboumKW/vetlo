@@ -233,18 +233,39 @@ const (
 	maxHookTargetComponents = 64
 )
 
+var hookConfigDirNames = []string{
+	".vscode",
+	".claude",
+	".cursor",
+	".devcontainer",
+	".cargo",
+	".gemini",
+}
+
+var hookConfigDirNameSet = map[string]bool{
+	".vscode":       true,
+	".claude":       true,
+	".cursor":       true,
+	".devcontainer": true,
+	".cargo":        true,
+	".gemini":       true,
+}
+
+// HookConfigDirNames returns the list of top-level hook configuration directory names
+// probed for symlink redirection during diff-time script-edit tracking.
+func HookConfigDirNames() []string {
+	out := make([]string, len(hookConfigDirNames))
+	copy(out, hookConfigDirNames)
+	return out
+}
+
 // IsHookConfigDir reports whether relPath is a configuration directory whose symlink
 // redirection can hide automatic execution manifests (.vscode, .claude, .cursor,
-// .devcontainer, .cargo).
+// .devcontainer, .cargo, .gemini).
 func IsHookConfigDir(relPath string) bool {
 	norm := filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
 	base := strings.ToLower(filepath.Base(norm))
-	switch base {
-	case ".vscode", ".claude", ".cursor", ".devcontainer", ".cargo":
-		return true
-	default:
-		return false
-	}
+	return hookConfigDirNameSet[base]
 }
 
 // IsHookManifest reports whether relPath is a manifest that can declare automatic
@@ -259,6 +280,7 @@ func IsHookManifest(relPath string) bool {
 		isVSCodeWorkspacePath(base) ||
 		isMCPConfigPath(lower, base) ||
 		isClaudeSettingsPath(lower) ||
+		isGeminiSettingsPath(lower) ||
 		isDevcontainerPath(lower, base) ||
 		isNPMRCPath(base) ||
 		isPNPMWorkspacePath(base) ||
@@ -726,6 +748,30 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 		if envMap, ok := raw["env"].(map[string]any); ok && len(envMap) > 0 {
 			extractRiskyEnvTargets("VLT007", "Claude Code env", "env.", envMap, baseDir, baseDir, false, false)
 		}
+
+	case isGeminiSettingsPath(lower):
+		var raw map[string]any
+		if err := decodeJSONStrictComments(data, &raw); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", norm, err)
+		}
+		baseDir := geminiWorkspaceRoot(norm)
+		sink := &vsCodeHookSink{
+			norm:            norm,
+			opts:            opts,
+			addCmd:          addCmd,
+			addArgs:         addArgs,
+			extractRiskyEnv: extractRiskyEnvTargets,
+			addDirectTarget: func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
+			},
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
+				}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
+		}
+		extractGeminiSettingsHookRefs(sink, raw, baseDir)
 
 	case isDevcontainerPath(lower, base):
 		var raw map[string]any

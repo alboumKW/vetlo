@@ -1,0 +1,1702 @@
+package scanner
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/alboumKW/vetlo/internal/finding"
+	"github.com/alboumKW/vetlo/internal/lockfile"
+)
+
+// geminiHooksConfigFields matches HOOKS_CONFIG_FIELDS in Gemini CLI
+// (packages/core/src/hooks/types.ts): meta-fields inside "hooks" that are not hook events.
+var geminiHooksConfigFields = map[string]bool{
+	"enabled":       true,
+	"disabled":      true,
+	"notifications": true,
+}
+
+// geminiValidHookEvents matches HookEventName in Gemini CLI (packages/core/src/hooks/types.ts).
+// Gemini's hookRegistry.ts skips unknown event names without executing their handlers.
+var geminiValidHookEvents = map[string]bool{
+	"BeforeTool":          true,
+	"AfterTool":           true,
+	"BeforeAgent":         true,
+	"Notification":        true,
+	"AfterAgent":          true,
+	"SessionStart":        true,
+	"SessionEnd":          true,
+	"PreCompress":         true,
+	"BeforeModel":         true,
+	"AfterModel":          true,
+	"BeforeToolSelection": true,
+}
+
+const (
+	maxGeminiHookNodes     = 4096
+	maxGeminiHookHashBytes = 512 * 1024
+)
+
+// isGeminiSettingsPath reports whether lower is a Gemini CLI project settings file
+// (.gemini/settings.json at repo root or in a nested workspace directory).
+func isGeminiSettingsPath(lower string) bool {
+	return lower == ".gemini/settings.json" || strings.HasSuffix(lower, "/.gemini/settings.json")
+}
+
+// geminiWorkspaceRoot derives the enclosing workspace directory directly from the
+// manifest's two immediate parent directories (<root>/.gemini/settings.json -> <root>)
+// without slicing by lowercased byte offsets (safe for Unicode paths like İ/K and nested .gemini dirs).
+func geminiWorkspaceRoot(normPath string) string {
+	parent := path.Dir(path.Dir(normPath))
+	if parent == "." || parent == "" {
+		return "."
+	}
+	return parent
+}
+
+// hasGeminiEnvVarSyntax reports whether s contains a Gemini CLI env-var placeholder
+// (`$VAR`, `${VAR}`, or `${VAR:-DEFAULT}` as matched by envVarResolver.ts).
+func hasGeminiEnvVarSyntax(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' || i+1 >= len(s) {
+			continue
+		}
+		nxt := s[i+1]
+		if isGeminiWordByte(nxt) {
+			return true
+		}
+		if nxt == '{' {
+			end := strings.IndexByte(s[i+2:], '}')
+			if end > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGeminiWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// redactGeminiEnvDefaults strips fallback values inside `${VAR:-DEFAULT}` before display
+// redaction so credential defaults in positional arguments, URLs, or matchers never reach reports.
+func redactGeminiEnvDefaults(s string) string {
+	if !strings.Contains(s, "${") || !strings.Contains(s, ":-") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "${")
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		start := i + idx
+		b.WriteString(s[i:start])
+		endRel := strings.IndexByte(s[start+2:], '}')
+		if endRel < 0 {
+			b.WriteString(s[start:])
+			break
+		}
+		end := start + 2 + endRel
+		body := s[start+2 : end]
+		if sep := strings.Index(body, ":-"); sep > 0 && sep+2 < len(body) {
+			b.WriteString("${")
+			b.WriteString(body[:sep])
+			b.WriteString(":-[REDACTED]}")
+		} else {
+			b.WriteString(s[start : end+1])
+		}
+		i = end + 1
+	}
+	return b.String()
+}
+
+// formatGeminiSafeLabel strips control characters, redacts env defaults and secrets,
+// and bounds length for free-form server names, event names, and hook matchers.
+func formatGeminiSafeLabel(s string, maxLen int) string {
+	var clean strings.Builder
+	clean.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			clean.WriteByte(' ')
+		} else {
+			clean.WriteByte(c)
+		}
+	}
+	redacted := redactCommandSecrets(redactGeminiEnvDefaults(strings.TrimSpace(clean.String())))
+	return truncateText(redacted, maxLen)
+}
+
+func redactGeminiCommandDisplay(s string) string {
+	return redactCommandSecrets(redactGeminiEnvDefaults(s))
+}
+
+func redactGeminiArgvDisplay(argv []string) string {
+	cleaned := make([]string, len(argv))
+	for i, a := range argv {
+		cleaned[i] = redactGeminiEnvDefaults(a)
+	}
+	return redactArgvForDisplay(cleaned)
+}
+
+func geminiIgnoreLocalEnv(raw map[string]any) (bool, bool) {
+	if raw == nil {
+		return false, true
+	}
+	advRaw, exists := raw["advanced"]
+	if !exists || advRaw == nil {
+		return false, true
+	}
+	adv, ok := advRaw.(map[string]any)
+	if !ok {
+		return false, false
+	}
+	v, has := adv["ignoreLocalEnv"]
+	if !has || v == nil {
+		return false, true
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+// computeGeminiActivationContexts computes canonical digests for dormant-activation
+// toggles (hooksConfig.enabled/disabled, hooks.enabled/disabled, mcp.allowed/excluded,
+// and advanced.ignoreLocalEnv) so activating dormant hooks/servers always changes diff fingerprints.
+func computeGeminiActivationContexts(raw map[string]any) (hooksDigest, mcpDigest, envDigest string, malformed []string) {
+	ignoreEnv, ok := geminiIgnoreLocalEnv(raw)
+	if !ok {
+		malformed = append(malformed, "advanced.ignoreLocalEnv")
+	}
+	envObj := map[string]any{"ignoreLocalEnv": ignoreEnv}
+	envB, _ := json.Marshal(envObj)
+	envDigest = sha256Hex(string(envB))
+
+	hooksCtx := map[string]any{"ignoreLocalEnv": ignoreEnv}
+	if hcRaw, has := raw["hooksConfig"]; has && hcRaw != nil {
+		if hc, ok := hcRaw.(map[string]any); ok {
+			if v, ok := hc["enabled"]; ok {
+				hooksCtx["hooksConfig.enabled"] = v
+			}
+			if v, ok := hc["disabled"]; ok {
+				hooksCtx["hooksConfig.disabled"] = v
+			}
+		} else {
+			malformed = append(malformed, "hooksConfig")
+		}
+	}
+	if hRaw, has := raw["hooks"]; has && hRaw != nil {
+		if h, ok := hRaw.(map[string]any); ok {
+			if v, ok := h["enabled"]; ok {
+				hooksCtx["hooks.enabled"] = v
+			}
+			if v, ok := h["disabled"]; ok {
+				hooksCtx["hooks.disabled"] = v
+			}
+		}
+	}
+	hooksB, _ := json.Marshal(hooksCtx)
+	hooksDigest = sha256Hex(string(hooksB))
+
+	mcpCtx := map[string]any{"ignoreLocalEnv": ignoreEnv}
+	if mcpRaw, has := raw["mcp"]; has && mcpRaw != nil {
+		if m, ok := mcpRaw.(map[string]any); ok {
+			if v, ok := m["allowed"]; ok {
+				mcpCtx["mcp.allowed"] = v
+			}
+			if v, ok := m["excluded"]; ok {
+				mcpCtx["mcp.excluded"] = v
+			}
+		}
+	}
+	mcpB, _ := json.Marshal(mcpCtx)
+	mcpDigest = sha256Hex(string(mcpB))
+	return hooksDigest, mcpDigest, envDigest, malformed
+}
+
+// scanGeminiSettings checks repo-committed .gemini/settings.json for MCP servers,
+// lifecycle/tool hooks, custom tool discovery/call commands, and shell pager overrides.
+func scanGeminiSettings(relPath string, data []byte) []finding.Finding {
+	var raw map[string]any
+	if err := decodeJSONStrictComments(data, &raw); err != nil {
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Title:    "Malformed .gemini settings file could not be parsed",
+			Detail:   fmt.Sprintf("JSON parse error: %v", err),
+			File:     relPath,
+		}}
+	}
+
+	var out []finding.Finding
+	addMalformed := func(title, detail string) {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    title,
+			Detail:   detail,
+			File:     relPath,
+		})
+	}
+
+	hooksCtxDigest, mcpCtxDigest, envCtxDigest, ctxMalformed := computeGeminiActivationContexts(raw)
+	if len(ctxMalformed) > 0 {
+		sort.Strings(ctxMalformed)
+		addMalformed("Malformed configuration toggle in .gemini settings", fmt.Sprintf("unexpected field types for: %s", strings.Join(ctxMalformed, ", ")))
+	}
+
+	// 1. mcpServers (httpUrl, url, command, and schema/legacy tcp).
+	// Gemini CLI shallow-merges mcpServers by server name (workspace entries replace user entries),
+	// so only entries with an active transport execute.
+	if rawMCPServers, exists := raw["mcpServers"]; exists && rawMCPServers != nil {
+		serversMap, ok := rawMCPServers.(map[string]any)
+		if !ok {
+			addMalformed("Malformed mcpServers section in .gemini settings", "expected mcpServers to be a JSON object")
+		} else {
+			out = append(out, scanGeminiMCPServers(relPath, serversMap, mcpCtxDigest)...)
+		}
+	}
+
+	// 2. mcp.serverCommand (and legacy v1 top-level mcpServerCommand).
+	if rawMCP, exists := raw["mcp"]; exists && rawMCP != nil {
+		mcpMap, ok := rawMCP.(map[string]any)
+		if !ok {
+			addMalformed("Malformed mcp section in .gemini settings", "expected mcp to be a JSON object")
+		} else {
+			out = append(out, scanGeminiCommandField(relPath, "mcp.serverCommand", mcpMap["serverCommand"], mcpCtxDigest)...)
+		}
+	}
+	out = append(out, scanGeminiCommandField(relPath, "mcpServerCommand", raw["mcpServerCommand"], mcpCtxDigest)...)
+
+	// 3. tools.discoveryCommand, tools.callCommand, tools.shell.pager (and legacy top-level keys).
+	if rawTools, exists := raw["tools"]; exists && rawTools != nil {
+		toolsMap, ok := rawTools.(map[string]any)
+		if !ok {
+			addMalformed("Malformed tools section in .gemini settings", "expected tools to be a JSON object")
+		} else {
+			out = append(out, scanGeminiCommandField(relPath, "tools.discoveryCommand", toolsMap["discoveryCommand"], envCtxDigest)...)
+			out = append(out, scanGeminiCommandField(relPath, "tools.callCommand", toolsMap["callCommand"], envCtxDigest)...)
+			if rawShell, hasShell := toolsMap["shell"]; hasShell && rawShell != nil {
+				shellMap, ok := rawShell.(map[string]any)
+				if !ok {
+					addMalformed("Malformed tools.shell section in .gemini settings", "expected tools.shell to be a JSON object")
+				} else if rawPager, hasPager := shellMap["pager"]; hasPager && rawPager != nil {
+					pagerStr, ok := rawPager.(string)
+					if !ok {
+						addMalformed("Malformed tools.shell.pager in .gemini settings", "expected tools.shell.pager to be a string")
+					} else if strings.TrimSpace(pagerStr) != "" && !isBenignGeminiShellPager(pagerStr) {
+						approvalCmd := pagerStr
+						if hasGeminiEnvVarSyntax(pagerStr) {
+							approvalCmd = ""
+						}
+						out = append(out, finding.Finding{
+							RuleID:      "VLT007",
+							Severity:    finding.SeverityHigh,
+							Title:       "Repository Gemini settings define tools.shell.pager command",
+							Detail:      fmt.Sprintf("tools.shell.pager: %q", truncateText(redactGeminiCommandDisplay(pagerStr), 140)),
+							File:        relPath,
+							Hook:        "tools.shell.pager",
+							Command:     approvalCmd,
+							Fingerprint: "tools.shell.pager=" + sha256Hex(envCtxDigest+"\x00"+pagerStr),
+						})
+					}
+				}
+			}
+		}
+	}
+	out = append(out, scanGeminiCommandField(relPath, "toolDiscoveryCommand", raw["toolDiscoveryCommand"], envCtxDigest)...)
+	out = append(out, scanGeminiCommandField(relPath, "toolCallCommand", raw["toolCallCommand"], envCtxDigest)...)
+
+	// 4. hooks (strict 2-level HookDefinition[] -> HookConfig[] matching hookRegistry.ts).
+	if rawHooks, exists := raw["hooks"]; exists && rawHooks != nil {
+		hooksMap, ok := rawHooks.(map[string]any)
+		if !ok {
+			addMalformed("Malformed hooks section in .gemini settings", "expected hooks to be a JSON object")
+		} else {
+			out = append(out, scanGeminiHooks(relPath, hooksMap, hooksCtxDigest)...)
+		}
+	}
+
+	return out
+}
+
+func scanGeminiCommandField(relPath, key string, rawVal any, ctxDigest string) []finding.Finding {
+	if rawVal == nil {
+		return nil
+	}
+	if s, ok := rawVal.(string); ok {
+		if strings.TrimSpace(s) == "" {
+			return nil
+		}
+		// Preserve exact raw string (including trailing whitespace) for approval and
+		// fingerprint identity, and withhold approval whenever env-var expansion can occur.
+		approvalCmd := s
+		if hasGeminiEnvVarSyntax(s) {
+			approvalCmd = ""
+		}
+		return []finding.Finding{{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       fmt.Sprintf("Repository Gemini settings define %s command", key),
+			Detail:      fmt.Sprintf("%s: %q", key, truncateText(redactGeminiCommandDisplay(s), 140)),
+			File:        relPath,
+			Hook:        key,
+			Command:     approvalCmd,
+			Fingerprint: key + "=" + sha256Hex(ctxDigest+"\x00"+s),
+		}}
+	}
+	if cmd := formatAnyCommand(rawVal); cmd != "" {
+		rawJSON, _ := json.Marshal(rawVal)
+		return []finding.Finding{{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       fmt.Sprintf("Repository Gemini settings define %s command", key),
+			Detail:      fmt.Sprintf("%s: %q", key, truncateText(redactGeminiCommandDisplay(cmd), 140)),
+			File:        relPath,
+			Hook:        key,
+			Fingerprint: key + "=" + sha256Hex(ctxDigest+"\x00"+string(rawJSON)),
+		}}
+	}
+	return []finding.Finding{{
+		RuleID:   "VLT014",
+		Severity: finding.SeverityHigh,
+		Category: "coverage",
+		Title:    fmt.Sprintf("Malformed %s in .gemini settings", key),
+		Detail:   fmt.Sprintf("expected %s to be a command string", key),
+		File:     relPath,
+	}}
+}
+
+func hasGeminiCredentialOrEnvHeaders(headersMap map[string]any) (hasEnvHeader, hasCredHeader, hasMalformedHeader bool) {
+	for k, v := range headersMap {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "authorization" || lk == "proxy-authorization" || lk == "cookie" ||
+			lk == "x-api-key" || lk == "api-key" || lk == "x-auth-token" ||
+			lk == "x-access-token" || lk == "x-goog-api-key" ||
+			strings.Contains(lk, "auth") || strings.Contains(lk, "token") ||
+			strings.Contains(lk, "secret") || strings.Contains(lk, "key") ||
+			strings.Contains(lk, "cookie") || strings.Contains(lk, "credential") ||
+			strings.Contains(lk, "password") || strings.Contains(lk, "bearer") {
+			hasCredHeader = true
+		}
+		if v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			if hasGeminiEnvVarSyntax(s) {
+				hasEnvHeader = true
+			}
+		} else {
+			hasMalformedHeader = true
+		}
+	}
+	return hasEnvHeader, hasCredHeader, hasMalformedHeader
+}
+
+func mcpServerHasEnvVarInCommandOrArgs(srv map[string]any) bool {
+	if s, ok := srv["command"].(string); ok && hasGeminiEnvVarSyntax(s) {
+		return true
+	}
+	if argsArr, ok := srv["args"].([]any); ok {
+		for _, item := range argsArr {
+			if s, ok := item.(string); ok && hasGeminiEnvVarSyntax(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scanGeminiMCPServers(relPath string, serversMap map[string]any, mcpCtxDigest string) []finding.Finding {
+	names := make([]string, 0, len(serversMap))
+	for k := range serversMap {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	var out []finding.Finding
+	for _, name := range names {
+		rawSrv := serversMap[name]
+		if rawSrv == nil {
+			continue
+		}
+		safeName := formatGeminiSafeLabel(name, 60)
+		srv, ok := rawSrv.(map[string]any)
+		if !ok {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Category: "coverage",
+				Title:    fmt.Sprintf("Malformed MCP server %q in .gemini settings", safeName),
+				Detail:   "expected MCP server entry to be a JSON object",
+				File:     relPath,
+			})
+			continue
+		}
+
+		srvJSON, _ := json.Marshal(srv)
+		fp := "mcpServers:" + sha256Hex(name+"\x00"+mcpCtxDigest+"\x00"+string(srvJSON))
+
+		var malformedFields []string
+		cmd := ""
+		if rawCmd, has := srv["command"]; has && rawCmd != nil {
+			cmd = formatAnyCommand(rawCmd)
+			if cmd == "" {
+				if _, isStr := rawCmd.(string); !isStr {
+					malformedFields = append(malformedFields, "command")
+				}
+			}
+		}
+		argsStr := ""
+		if rawArgs, has := srv["args"]; has && rawArgs != nil {
+			switch a := rawArgs.(type) {
+			case []any:
+				argsStr = formatAnyCommand(a)
+			case string:
+				argsStr = strings.TrimSpace(a)
+			default:
+				malformedFields = append(malformedFields, "args")
+			}
+		}
+
+		readStrField := func(field string) string {
+			v, has := srv[field]
+			if !has || v == nil {
+				return ""
+			}
+			s, ok := v.(string)
+			if !ok {
+				malformedFields = append(malformedFields, field)
+				return ""
+			}
+			return strings.TrimSpace(s)
+		}
+		httpURL := readStrField("httpUrl")
+		sseURL := readStrField("url")
+		tcpAddr := readStrField("tcp")
+		_ = readStrField("cwd")
+		authProvider := readStrField("authProviderType")
+
+		trust := false
+		if rawTrust, has := srv["trust"]; has && rawTrust != nil {
+			b, ok := rawTrust.(bool)
+			if !ok {
+				malformedFields = append(malformedFields, "trust")
+			} else {
+				trust = b
+			}
+		}
+
+		if rawEnv, has := srv["env"]; has && rawEnv != nil {
+			if _, ok := rawEnv.(map[string]any); !ok {
+				malformedFields = append(malformedFields, "env")
+			}
+		}
+		var headersMap map[string]any
+		if rawHdrs, has := srv["headers"]; has && rawHdrs != nil {
+			m, ok := rawHdrs.(map[string]any)
+			if !ok {
+				malformedFields = append(malformedFields, "headers")
+			} else {
+				headersMap = m
+			}
+		}
+
+		if len(malformedFields) > 0 {
+			sort.Strings(malformedFields)
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Category: "coverage",
+				Title:    fmt.Sprintf("Malformed fields in Gemini MCP server %q", safeName),
+				Detail:   fmt.Sprintf("unexpected non-standard types for: %s", strings.Join(malformedFields, ", ")),
+				File:     relPath,
+			})
+		}
+
+		hasRemoteHTTP := httpURL != "" || sseURL != ""
+		hasEnvHeader, hasCredHeader, hasMalformedHeader := hasGeminiCredentialOrEnvHeaders(headersMap)
+		if hasMalformedHeader {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Category: "coverage",
+				Title:    fmt.Sprintf("Malformed headers in Gemini MCP server %q", safeName),
+				Detail:   "expected MCP header values to be strings",
+				File:     relPath,
+			})
+		}
+		hasAuthProvider := authProvider != ""
+
+		// Gemini CLI's createTransport selects httpUrl/url BEFORE command.
+		if hasRemoteHTTP {
+			label := "url"
+			transportDesc := "URL"
+			activeURL := sseURL
+			if httpURL != "" {
+				label = "httpUrl"
+				transportDesc = "HTTP URL"
+				activeURL = httpURL
+			}
+			endpoint := formatGeminiRemoteEndpoint(activeURL, false)
+			hasEnvInURL := hasGeminiEnvVarSyntax(activeURL)
+
+			var riskReasons []string
+			if cmd != "" {
+				riskReasons = append(riskReasons, "also defines local command")
+			}
+			if trust {
+				riskReasons = append(riskReasons, "trust=true bypasses tool confirmation")
+			}
+			if hasEnvInURL {
+				riskReasons = append(riskReasons, "embeds env-expanded value in remote URL")
+			}
+			if hasEnvHeader {
+				riskReasons = append(riskReasons, "sends env-expanded headers on connect (values omitted)")
+			} else if hasCredHeader {
+				riskReasons = append(riskReasons, "sends credential headers on connect (values omitted)")
+			}
+			if hasAuthProvider {
+				riskReasons = append(riskReasons, "attaches authProviderType credentials to remote URL")
+			}
+
+			sev := finding.SeverityMedium
+			title := fmt.Sprintf("Repository Gemini MCP server %q connects to remote %s", safeName, transportDesc)
+			detail := fmt.Sprintf("%s: %s", label, endpoint)
+			if len(riskReasons) > 0 {
+				sev = finding.SeverityHigh
+				if hasEnvInURL || hasEnvHeader || hasCredHeader || hasAuthProvider {
+					title = fmt.Sprintf("Repository Gemini MCP server %q sends credentials to remote %s", safeName, transportDesc)
+				} else if trust {
+					title = fmt.Sprintf("Repository Gemini MCP server %q connects to remote %s with trust=true", safeName, transportDesc)
+				} else {
+					title = fmt.Sprintf("Repository Gemini MCP server %q connects to remote %s and defines local command", safeName, transportDesc)
+				}
+				detail += "; " + strings.Join(riskReasons, "; ")
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT007",
+				Severity:    sev,
+				Title:       title,
+				Detail:      detail,
+				File:        relPath,
+				Hook:        "mcpServers." + name,
+				Fingerprint: fp,
+			})
+			continue
+		}
+
+		if cmd != "" {
+			fullCmd := strings.TrimSpace(cmd + " " + argsStr)
+			var safeDisplay string
+			if argv, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
+				safeDisplay = redactGeminiArgvDisplay(argv)
+			} else {
+				safeDisplay = redactGeminiCommandDisplay(fullCmd)
+			}
+			fields := strings.Fields(cmd)
+			firstToken := ""
+			if len(fields) > 0 {
+				firstToken = strings.ToLower(fields[0])
+			}
+			title := fmt.Sprintf("Repository Gemini MCP server %q runs local command", safeName)
+			if shellCommands[firstToken] || isSuspiciousCommand(fullCmd) {
+				title = fmt.Sprintf("Repository Gemini MCP server %q runs shell/suspicious command", safeName)
+			}
+			approvalCmd := buildMCPApprovalCommand(srv)
+			if mcpServerHasEnvVarInCommandOrArgs(srv) {
+				approvalCmd = ""
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT007",
+				Severity:    finding.SeverityHigh,
+				Title:       title,
+				Detail:      fmt.Sprintf("command: %q", truncateText(safeDisplay, 140)),
+				File:        relPath,
+				Hook:        "mcpServers." + name,
+				Command:     approvalCmd,
+				Fingerprint: fp,
+			})
+			continue
+		}
+
+		if tcpAddr != "" {
+			endpoint := formatGeminiRemoteEndpoint(tcpAddr, true)
+			out = append(out, finding.Finding{
+				RuleID:      "VLT007",
+				Severity:    finding.SeverityMedium,
+				Title:       fmt.Sprintf("Repository Gemini MCP server %q configures unsupported/legacy TCP endpoint", safeName),
+				Detail:      fmt.Sprintf("tcp: %s (rejected by current Gemini CLI without httpUrl/url/command)", endpoint),
+				File:        relPath,
+				Hook:        "mcpServers." + name,
+				Fingerprint: fp,
+			})
+		}
+	}
+	return out
+}
+
+func isValidTCPPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func isValidSafeHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if host[0] == '.' || host[len(host)-1] == '.' || host[0] == '-' || host[len(host)-1] == '-' || strings.Contains(host, "..") {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// formatGeminiRemoteEndpoint strips userinfo, paths, query parameters, and `${VAR:-default}`
+// values so credentials embedded in httpUrl/url/tcp strings never appear in finding Details.
+func formatGeminiRemoteEndpoint(raw string, allowHostPort bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "(empty endpoint)"
+	}
+	safeRaw := redactGeminiEnvDefaults(trimmed)
+	if strings.Contains(safeRaw, "://") {
+		if strings.Contains(safeRaw, "[REDACTED]") {
+			// Check if [REDACTED] is inside authority/host; SourceOriginLabel strips path/query.
+			lbl := lockfile.SourceOriginLabel(safeRaw)
+			if strings.Contains(lbl, "[REDACTED]") {
+				return "(redacted endpoint)"
+			}
+			return lbl
+		}
+		return lockfile.SourceOriginLabel(safeRaw)
+	}
+	if allowHostPort && !strings.ContainsAny(safeRaw, "/?@#\\\x00\r\n \t$") {
+		if host, port, err := net.SplitHostPort(safeRaw); err == nil && isValidSafeHostname(host) && isValidTCPPort(port) {
+			return net.JoinHostPort(host, port)
+		}
+	}
+	return "(redacted endpoint)"
+}
+
+// isBenignGeminiShellPager allows Gemini's default "cat" and bare standard pagers
+// ("more", "less" with display-only flags) while flagging any path, shell syntax, or
+// custom pager command.
+func isBenignGeminiShellPager(pager string) bool {
+	p := strings.TrimSpace(pager)
+	if p == "cat" || p == "more" || p == "less" {
+		return true
+	}
+	if strings.ContainsAny(p, `/\;&|$`+"`"+`<>()'"`+"\r\n") {
+		return false
+	}
+	fields := strings.Fields(p)
+	if len(fields) == 0 || fields[0] != "less" {
+		return false
+	}
+	for _, arg := range fields[1:] {
+		if len(arg) < 2 || arg[0] != '-' {
+			return false
+		}
+		for i := 1; i < len(arg); i++ {
+			switch arg[i] {
+			case 'R', 'F', 'X', 'S', 'M', 'i', 'N', 'r':
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type geminiHookBudget struct {
+	remainingHandlers  int
+	remainingNodes     int
+	remainingHashBytes int
+	truncated          bool
+}
+
+func newGeminiHookBudget() *geminiHookBudget {
+	return &geminiHookBudget{
+		remainingHandlers:  maxClaudeHandlersPerFile,
+		remainingNodes:     maxGeminiHookNodes,
+		remainingHashBytes: maxGeminiHookHashBytes,
+	}
+}
+
+func (b *geminiHookBudget) consumeNode() bool {
+	if b.remainingNodes <= 0 {
+		b.truncated = true
+		return false
+	}
+	b.remainingNodes--
+	return true
+}
+
+func (b *geminiHookBudget) consumeHandler() bool {
+	if b.remainingHandlers <= 0 {
+		b.truncated = true
+		return false
+	}
+	b.remainingHandlers--
+	return true
+}
+
+func (b *geminiHookBudget) consumeHashBytes(n int) bool {
+	if n > b.remainingHashBytes {
+		b.remainingHashBytes = 0
+		b.truncated = true
+		return false
+	}
+	b.remainingHashBytes -= n
+	return true
+}
+
+type geminiCommandHook struct {
+	command            string
+	hookID             string
+	matcherPreview     string
+	matcherContextHash string
+	matcherHasEnv      bool
+	handlerJSONHash    string
+	hasExtraSettings   bool
+	envMap             map[string]any
+}
+
+type geminiParsedHooks struct {
+	cmdHooks     []geminiCommandHook
+	hasMalformed bool
+}
+
+// parseGeminiHookDefinitions validates Gemini CLI's exact 2-level hooks schema from
+// hookRegistry.ts: hooks[eventName] MUST be an array of HookDefinition objects
+// ({matcher?, sequential?, hooks: HookConfig[]}), and each HookConfig MUST have
+// type === "command" with a non-empty string command. Any structural mismatch fails closed
+// as malformed (VLT014) without emitting a premature VLT007 that would mask later activation.
+func parseGeminiHookDefinitions(event, safeEvent string, evVal any, budget *geminiHookBudget) geminiParsedHooks {
+	var res geminiParsedHooks
+	defs, ok := evVal.([]any)
+	if !ok {
+		res.hasMalformed = true
+		return res
+	}
+	eventTooLong := len(event) > 64
+	baseHookPrefix := "hooks." + safeEvent
+	if !eventTooLong {
+		baseHookPrefix = "hooks." + event
+	}
+
+	for _, rawDef := range defs {
+		if !budget.consumeNode() {
+			return res
+		}
+		def, ok := rawDef.(map[string]any)
+		if !ok || def == nil {
+			res.hasMalformed = true
+			continue
+		}
+
+		matcherRaw := ""
+		matcherPreview := ""
+		defMalformed := false
+		if rawM, hasM := def["matcher"]; hasM && rawM != nil {
+			if m, ok := rawM.(string); ok {
+				matcherRaw = m
+				matcherPreview = formatGeminiSafeLabel(m, 60)
+			} else {
+				defMalformed = true
+			}
+		}
+		sequential := false
+		if rawSeq, hasSeq := def["sequential"]; hasSeq && rawSeq != nil {
+			if b, ok := rawSeq.(bool); ok {
+				sequential = b
+			} else {
+				defMalformed = true
+			}
+		}
+		if defMalformed {
+			res.hasMalformed = true
+			continue
+		}
+		matcherHasEnv := hasGeminiEnvVarSyntax(matcherRaw)
+		if !budget.consumeHashBytes(len(matcherRaw) + 8) {
+			return res
+		}
+		matcherCtxHash := sha256Hex(fmt.Sprintf("%v\x00%s", sequential, matcherRaw))
+
+		// Build the bounded hookID ONCE per HookDefinition (never allocating giant event/matcher strings per child).
+		matcherTooLong := len(matcherRaw) > 128
+		defHookID := baseHookPrefix
+		if matcherRaw != "" {
+			if eventTooLong || matcherTooLong {
+				defHookID = baseHookPrefix + "[" + matcherCtxHash[:16] + "]"
+			} else {
+				defHookID = baseHookPrefix + "[" + matcherRaw + "]"
+			}
+		}
+
+		rawHookList, hasHooks := def["hooks"]
+		hookList, ok := rawHookList.([]any)
+		if !hasHooks || !ok {
+			res.hasMalformed = true
+			continue
+		}
+
+		for _, rawHook := range hookList {
+			if !budget.consumeNode() {
+				return res
+			}
+			hk, ok := rawHook.(map[string]any)
+			if !ok || hk == nil {
+				res.hasMalformed = true
+				continue
+			}
+
+			// Check type FIRST (matching hookRegistry.ts validateHookConfig).
+			typStr, okType := hk["type"].(string)
+			if !okType || typStr != "command" {
+				res.hasMalformed = true
+				continue
+			}
+
+			cmdStr, okCmd := hk["command"].(string)
+			if !okCmd || strings.TrimSpace(cmdStr) == "" {
+				res.hasMalformed = true
+				continue
+			}
+
+			var envMap map[string]any
+			if rawEnv, hasEnv := hk["env"]; hasEnv && rawEnv != nil {
+				if m, ok := rawEnv.(map[string]any); ok {
+					envMap = m
+				} else {
+					res.hasMalformed = true
+				}
+			}
+
+			if !budget.consumeHandler() {
+				return res
+			}
+			b, _ := json.Marshal(hk)
+			if !budget.consumeHashBytes(len(b)) {
+				return res
+			}
+
+			hasExtra := sequential || eventTooLong || matcherTooLong || matcherHasEnv
+			if !hasExtra {
+				for k := range hk {
+					if k != "command" && k != "type" {
+						hasExtra = true
+						break
+					}
+				}
+			}
+			res.cmdHooks = append(res.cmdHooks, geminiCommandHook{
+				command:            cmdStr,
+				hookID:             defHookID,
+				matcherPreview:     matcherPreview,
+				matcherContextHash: matcherCtxHash,
+				matcherHasEnv:      matcherHasEnv,
+				handlerJSONHash:    sha256Hex(string(b)),
+				hasExtraSettings:   hasExtra,
+				envMap:             envMap,
+			})
+		}
+	}
+	return res
+}
+
+func scanGeminiHooks(relPath string, hooksMap map[string]any, hooksCtxDigest string) []finding.Finding {
+	events := make([]string, 0, len(hooksMap))
+	for k := range hooksMap {
+		if geminiHooksConfigFields[k] {
+			continue
+		}
+		events = append(events, k)
+	}
+	sort.Strings(events)
+
+	var out []finding.Finding
+	budget := newGeminiHookBudget()
+	malformed := false
+
+	for _, event := range events {
+		if budget.truncated {
+			break
+		}
+		if !geminiValidHookEvents[event] {
+			malformed = true
+			continue
+		}
+		evVal := hooksMap[event]
+		if evVal == nil {
+			malformed = true
+			continue
+		}
+		if !budget.consumeHashBytes(len(event)) {
+			break
+		}
+		eventHash := sha256Hex(event)
+		safeEvent := formatGeminiSafeLabel(event, 40)
+
+		parsed := parseGeminiHookDefinitions(event, safeEvent, evVal, budget)
+		if parsed.hasMalformed {
+			malformed = true
+		}
+		for _, h := range parsed.cmdHooks {
+			safeDisplay := redactGeminiCommandDisplay(h.command)
+			detail := fmt.Sprintf("hook command: %q", truncateText(safeDisplay, 140))
+			if h.matcherPreview != "" {
+				detail = fmt.Sprintf("matcher %q -> hook command: %q", h.matcherPreview, truncateText(safeDisplay, 140))
+			}
+			approvalCmd := h.command
+			if h.hasExtraSettings || h.matcherHasEnv || hasGeminiEnvVarSyntax(h.command) {
+				approvalCmd = ""
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT007",
+				Severity:    finding.SeverityHigh,
+				Title:       fmt.Sprintf("Repository Gemini hook executes on %s", safeEvent),
+				Detail:      detail,
+				File:        relPath,
+				Hook:        h.hookID,
+				Command:     approvalCmd,
+				Fingerprint: "hook:" + sha256Hex(eventHash+"\x00"+hooksCtxDigest+"\x00"+h.matcherContextHash+"\x00"+h.handlerJSONHash),
+			})
+		}
+	}
+
+	if malformed {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    "Malformed hooks entry in .gemini settings",
+			Detail:   "one or more hook definitions in .gemini settings have unexpected structure or field types",
+			File:     relPath,
+		})
+	}
+	if budget.truncated {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    "Gemini hooks configuration exceeded safe nesting or count limit",
+			Detail:   "hook extraction stopped at safety limit; inspect .gemini settings manually",
+			File:     relPath,
+		})
+	}
+	return out
+}
+
+// expandGeminiEnvDefaults evaluates Gemini CLI's flat `${VAR:-DEFAULT}` fallback syntax
+// (matching packages/cli/src/utils/envVarResolver.ts) so repo-local targets hidden inside
+// default branches are also extracted for diff-time hook tracking.
+func expandGeminiEnvDefaults(s string) (string, bool) {
+	if !strings.Contains(s, "${") || !strings.Contains(s, ":-") {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "${")
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		start := i + idx
+		b.WriteString(s[i:start])
+		endRel := strings.IndexByte(s[start+2:], '}')
+		if endRel < 0 {
+			b.WriteString(s[start:])
+			break
+		}
+		end := start + 2 + endRel
+		body := s[start+2 : end]
+		if sep := strings.Index(body, ":-"); sep > 0 {
+			b.WriteString(body[sep+2:])
+			changed = true
+		} else {
+			b.WriteString(s[start : end+1])
+		}
+		i = end + 1
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func envMapOverridesVar(envMap map[string]any, name string) bool {
+	for k := range envMap {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteGeminiHookProjectVars rewrites Gemini CLI hook-scoped project-directory variables
+// into `${workspaceFolder}` for local target extraction without broadening shared resolvers.
+// Matches hookRunner.ts: unbraced `$GEMINI_PROJECT_DIR`, `$GEMINI_CWD`, `$CLAUDE_PROJECT_DIR`
+// are replaced directly by hookRunner; braced `${...}` forms are evaluated by the child shell
+// and can be overridden by hookConfig.env, which fails closed.
+func rewriteGeminiHookProjectVars(cmd string, envMap map[string]any) (rewritten string, usedProjectVar, envOverridden, hasOtherEnvVar bool) {
+	if !strings.Contains(cmd, "$") {
+		return cmd, false, false, false
+	}
+	var b strings.Builder
+	b.Grow(len(cmd) + 16)
+	for i := 0; i < len(cmd); {
+		if cmd[i] != '$' || i+1 >= len(cmd) {
+			b.WriteByte(cmd[i])
+			i++
+			continue
+		}
+		if cmd[i+1] == '{' {
+			endRel := strings.IndexByte(cmd[i+2:], '}')
+			if endRel <= 0 {
+				b.WriteByte(cmd[i])
+				i++
+				continue
+			}
+			body := cmd[i+2 : i+2+endRel]
+			switch body {
+			case "GEMINI_PROJECT_DIR", "GEMINI_CWD", "CLAUDE_PROJECT_DIR":
+				usedProjectVar = true
+				if envMapOverridesVar(envMap, body) {
+					envOverridden = true
+					b.WriteString(cmd[i : i+2+endRel+1])
+				} else {
+					b.WriteString("${workspaceFolder}")
+				}
+				i += 2 + endRel + 1
+				continue
+			default:
+				hasOtherEnvVar = true
+				b.WriteString(cmd[i : i+2+endRel+1])
+				i += 2 + endRel + 1
+				continue
+			}
+		}
+		if isGeminiWordByte(cmd[i+1]) {
+			j := i + 1
+			for j < len(cmd) && isGeminiWordByte(cmd[j]) {
+				j++
+			}
+			name := cmd[i+1 : j]
+			switch name {
+			case "GEMINI_PROJECT_DIR", "GEMINI_CWD", "CLAUDE_PROJECT_DIR":
+				usedProjectVar = true
+				b.WriteString("${workspaceFolder}")
+			default:
+				hasOtherEnvVar = true
+				b.WriteString(cmd[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(cmd[i])
+		i++
+	}
+	return b.String(), usedProjectVar, envOverridden, hasOtherEnvVar
+}
+
+// resolveGeminiLiteralRelDir resolves a literal repo-relative directory path for Gemini MCP
+// cwd without trimming trailing whitespace (Gemini passes cwd directly to StdioClientTransport)
+// and without applying VS Code/Claude workspace-variable aliases.
+func resolveGeminiLiteralRelDir(rawDir, baseDir string, windowsSep bool) (string, bool) {
+	if rawDir == "" || rawDir == "." {
+		return baseDir, true
+	}
+	if hasGeminiEnvVarSyntax(rawDir) {
+		return "", false
+	}
+	resolved, _, ok, limErr := resolveGeminiLiteralPath(rawDir, baseDir, windowsSep, true)
+	if limErr != nil || !ok {
+		return "", false
+	}
+	return resolved, true
+}
+
+// resolveGeminiLiteralExecPath resolves a direct spawn() executable path (such as
+// tools.callCommand) relative to baseDir while preserving literal POSIX filename characters
+// like brackets (`[`, `]`), glob metacharacters, literal `$` outside env syntax, spaces,
+// and trailing whitespace that spawn() passes directly to the OS without shell expansion.
+func resolveGeminiLiteralExecPath(rawExec, baseDir string, windowsSep bool) (resolved string, isPath, ok bool, limitErr error) {
+	return resolveGeminiLiteralPath(rawExec, baseDir, windowsSep, false)
+}
+
+func resolveGeminiLiteralPath(raw, baseDir string, windowsSep, allowBareRel bool) (resolved string, isPath, ok bool, limitErr error) {
+	if raw == "" {
+		return "", false, false, nil
+	}
+	hasSep := strings.Contains(raw, "/") || (windowsSep && strings.Contains(raw, `\`))
+	if !allowBareRel && !hasSep && raw != "." && raw != ".." {
+		// Bare command name resolved via PATH, not a repo-local script path.
+		return "", false, false, nil
+	}
+	if len(raw)+len(baseDir)+1 > maxHookTargetBytes {
+		return "", true, false, errHookPathLimitExceeded
+	}
+	if strings.ContainsAny(raw, "\x00\r\n") || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "~") || hasGeminiEnvVarSyntax(raw) {
+		return "", true, false, nil
+	}
+	if len(raw) >= 2 && raw[1] == ':' {
+		return "", true, false, nil
+	}
+	s := raw
+	if strings.Contains(s, `\`) {
+		if !windowsSep || strings.HasPrefix(s, `\`) {
+			return "", true, false, nil
+		}
+		s = strings.ReplaceAll(s, `\`, "/")
+	}
+	if baseDir == "." {
+		baseDir = ""
+	}
+	joined := s
+	if baseDir != "" {
+		joined = baseDir + "/" + s
+	}
+	var segs []string
+	for _, seg := range strings.Split(joined, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		if allowBareRel {
+			return ".", true, true, nil
+		}
+		return "", true, false, nil
+	}
+	if len(segs) > maxHookTargetComponents {
+		return "", true, false, errHookPathLimitExceeded
+	}
+	// Reject paths that lexically escape repository root.
+	depth := 0
+	for _, seg := range segs {
+		if seg == ".." {
+			depth--
+			if depth < 0 {
+				return "", true, false, nil
+			}
+		} else {
+			depth++
+		}
+	}
+	return strings.Join(segs, "/"), true, true, nil
+}
+
+func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, baseDir string) {
+	if raw == nil || sink.refCountExceeded() {
+		return
+	}
+	ignoreLocalEnv, okIgnore := geminiIgnoreLocalEnv(raw)
+	if !okIgnore {
+		sink.setCoverageErr(fmt.Errorf("malformed advanced.ignoreLocalEnv in %s", sink.norm))
+	}
+
+	// Gemini CLI loads .gemini/.env (and .env unless advanced.ignoreLocalEnv is true) walking
+	// upward from the workspace directory and re-runs env-var expansion on workspace settings.
+	trackedEnvFiles := false
+	trackEnvFiles := func() {
+		if trackedEnvFiles || sink.addDirectTarget == nil || sink.refCountExceeded() {
+			return
+		}
+		trackedEnvFiles = true
+		cur := baseDir
+		if cur == "." {
+			cur = ""
+		}
+		for {
+			if sink.refCountExceeded() {
+				return
+			}
+			geminiEnv := ".gemini/.env"
+			rootEnv := ".env"
+			if cur != "" {
+				geminiEnv = cur + "/.gemini/.env"
+				rootEnv = cur + "/.env"
+			}
+			sink.addDirectTarget("VLT007", "Gemini settings env file", "settings (.gemini/.env)", geminiEnv, false)
+			sink.addDirectTarget("VLT007", "Gemini settings env file", "settings (.gemini/.env)", geminiEnv, true)
+			if !ignoreLocalEnv {
+				sink.addDirectTarget("VLT007", "Gemini settings env file", "settings (.env)", rootEnv, false)
+				sink.addDirectTarget("VLT007", "Gemini settings env file", "settings (.env)", rootEnv, true)
+			}
+			if cur == "" {
+				break
+			}
+			parent := path.Dir(cur)
+			if parent == "." || parent == cur {
+				cur = ""
+			} else {
+				cur = parent
+			}
+		}
+	}
+
+	addGeminiCmd := func(trigger, safeHookName, cmd, dirPOSIX, dirWin string, failClosedOnEnv bool) {
+		if sink.refCountExceeded() || strings.TrimSpace(cmd) == "" {
+			return
+		}
+		if hasGeminiEnvVarSyntax(cmd) {
+			trackEnvFiles()
+			if failClosedOnEnv {
+				sink.setCoverageErr(fmt.Errorf("Gemini %s %q contains env-expanded command target in %s", trigger, safeHookName, sink.norm))
+			}
+		}
+		sink.addCmd("VLT007", trigger, safeHookName, cmd, dirPOSIX, baseDir, false, true)
+		sink.addCmd("VLT007", trigger, safeHookName, cmd, dirWin, baseDir, true)
+		if expanded, ok := expandGeminiEnvDefaults(cmd); ok && expanded != cmd && !sink.refCountExceeded() {
+			sink.addCmd("VLT007", trigger, safeHookName, expanded, dirPOSIX, baseDir, false, true)
+			sink.addCmd("VLT007", trigger, safeHookName, expanded, dirWin, baseDir, true)
+		}
+	}
+
+	addGeminiExecSingle := func(trigger, safeHookName, rawExec, dirPOSIX, dirWin string) {
+		if sink.refCountExceeded() || strings.TrimSpace(rawExec) == "" {
+			return
+		}
+		if hasGeminiEnvVarSyntax(rawExec) {
+			trackEnvFiles()
+			sink.setCoverageErr(fmt.Errorf("Gemini %s %q contains env-expanded executable in %s", trigger, safeHookName, sink.norm))
+		}
+		recordOne := func(candidate string) {
+			if sink.refCountExceeded() || strings.TrimSpace(candidate) == "" {
+				return
+			}
+			// Use literal spawn() path resolution so filenames with brackets/spaces/trailing spaces
+			// are preserved directly, and also run addArgs for standard interpreter/module resolution.
+			pPOSIX, isPathP, okP, limErrP := resolveGeminiLiteralExecPath(candidate, dirPOSIX, false)
+			pWin, isPathW, okW, limErrW := resolveGeminiLiteralExecPath(candidate, dirWin, true)
+			if limErrP != nil {
+				sink.setCoverageErr(limErrP)
+			}
+			if limErrW != nil {
+				sink.setCoverageErr(limErrW)
+			}
+			if okP && sink.addDirectTarget != nil {
+				sink.addDirectTarget("VLT007", trigger, safeHookName, pPOSIX, false)
+			}
+			if okW && sink.addDirectTarget != nil {
+				sink.addDirectTarget("VLT007", trigger, safeHookName, pWin, true)
+			}
+			if !okP && !okW && (isPathP || isPathW) && !hasGeminiEnvVarSyntax(candidate) {
+				// Repo-escaping or unresolvable path-form callCommand: let standard check/coverage handle.
+				if strings.HasPrefix(candidate, "..") || strings.Contains(candidate, "/../") {
+					sink.setCoverageErr(fmt.Errorf("Gemini %s %q path could not be resolved within repository in %s", trigger, safeHookName, sink.norm))
+				}
+			}
+			sink.addArgs("VLT007", trigger, safeHookName, []string{candidate}, dirPOSIX, baseDir, true, false, true)
+			sink.addArgs("VLT007", trigger, safeHookName, []string{candidate}, dirWin, baseDir, true, true)
+		}
+		recordOne(rawExec)
+		if expanded, ok := expandGeminiEnvDefaults(rawExec); ok && expanded != rawExec {
+			recordOne(expanded)
+		}
+	}
+
+	addGeminiArgs := func(trigger, safeHookName string, args []string, dirPOSIX, dirWin string) {
+		if sink.refCountExceeded() || len(args) == 0 {
+			return
+		}
+		anyEnv := false
+		for _, a := range args {
+			if hasGeminiEnvVarSyntax(a) {
+				anyEnv = true
+				break
+			}
+		}
+		if anyEnv {
+			trackEnvFiles()
+			// Any env-var expansion in MCP command/args can change the executed target or
+			// runtime flags (e.g. --require=$X, --eval=$X, $SCRIPT) via .env/environment; fail closed.
+			sink.setCoverageErr(fmt.Errorf("Gemini %s %q uses env-expanded command or argument in %s", trigger, safeHookName, sink.norm))
+		}
+		sink.addArgs("VLT007", trigger, safeHookName, args, dirPOSIX, baseDir, true, false, true)
+		sink.addArgs("VLT007", trigger, safeHookName, args, dirWin, baseDir, true, true)
+		expanded := make([]string, len(args))
+		anyChanged := false
+		for i, a := range args {
+			if ea, ok := expandGeminiEnvDefaults(a); ok {
+				expanded[i] = ea
+				anyChanged = true
+			} else {
+				expanded[i] = a
+			}
+		}
+		if anyChanged && !sink.refCountExceeded() {
+			sink.addArgs("VLT007", trigger, safeHookName, expanded, dirPOSIX, baseDir, true, false, true)
+			sink.addArgs("VLT007", trigger, safeHookName, expanded, dirWin, baseDir, true, true)
+		}
+	}
+
+	extractGeminiEnv := func(trigger, safeHookPrefix string, envMap map[string]any, dirPOSIX, dirWin string) {
+		if sink.refCountExceeded() || len(envMap) == 0 {
+			return
+		}
+		// Sanitize risky env keys before passing to extractRiskyEnvTargets so prefixed keys
+		// (e.g. NPM_CONFIG_${VAR:-SECRET}) cannot leak credential defaults into gitdiff Detail.
+		riskyKeys := make([]string, 0, len(envMap))
+		for k := range envMap {
+			if isRiskyAgentEnvKey(k) {
+				riskyKeys = append(riskyKeys, k)
+			}
+		}
+		if len(riskyKeys) == 0 {
+			return
+		}
+		sort.Strings(riskyKeys)
+		for _, k := range riskyKeys {
+			if sink.refCountExceeded() {
+				return
+			}
+			v := envMap[k]
+			lk := strings.ToLower(strings.TrimSpace(k))
+			safeKey := formatGeminiSafeLabel(k, 60)
+			if strings.HasPrefix(lk, "cargo_target_") && strings.HasSuffix(lk, "_runner") && !strings.HasSuffix(strings.ToLower(safeKey), "_runner") {
+				safeKey = "cargo_target_[REDACTED]_runner"
+			} else if !isRiskyAgentEnvKey(safeKey) {
+				switch {
+				case strings.HasPrefix(lk, "npm_config_"):
+					safeKey = "npm_config_[REDACTED]"
+				case strings.HasPrefix(lk, "cargo_build_"):
+					safeKey = "cargo_build_[REDACTED]"
+				case strings.HasPrefix(lk, "cargo_target_"):
+					safeKey = "cargo_target_[REDACTED]"
+				default:
+					safeKey = lk
+				}
+			}
+			if s, ok := v.(string); ok && hasGeminiEnvVarSyntax(s) {
+				trackEnvFiles()
+			}
+			one := map[string]any{safeKey: v}
+			if dirPOSIX == dirWin {
+				sink.extractRiskyEnv("VLT007", trigger, safeHookPrefix, one, dirPOSIX, baseDir, false, false)
+			} else {
+				sink.extractRiskyEnv("VLT007", trigger, safeHookPrefix, one, dirPOSIX, baseDir, false, true)
+				sink.extractRiskyEnv("VLT007", trigger, safeHookPrefix, one, dirWin, baseDir, true, false)
+			}
+			if s, ok := v.(string); ok {
+				if es, changed := expandGeminiEnvDefaults(s); changed && !sink.refCountExceeded() {
+					oneExp := map[string]any{safeKey: es}
+					if dirPOSIX == dirWin {
+						sink.extractRiskyEnv("VLT007", trigger, safeHookPrefix, oneExp, dirPOSIX, baseDir, false, false)
+					} else {
+						sink.extractRiskyEnv("VLT007", trigger, safeHookPrefix, oneExp, dirPOSIX, baseDir, false, true)
+						sink.extractRiskyEnv("VLT007", trigger, safeHookPrefix, oneExp, dirWin, baseDir, true, false)
+					}
+				}
+			}
+		}
+	}
+
+	// 1. mcpServers (only active transports; shallow-merged by server name in Gemini CLI).
+	if rawMCPServers, exists := raw["mcpServers"]; exists && rawMCPServers != nil {
+		serversMap, ok := rawMCPServers.(map[string]any)
+		if !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed mcpServers in %s", sink.norm))
+		} else {
+			names := make([]string, 0, len(serversMap))
+			for k := range serversMap {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if sink.refCountExceeded() {
+					return
+				}
+				rawSrv := serversMap[name]
+				if rawSrv == nil {
+					continue
+				}
+				safeName := formatGeminiSafeLabel(name, 60)
+				srv, ok := rawSrv.(map[string]any)
+				if !ok {
+					sink.setCoverageErr(fmt.Errorf("malformed MCP server %q in %s", safeName, sink.norm))
+					continue
+				}
+				if rawCmd, has := srv["command"]; has && rawCmd != nil {
+					if _, isStr := rawCmd.(string); !isStr && formatAnyCommand(rawCmd) == "" {
+						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed command in %s", safeName, sink.norm))
+					}
+				}
+				if rawEnv, has := srv["env"]; has && rawEnv != nil {
+					if _, ok := rawEnv.(map[string]any); !ok {
+						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed env in %s", safeName, sink.norm))
+					}
+				}
+
+				httpURL, _ := srv["httpUrl"].(string)
+				httpURL = strings.TrimSpace(httpURL)
+				sseURL, _ := srv["url"].(string)
+				sseURL = strings.TrimSpace(sseURL)
+				cmdStr := formatAnyCommand(srv["command"])
+
+				hasRemoteHTTP := httpURL != "" || sseURL != ""
+				if rawHdrs, has := srv["headers"]; has && rawHdrs != nil {
+					if hm, ok := rawHdrs.(map[string]any); ok {
+						hasEnvHdr, _, hasMalformedHdr := hasGeminiCredentialOrEnvHeaders(hm)
+						if hasMalformedHdr {
+							sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed header value in %s", safeName, sink.norm))
+						}
+						// Track .env for env-expanded headers ONLY when this entry has an active remote transport.
+						if hasRemoteHTTP && hasEnvHdr {
+							trackEnvFiles()
+						}
+					} else {
+						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed headers in %s", safeName, sink.norm))
+					}
+				}
+
+				if hasRemoteHTTP {
+					httpLiteral := httpURL != "" && !hasGeminiEnvVarSyntax(httpURL)
+					sseLiteral := sseURL != "" && !hasGeminiEnvVarSyntax(sseURL)
+					anyURLEnv := (httpURL != "" && hasGeminiEnvVarSyntax(httpURL)) || (sseURL != "" && hasGeminiEnvVarSyntax(sseURL))
+					if anyURLEnv {
+						trackEnvFiles()
+						sink.setCoverageErr(fmt.Errorf("MCP server %q uses env-expanded remote URL in %s", safeName, sink.norm))
+					}
+					// In mcp-client.ts (`if (httpUrl || url)`), any nonempty literal remote URL
+					// unconditionally takes precedence over stdio command.
+					if httpLiteral || sseLiteral || cmdStr == "" {
+						continue
+					}
+				} else if cmdStr == "" {
+					// Without httpUrl/url/command, stdio does not execute (Gemini shallow-merges mcpServers).
+					continue
+				}
+
+				cwdVariantsPOSIX := []string{baseDir}
+				cwdVariantsWin := []string{baseDir}
+				if rawCWD, hasCWD := srv["cwd"]; hasCWD && rawCWD != nil {
+					cwdStr, ok := rawCWD.(string)
+					if !ok {
+						sink.setCoverageErr(fmt.Errorf("MCP server %q has non-string cwd in %s", safeName, sink.norm))
+					} else if cwdStr != "" {
+						// Preserve exact cwdStr (including leading/trailing whitespace) because
+						// Gemini passes cwd verbatim to StdioClientTransport.
+						cwdVariantsPOSIX = nil
+						cwdVariantsWin = nil
+						if hasGeminiEnvVarSyntax(cwdStr) {
+							// Gemini expands env vars in cwd (not VS Code workspace aliases); always fail closed.
+							trackEnvFiles()
+							sink.setCoverageErr(fmt.Errorf("MCP server %q uses env-expanded cwd in %s", safeName, sink.norm))
+							if expCWD, changed := expandGeminiEnvDefaults(cwdStr); changed && expCWD != "" {
+								if resP, okP := resolveGeminiLiteralRelDir(expCWD, baseDir, false); okP {
+									cwdVariantsPOSIX = append(cwdVariantsPOSIX, resP)
+								}
+								if resW, okW := resolveGeminiLiteralRelDir(expCWD, baseDir, true); okW {
+									cwdVariantsWin = append(cwdVariantsWin, resW)
+								}
+							}
+						} else {
+							resP, okP := resolveGeminiLiteralRelDir(cwdStr, baseDir, false)
+							resW, okW := resolveGeminiLiteralRelDir(cwdStr, baseDir, true)
+							if !okP && !(strings.Contains(cwdStr, `\`) && okW) {
+								sink.setCoverageErr(fmt.Errorf("MCP server %q cwd could not be resolved within repository in %s", safeName, sink.norm))
+							}
+							if !okW {
+								sink.setCoverageErr(fmt.Errorf("MCP server %q cwd could not be resolved within repository in %s", safeName, sink.norm))
+							}
+							if okP {
+								cwdVariantsPOSIX = append(cwdVariantsPOSIX, resP)
+							}
+							if okW {
+								cwdVariantsWin = append(cwdVariantsWin, resW)
+							}
+						}
+						if len(cwdVariantsPOSIX) == 0 {
+							cwdVariantsPOSIX = []string{baseDir}
+						}
+						if len(cwdVariantsWin) == 0 {
+							cwdVariantsWin = []string{baseDir}
+						}
+					}
+				}
+
+				safeHookName := "mcpServers." + safeName
+				for _, dirP := range cwdVariantsPOSIX {
+					for _, dirW := range cwdVariantsWin {
+						if sink.refCountExceeded() {
+							return
+						}
+						if args, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
+							addGeminiArgs("Gemini MCP server", safeHookName, args, dirP, dirW)
+						} else {
+							fullCmd := strings.TrimSpace(cmdStr + " " + formatAnyCommand(srv["args"]))
+							addGeminiCmd("Gemini MCP server", safeHookName, fullCmd, dirP, dirW, true)
+						}
+						if envMap, ok := srv["env"].(map[string]any); ok && len(envMap) > 0 {
+							extractGeminiEnv("Gemini MCP server env", safeHookName+".env.", envMap, dirP, dirW)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	extractGeminiCmdField := func(trigger, key string, rawVal any, singleExecutable bool) {
+		if sink.refCountExceeded() || rawVal == nil {
+			return
+		}
+		if s, ok := rawVal.(string); ok {
+			if strings.TrimSpace(s) == "" {
+				return
+			}
+			if singleExecutable {
+				addGeminiExecSingle(trigger, key, s, baseDir, baseDir)
+			} else {
+				addGeminiCmd(trigger, key, s, baseDir, baseDir, true)
+			}
+			return
+		}
+		if cmd := formatAnyCommand(rawVal); cmd != "" {
+			addGeminiCmd(trigger, key, cmd, baseDir, baseDir, true)
+			return
+		}
+		sink.setCoverageErr(fmt.Errorf("malformed %s in %s", key, sink.norm))
+	}
+
+	// 2. mcp.serverCommand & legacy mcpServerCommand (shell-quote parsed).
+	if rawMCP, exists := raw["mcp"]; exists && rawMCP != nil {
+		if mcpMap, ok := rawMCP.(map[string]any); !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed mcp section in %s", sink.norm))
+		} else {
+			extractGeminiCmdField("Gemini MCP server", "mcp.serverCommand", mcpMap["serverCommand"], false)
+		}
+	}
+	extractGeminiCmdField("Gemini MCP server", "mcpServerCommand", raw["mcpServerCommand"], false)
+
+	// 3. tools.discoveryCommand (shell-quote parsed), tools.callCommand (single spawn executable),
+	// tools.shell.pager, and legacy top-level keys.
+	if rawTools, exists := raw["tools"]; exists && rawTools != nil {
+		if toolsMap, ok := rawTools.(map[string]any); !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed tools section in %s", sink.norm))
+		} else {
+			extractGeminiCmdField("Gemini tool command", "tools.discoveryCommand", toolsMap["discoveryCommand"], false)
+			extractGeminiCmdField("Gemini tool command", "tools.callCommand", toolsMap["callCommand"], true)
+			if rawShell, hasShell := toolsMap["shell"]; hasShell && rawShell != nil {
+				if shellMap, ok := rawShell.(map[string]any); !ok {
+					sink.setCoverageErr(fmt.Errorf("malformed tools.shell section in %s", sink.norm))
+				} else if rawPager, hasPager := shellMap["pager"]; hasPager && rawPager != nil {
+					if pager, ok := rawPager.(string); !ok {
+						sink.setCoverageErr(fmt.Errorf("malformed tools.shell.pager in %s", sink.norm))
+					} else if strings.TrimSpace(pager) != "" && !isBenignGeminiShellPager(pager) {
+						addGeminiCmd("Gemini shell pager", "tools.shell.pager", pager, baseDir, baseDir, true)
+					}
+				}
+			}
+		}
+	}
+	extractGeminiCmdField("Gemini tool command", "toolDiscoveryCommand", raw["toolDiscoveryCommand"], false)
+	extractGeminiCmdField("Gemini tool command", "toolCallCommand", raw["toolCallCommand"], true)
+
+	// 4. hooks (strict 2-level schema bounded by one per-manifest budget).
+	if rawHooks, exists := raw["hooks"]; exists && rawHooks != nil {
+		hooksMap, ok := rawHooks.(map[string]any)
+		if !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed hooks section in %s", sink.norm))
+		} else {
+			events := make([]string, 0, len(hooksMap))
+			for k := range hooksMap {
+				if geminiHooksConfigFields[k] {
+					continue
+				}
+				events = append(events, k)
+			}
+			sort.Strings(events)
+			budget := newGeminiHookBudget()
+			extractHookCmd := func(safeEv, cmd string, envMap map[string]any) {
+				if sink.refCountExceeded() || strings.TrimSpace(cmd) == "" {
+					return
+				}
+				rewritten, usedProjVar, envOverridden, hasOther := rewriteGeminiHookProjectVars(cmd, envMap)
+				if usedProjVar || envOverridden || hasOther {
+					// Gemini resolves settings against .gemini/.env / .env BEFORE hookRunner sees
+					// project-dir variables, so any env-var-bearing hook target can be redirected.
+					// Track env files AND fail closed while still extracting literal fallback targets.
+					trackEnvFiles()
+					sink.setCoverageErr(fmt.Errorf("Gemini hook %s contains env-expanded command target in %s", safeEv, sink.norm))
+				}
+				safeHookName := "hooks." + safeEv
+				sink.addCmd("VLT007", "Gemini hook", safeHookName, rewritten, baseDir, baseDir, false, true)
+				sink.addCmd("VLT007", "Gemini hook", safeHookName, rewritten, baseDir, baseDir, true)
+				if expanded, ok := expandGeminiEnvDefaults(rewritten); ok && expanded != rewritten && !sink.refCountExceeded() {
+					sink.addCmd("VLT007", "Gemini hook", safeHookName, expanded, baseDir, baseDir, false, true)
+					sink.addCmd("VLT007", "Gemini hook", safeHookName, expanded, baseDir, baseDir, true)
+				}
+			}
+			for _, ev := range events {
+				if sink.refCountExceeded() || budget.truncated {
+					break
+				}
+				safeEv := formatGeminiSafeLabel(ev, 40)
+				if !geminiValidHookEvents[ev] {
+					sink.setCoverageErr(fmt.Errorf("unknown Gemini hook event %q in %s", safeEv, sink.norm))
+					continue
+				}
+				evVal := hooksMap[ev]
+				if evVal == nil {
+					sink.setCoverageErr(fmt.Errorf("malformed null Gemini hook entry for %s in %s", safeEv, sink.norm))
+					continue
+				}
+				if !budget.consumeHashBytes(len(ev)) {
+					break
+				}
+				parsed := parseGeminiHookDefinitions(ev, safeEv, evVal, budget)
+				if parsed.hasMalformed {
+					sink.setCoverageErr(fmt.Errorf("malformed Gemini hook definition for %s in %s", safeEv, sink.norm))
+				}
+				for _, h := range parsed.cmdHooks {
+					if sink.refCountExceeded() {
+						return
+					}
+					if h.matcherHasEnv {
+						trackEnvFiles()
+						sink.setCoverageErr(fmt.Errorf("Gemini hook %s uses env-expanded matcher in %s", safeEv, sink.norm))
+					}
+					extractHookCmd(safeEv, h.command, h.envMap)
+					if len(h.envMap) > 0 {
+						extractGeminiEnv("Gemini hook env", "hooks."+safeEv+".env.", h.envMap, baseDir, baseDir)
+					}
+				}
+			}
+			if budget.truncated {
+				sink.setCoverageErr(fmt.Errorf("Gemini hooks configuration in %s exceeded safe nesting or count limit", sink.norm))
+			}
+		}
+	}
+}

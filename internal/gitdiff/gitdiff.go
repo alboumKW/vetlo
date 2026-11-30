@@ -1936,7 +1936,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 // listHookManifests returns all non-symlink hook manifest files present at headRef
 // (or tracked + untracked non-ignored files in the working tree when headRef == ""),
 // reporting symlinked manifests AND symlinked hook configuration directories
-// (.vscode, .claude, .cursor, .devcontainer, .cargo) as coverage findings.
+// (scanner.HookConfigDirNames()) as coverage findings.
 func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) ([]string, []finding.Finding, error) {
 	workTreeRoot := rx.repoDir
 	var manifests []string
@@ -1991,8 +1991,9 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) 
 	}
 
 	// Check top-level hook configuration directories directly via retained handle in case
-	// a symlinked config directory is untracked or gitignored.
-	for _, dirName := range []string{".vscode", ".claude", ".cursor", ".devcontainer", ".cargo"} {
+	// a symlinked config directory is untracked or gitignored (nested directories are
+	// covered through Git tracked and non-ignored untracked enumeration below).
+	for _, dirName := range scanner.HookConfigDirNames() {
 		if workTreeRoot.IsSymlink(dirName) || symlinkSet[dirName] {
 			addCov(dirName, "Existing symlinked hook configuration directory could not be inspected for script edits")
 		}

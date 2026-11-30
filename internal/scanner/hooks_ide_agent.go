@@ -43,6 +43,7 @@ type vsCodeHookSink struct {
 	addDelegatedPkgRef func(ruleID, trigger, hookName, pkgDir, manager, scriptName string, extraArgs []string, caseInsensitive, isContainer bool, dcBaseDir, dcWsTarget, dcWsSource string, dcExtra []DevcontainerExtraMount)
 	extractMCP         func(root map[string]any, baseDir, wsRoot string)
 	extractRiskyEnv    func(ruleID, trigger, hookPrefix string, envMap map[string]any, baseDir, wsRoot string, platformOnlyWin, platformOnlyPOSIX bool)
+	addDirectTarget    func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool)
 	hasBunCall         func(calls []delegatedNPMCall) bool
 	setCoverageErr     func(err error)
 	refCountExceeded   func() bool

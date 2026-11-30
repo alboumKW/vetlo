@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -21,7 +23,47 @@ import (
 	"github.com/alboumKW/vetlo/internal/scanner"
 )
 
-var version = "0.1.1"
+var version = "dev"
+
+func effectiveVersion() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		bi = nil
+	}
+	return resolveVersion(version, bi)
+}
+
+func resolveVersion(buildVar string, bi *debug.BuildInfo) string {
+	v := strings.TrimSpace(buildVar)
+	if v != "" && v != "dev" {
+		return strings.TrimPrefix(v, "v")
+	}
+	if bi != nil {
+		if mv := strings.TrimSpace(bi.Main.Version); mv != "" && mv != "(devel)" {
+			return strings.TrimPrefix(mv, "v")
+		}
+		var rev string
+		var dirty bool
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = strings.TrimSpace(s.Value)
+			case "vcs.modified":
+				dirty = strings.TrimSpace(s.Value) == "true"
+			}
+		}
+		if rev != "" {
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+			if dirty {
+				rev += "-dirty"
+			}
+			return "dev+" + rev
+		}
+	}
+	return "dev"
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -42,7 +84,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		printRules(stdout)
 		return 0
 	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "vetlo %s\n", version)
+		fmt.Fprintf(stdout, "vetlo %s\n", effectiveVersion())
 		return 0
 	case "help", "--help", "-h":
 		printUsage(stdout)
@@ -91,8 +133,8 @@ func validateCommonFlags(flags *commonFlags) (finding.Severity, error) {
 		return "", fmt.Errorf("unknown --format %q (expected text, json, markdown, or sarif)", flags.format)
 	}
 	minSev, err := finding.ParseSeverity(flags.minSeverity)
-	if err != nil {
-		return "", fmt.Errorf("invalid --min-severity: %w", err)
+	if err != nil || minSev == "" {
+		return "", fmt.Errorf("invalid --min-severity %q (expected critical, high, medium, low, or info)", flags.minSeverity)
 	}
 	return minSev, nil
 }
@@ -100,27 +142,37 @@ func validateCommonFlags(flags *commonFlags) (finding.Severity, error) {
 // reorderFlags moves flags appearing after positional arguments before them
 // so `vetlo check ./repo --offline` works identically to `vetlo check --offline ./repo`.
 // Everything after `--` is preserved verbatim as positional arguments.
-// If a value flag appears at the end with no value (e.g. `vetlo check ./repo --config`),
+// If a known value flag appears at the end with no value (e.g. `vetlo check ./repo --config`),
 // an explicit error is returned so it never steals a preceding positional argument.
-func reorderFlags(args []string, boolFlags map[string]bool) ([]string, error) {
+// Unknown flags are passed straight through so fs.Parse reports them accurately.
+func reorderFlags(args []string, fs *flag.FlagSet) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
+	seenDelim := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			posArgs = append(posArgs, args[i:]...)
+			seenDelim = true
+			posArgs = append(posArgs, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
-			if !strings.Contains(a, "=") {
-				name := strings.TrimLeft(a, "-")
-				if !boolFlags[name] {
-					if i+1 >= len(args) {
-						return nil, fmt.Errorf("flag %s requires a value", a)
+			if !strings.Contains(a, "=") && fs != nil {
+				name := strings.TrimPrefix(a, "-")
+				name = strings.TrimPrefix(name, "-")
+				if f := fs.Lookup(name); f != nil {
+					isBool := false
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+						isBool = true
 					}
-					flagArgs = append(flagArgs, a, args[i+1])
-					i++
-					continue
+					if !isBool {
+						if i+1 >= len(args) {
+							return nil, fmt.Errorf("flag %s requires a value", a)
+						}
+						flagArgs = append(flagArgs, a, args[i+1])
+						i++
+						continue
+					}
 				}
 			}
 			flagArgs = append(flagArgs, a)
@@ -128,17 +180,13 @@ func reorderFlags(args []string, boolFlags map[string]bool) ([]string, error) {
 		}
 		posArgs = append(posArgs, a)
 	}
-	return append(flagArgs, posArgs...), nil
-}
-
-var commonBoolFlags = map[string]bool{
-	"offline":             true,
-	"skip-osv":            true,
-	"no-cache":            true,
-	"no-color":            true,
-	"skip-installed-deps": true,
-	"h":                   true,
-	"help":                true,
+	out := make([]string, 0, len(flagArgs)+len(posArgs)+1)
+	out = append(out, flagArgs...)
+	if seenDelim && len(posArgs) > 0 {
+		out = append(out, "--")
+	}
+	out = append(out, posArgs...)
+	return out, nil
 }
 
 func runCheck(args []string, stdout, stderr io.Writer) int {
@@ -146,7 +194,7 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	flags := bindCommonFlags(fs)
 	skipInstalledDeps := fs.Bool("skip-installed-deps", false, "skip node_modules, .venv, venv, __pycache__, and target (only for a tree where you ran the install yourself)")
-	reordered, err := reorderFlags(args, commonBoolFlags)
+	reordered, err := reorderFlags(args, fs)
 	if err != nil {
 		fmt.Fprintf(stderr, "vetlo: %v\n", err)
 		return 2
@@ -167,6 +215,14 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vetlo: %v\n", err)
 		return 2
 	}
+
+	// Never auto-load .vetlo.json from an untrusted repo in `check`; require explicit --config.
+	overrides, err := parseFlagConfigOverrides(flags)
+	if err != nil {
+		fmt.Fprintf(stderr, "vetlo: %v\n", err)
+		return 2
+	}
+	cfg := overrides.apply(config.Default())
 
 	target := "."
 	if fs.NArg() == 1 {
@@ -199,13 +255,6 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer planned.Close()
-
-	// Never auto-load .vetlo.json from an untrusted repo in `check`; require explicit --config.
-	cfg, err := resolveConfig(config.Default(), flags)
-	if err != nil {
-		fmt.Fprintf(stderr, "vetlo: %v\n", err)
-		return 2
-	}
 
 	start := time.Now()
 	scanRes, err := scanner.ScanDirWithOptions(scannedAnchor, scanner.ScanOptions{SkipInstalledDeps: *skipInstalledDeps})
@@ -243,13 +292,9 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	all, suppressed := cfg.Filter(combined)
-	passed := !cfg.ShouldFail(all)
-	displayed := filterMinSeverity(all, minSev)
-
-	sum := report.NewSummary(report.Summary{
+	sumBase := report.Summary{
 		Tool:                   "vetlo",
-		Version:                version,
+		Version:                effectiveVersion(),
 		Mode:                   "check",
 		Target:                 target,
 		Files:                  scanRes.Files,
@@ -262,9 +307,18 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		Offline:                flags.offline,
 		SkipOSV:                flags.skipOSV,
 		Duration:               time.Since(start),
-		SuppressedFindings:     suppressed,
-		Passed:                 passed,
-	}, all, displayed)
+	}
+	// Compute check coverage from UNFILTERED findings before cfg.Filter so policy
+	// suppressions (e.g. allow_rules VLT014/VLT015) never hide degraded coverage.
+	sumBase.Checks = report.BuildCheckCoverage(sumBase, combined)
+
+	all, suppressed := cfg.Filter(combined)
+	passed := !cfg.ShouldFail(all)
+	displayed := filterMinSeverity(all, minSev)
+
+	sumBase.SuppressedFindings = suppressed
+	sumBase.Passed = passed
+	sum := report.NewSummary(sumBase, all, displayed)
 
 	if err := emitOutputs(stdout, sum, flags, planned); err != nil {
 		fmt.Fprintf(stderr, "vetlo: %v\n", err)
@@ -281,7 +335,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	flags := bindCommonFlags(fs)
 	repoDir := fs.String("repo", ".", "git repository directory")
-	reordered, err := reorderFlags(args, commonBoolFlags)
+	reordered, err := reorderFlags(args, fs)
 	if err != nil {
 		fmt.Fprintf(stderr, "vetlo: %v\n", err)
 		return 2
@@ -298,6 +352,14 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	}
 
 	minSev, err := validateCommonFlags(flags)
+	if err != nil {
+		fmt.Fprintf(stderr, "vetlo: %v\n", err)
+		return 2
+	}
+
+	// Validate --min-age, --fail-on, and explicit --config BEFORE opening the repo
+	// or running git diff so bad CLI flags/policies fail immediately.
+	overrides, err := parseFlagConfigOverrides(flags)
 	if err != nil {
 		fmt.Fprintf(stderr, "vetlo: %v\n", err)
 		return 2
@@ -352,7 +414,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	if policyRef == "" {
 		policyRef = diffRes.ResolvedBaseRef
 	}
-	if flags.configPath == "" && policyRef != "" {
+	if !overrides.hasExplicitConfig && policyRef != "" {
 		baseData, err := gitdiff.ReadFileAtRefInDirContext(scanCtx, repoHandle, policyRef, ".vetlo.json")
 		if err != nil {
 			if !errors.Is(err, gitdiff.ErrFileNotFound) {
@@ -368,11 +430,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			baseCfg = parsed
 		}
 	}
-	cfg, err := resolveConfig(baseCfg, flags)
-	if err != nil {
-		fmt.Fprintf(stderr, "vetlo: %v\n", err)
-		return 2
-	}
+	cfg := overrides.apply(baseCfg)
 
 	client := newRegistryClient(flags.noCache)
 	ctx, cancel := context.WithTimeout(scanCtx, 45*time.Second)
@@ -403,13 +461,9 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	all, suppressed := cfg.Filter(combined)
-	passed := !cfg.ShouldFail(all)
-	displayed := filterMinSeverity(all, minSev)
-
-	sum := report.NewSummary(report.Summary{
+	sumBase := report.Summary{
 		Tool:                   "vetlo",
-		Version:                version,
+		Version:                effectiveVersion(),
 		Mode:                   "diff",
 		Target:                 rangeArg,
 		Files:                  len(diffRes.ChangedFiles),
@@ -421,9 +475,18 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		Offline:                flags.offline,
 		SkipOSV:                flags.skipOSV,
 		Duration:               time.Since(start),
-		SuppressedFindings:     suppressed,
-		Passed:                 passed,
-	}, all, displayed)
+	}
+	// Compute check coverage from UNFILTERED findings before cfg.Filter so policy
+	// suppressions (e.g. allow_rules VLT014/VLT015) never hide degraded coverage.
+	sumBase.Checks = report.BuildCheckCoverage(sumBase, combined)
+
+	all, suppressed := cfg.Filter(combined)
+	passed := !cfg.ShouldFail(all)
+	displayed := filterMinSeverity(all, minSev)
+
+	sumBase.SuppressedFindings = suppressed
+	sumBase.Passed = passed
+	sum := report.NewSummary(sumBase, all, displayed)
 
 	if err := emitOutputs(stdout, sum, flags, planned); err != nil {
 		fmt.Fprintf(stderr, "vetlo: %v\n", err)
@@ -442,30 +505,56 @@ func newRegistryClient(noCache bool) *registry.Client {
 	return registry.NewClient(registry.OpenDefaultCache())
 }
 
-func resolveConfig(base config.Config, flags *commonFlags) (config.Config, error) {
-	cfg := base
+type flagConfigOverrides struct {
+	hasExplicitConfig bool
+	explicitConfig    config.Config
+	hasMinAge         bool
+	minAge            time.Duration
+	hasFailOn         bool
+	failOn            finding.Severity
+}
+
+func parseFlagConfigOverrides(flags *commonFlags) (flagConfigOverrides, error) {
+	var ov flagConfigOverrides
 	if flags.configPath != "" {
 		loaded, err := config.LoadFile(flags.configPath)
 		if err != nil {
-			return cfg, err
+			return ov, err
 		}
-		cfg = loaded
+		ov.hasExplicitConfig = true
+		ov.explicitConfig = loaded
 	}
 	if flags.minAge != "" {
 		d, err := config.ParseDuration(flags.minAge)
 		if err != nil {
-			return cfg, err
+			return ov, err
 		}
-		cfg.MinAge = d
+		ov.hasMinAge = true
+		ov.minAge = d
 	}
 	if flags.failOn != "" {
 		sev, err := finding.ParseSeverity(flags.failOn)
 		if err != nil {
-			return cfg, err
+			return ov, err
 		}
-		cfg.FailOn = sev
+		ov.hasFailOn = true
+		ov.failOn = sev
 	}
-	return cfg, nil
+	return ov, nil
+}
+
+func (ov flagConfigOverrides) apply(base config.Config) config.Config {
+	cfg := base
+	if ov.hasExplicitConfig {
+		cfg = ov.explicitConfig
+	}
+	if ov.hasMinAge {
+		cfg.MinAge = ov.minAge
+	}
+	if ov.hasFailOn {
+		cfg.FailOn = ov.failOn
+	}
+	return cfg
 }
 
 type plannedReportTarget struct {
@@ -764,6 +853,13 @@ func selectAndOpenReportAnchor(absPath string, scannedAnchor *safefs.Dir, scanne
 	if a, rel, matched, err := tryCandidate(os.TempDir()); matched {
 		return a, true, rel, err
 	}
+	if runtime.GOOS != "windows" {
+		for _, tmpCandidate := range []string{"/tmp", "/var/tmp"} {
+			if a, rel, matched, err := tryCandidate(tmpCandidate); matched {
+				return a, true, rel, err
+			}
+		}
+	}
 	volRoot := filepath.VolumeName(absPath) + string(filepath.Separator)
 	rel, ok := isWithinDir(volRoot, absPath)
 	if !ok {
@@ -853,32 +949,35 @@ Common flags:
   --no-color             Disable ANSI colors
 
 check only:
-  --skip-installed-deps  Skip node_modules, .venv, venv and __pycache__. Off by default: a
-                         repository can commit a directory with one of these names. Use it
-                         only on a tree where you ran the install yourself.
+  --skip-installed-deps  Skip node_modules, .venv, venv, __pycache__, and target. Off by
+                         default: a repository can commit a directory with one of these
+                         names. Use it only on a tree where you ran the install yourself.
+
+diff only:
+  --repo <dir>           Git repository directory (default .)
 
 Examples:
   vetlo check .
   vetlo check ./cloned-repo --offline --fail-on medium
   vetlo diff origin/main...HEAD --min-age 7d --format markdown
-`, version)
+`, effectiveVersion())
 }
 
 func printRules(w io.Writer) {
-	fmt.Fprintln(w, `Rule    Severity  Description
-VLT001  critical  Known malicious package in OpenSSF Malicious Packages (OSV MAL-*)
-VLT002  med/high  Package published within --min-age cooldown (notice if clean; HIGH if risky metadata)
-VLT003  med/high  Known vulnerability in OSV advisories (upstream CRITICAL escalates to HIGH)
-VLT004  high/crit Non-standard package source, URL swap/mismatch, or .npmrc / Cargo registry redirect
-VLT005  critical  Hidden bidirectional or invisible Unicode characters (Trojan Source / prompt injection)
-VLT006  high/med  VS Code folderOpen task, workspace executable override, or devcontainer lifecycle command
-VLT007  med/high  Repository MCP server command/URL or automatic agent hook (.mcp.json, .claude/settings.json)
-VLT008  med/high  npm/pnpm install lifecycle script, binding.gyp, .pnpmfile.cjs, or .npmrc execution hook
-VLT009  high      Suspicious Rust build.rs pattern or .cargo/config.toml wrapper/runner/linker override
-VLT010  low/med   Unpinned GitHub Action (mutable version tag or floating @main/@master)
-VLT011  med/high  Active git hook in .git/hooks or custom hooks in .githooks/
-VLT012  high      GitHub Actions pull_request_target combined with PR head checkout
-VLT013  high      Supply-chain policy file (.vetlo.json) added, modified, or deleted in diff
-VLT014  high      Security-relevant file could not be safely parsed, is a symlink, or exceeded limits
-VLT015  high      Package release age or OSV advisory status could not be verified online`)
+	fmt.Fprintln(w, `Rule    Severity       Description
+VLT001  critical       Known malicious package in OpenSSF Malicious Packages (OSV MAL-*)
+VLT002  low/med/high   Package published within --min-age cooldown (low/med notice if clean; HIGH if risky metadata)
+VLT003  low/med/high   Known vulnerability in OSV advisories (upstream LOW -> low, CRITICAL -> high)
+VLT004  med/high/crit  Non-standard package source, URL swap/mismatch, or .npmrc / pnpm-workspace.yaml / .gitmodules / Cargo registry redirect
+VLT005  critical       Hidden bidirectional or invisible Unicode characters (Trojan Source / prompt injection)
+VLT006  high/med       VS Code folderOpen task, workspace executable override, or devcontainer lifecycle command
+VLT007  med/high       Repository MCP server command/URL or automatic agent hook (.mcp.json, .claude/settings.json)
+VLT008  med/high       npm/pnpm install lifecycle script, binding.gyp, .pnpmfile.cjs/.pnpmfile.mjs, or .npmrc execution hook
+VLT009  high           Suspicious Rust build.rs pattern or .cargo/config.toml wrapper/runner/linker override
+VLT010  low/med        Unpinned GitHub Action (mutable version tag or floating @main/@master)
+VLT011  med/high       Active git hook in .git/hooks or custom hooks in .githooks/ or .husky/
+VLT012  high           GitHub Actions pull_request_target combined with PR head checkout
+VLT013  high           Supply-chain policy file (.vetlo.json) added, modified, or deleted in diff
+VLT014  high           Security-relevant file could not be safely parsed, is a symlink, or exceeded limits
+VLT015  high           Package release age or OSV advisory status could not be verified online`)
 }

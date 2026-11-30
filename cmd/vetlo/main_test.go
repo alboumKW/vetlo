@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
+	"github.com/alboumKW/vetlo/internal/report"
 	"github.com/alboumKW/vetlo/internal/safefs"
 )
 
@@ -476,5 +479,299 @@ func TestCLICoveragePoliciesScopedApprovalsAndHookTargetOverride(t *testing.T) {
 				t.Fatalf("%s stderr leaked %q: %q", tc.name, leak, stderr)
 			}
 		}
+	}
+}
+
+func TestEffectiveVersionResolution(t *testing.T) {
+	if version != "dev" {
+		t.Fatalf("default version variable = %q, want dev", version)
+	}
+	if got := resolveVersion("v1.2.3", nil); got != "1.2.3" {
+		t.Errorf("resolveVersion(v1.2.3) = %q, want 1.2.3", got)
+	}
+	if got := resolveVersion("1.2.3", nil); got != "1.2.3" {
+		t.Errorf("resolveVersion(1.2.3) = %q, want 1.2.3", got)
+	}
+	if got := resolveVersion("dev", &debug.BuildInfo{Main: debug.Module{Version: "v0.4.2"}}); got != "0.4.2" {
+		t.Errorf("resolveVersion(dev, module v0.4.2) = %q, want 0.4.2", got)
+	}
+	cleanBI := &debug.BuildInfo{
+		Main: debug.Module{Version: "(devel)"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "0123456789abcdef9999"},
+			{Key: "vcs.modified", Value: "false"},
+		},
+	}
+	if got := resolveVersion("dev", cleanBI); got != "dev+0123456789ab" {
+		t.Errorf("resolveVersion(dev, clean vcs) = %q, want dev+0123456789ab", got)
+	}
+	dirtyBI := &debug.BuildInfo{
+		Main: debug.Module{Version: "(devel)"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "0123456789abcdef9999"},
+			{Key: "vcs.modified", Value: "true"},
+		},
+	}
+	if got := resolveVersion("dev", dirtyBI); got != "dev+0123456789ab-dirty" {
+		t.Errorf("resolveVersion(dev, dirty vcs) = %q, want dev+0123456789ab-dirty", got)
+	}
+	if got := resolveVersion("dev", nil); got != "dev" {
+		t.Errorf("resolveVersion(dev, nil) = %q, want dev", got)
+	}
+}
+
+func TestMinSeverityNoneRejectedAndReorderFlags(t *testing.T) {
+	dir := t.TempDir()
+	var out, errOut bytes.Buffer
+
+	// --min-severity none must be rejected with clear error listing valid severities.
+	code := run([]string{"check", dir, "--offline", "--min-severity", "none"}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("--min-severity none exited %d, want 2 (stderr=%q)", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "critical, high, medium, low, or info") {
+		t.Fatalf("--min-severity none error missing valid options: %q", errOut.String())
+	}
+
+	// Unknown flags must pass straight through to fs.Parse instead of claiming "requires a value".
+	for _, args := range [][]string{
+		{"check", dir, "--unknown-flag"},
+		{"check", "--unknown-flag", dir},
+		{"diff", "--repo", dir, "--unknown-flag"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		code = run(args, &out, &errOut)
+		if code != 2 {
+			t.Fatalf("%v exited %d, want 2", args, code)
+		}
+		if strings.Contains(errOut.String(), "requires a value") {
+			t.Fatalf("%v misleadingly claimed requires a value: %q", args, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "flag provided but not defined") {
+			t.Fatalf("%v expected flag provided but not defined, got: %q", args, errOut.String())
+		}
+	}
+
+	// Trailing -h after positional arg must still show help and exit 0.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", dir, "-h"}, &out, &errOut); code != 0 {
+		t.Fatalf("check <dir> -h exited %d, want 0 (stderr=%q)", code, errOut.String())
+	}
+}
+
+func TestDiffValidatesFlagsAndConfigBeforeOpeningRepo(t *testing.T) {
+	nonGitDir := t.TempDir()
+	badCfg := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badCfg, []byte(`{"unknown_field": true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"invalid min-age", []string{"diff", "--repo", nonGitDir, "--min-age", "bogus"}, "invalid duration"},
+		{"invalid fail-on", []string{"diff", "--repo", nonGitDir, "--fail-on", "bogus"}, "invalid severity"},
+		{"invalid config", []string{"diff", "--repo", nonGitDir, "--config", badCfg}, "parse config JSON"},
+	}
+	for _, tc := range cases {
+		var out, errOut bytes.Buffer
+		code := run(tc.args, &out, &errOut)
+		if code != 2 {
+			t.Errorf("%s: exited %d, want 2 (stderr=%q)", tc.name, code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), tc.wantErr) {
+			t.Errorf("%s: stderr=%q, want substring %q", tc.name, errOut.String(), tc.wantErr)
+		}
+		if strings.Contains(errOut.String(), "diff failed") {
+			t.Errorf("%s: opened repo before validating CLI flag/config: %q", tc.name, errOut.String())
+		}
+	}
+}
+
+func TestPreFilterCoveragePreservedWhenVLT014Suppressed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte("{corrupt json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "allow-vlt014.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"allow_rules": ["VLT014"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := run([]string{"check", dir, "--offline", "--config", cfgPath, "--format", "json"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("check with suppressed VLT014 exited %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+	}
+	var sum report.Summary
+	if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal check JSON: %v\n%s", err, out.String())
+	}
+	if sum.SuppressedFindings == 0 {
+		t.Fatalf("expected VLT014 to be suppressed, got suppressed=0")
+	}
+	if sum.Checks["lockfiles"].Status != "failed" {
+		t.Fatalf("suppressing VLT014 must NOT hide failed lockfile coverage: got %+v", sum.Checks["lockfiles"])
+	}
+
+	// Same check for vetlo diff when base .vetlo.json suppresses VLT014.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if o, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, o)
+		}
+	}
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.email", "test@example.com")
+	mustGit("config", "user.name", "Test")
+	mustGit("config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(repo, ".vetlo.json"), []byte(`{"allow_rules": ["VLT014"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "feat")
+	if err := os.WriteFile(filepath.Join(repo, "package-lock.json"), []byte("{corrupt json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add corrupt lockfile")
+
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"diff", "--repo", repo, "--offline", "--format", "json", "main...feat"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("diff with suppressed VLT014 exited %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+	}
+	var diffSum report.Summary
+	if err := json.Unmarshal(out.Bytes(), &diffSum); err != nil {
+		t.Fatalf("unmarshal diff JSON: %v\n%s", err, out.String())
+	}
+	if diffSum.Checks["lockfiles"].Status != "failed" {
+		t.Fatalf("diff: suppressing VLT014 must NOT hide failed lockfile coverage: got %+v", diffSum.Checks["lockfiles"])
+	}
+}
+
+func TestCLIUsageAndRulesDocsAlignment(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("--help exited %d", code)
+	}
+	usage := out.String()
+	for _, want := range []string{"target", "diff only:", "--repo <dir>"} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("usage missing %q:\n%s", want, usage)
+		}
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"rules"}, &out, &errOut); code != 0 {
+		t.Fatalf("rules exited %d", code)
+	}
+	rules := out.String()
+	for _, want := range []string{"low/med/high", "med/high/crit", ".pnpmfile.mjs", "pnpm-workspace.yaml", ".gitmodules", ".husky/"} {
+		if !strings.Contains(rules, want) {
+			t.Errorf("rules output missing %q:\n%s", want, rules)
+		}
+	}
+}
+
+func TestReorderFlagsDoubleDashDelimiter(t *testing.T) {
+	// Unit-test reorderFlags + flag.FlagSet.Parse for trailing `--` and post-`--` dash operands.
+	parseWithReorder := func(args []string) ([]string, bool, error) {
+		fs := flag.NewFlagSet("check", flag.ContinueOnError)
+		fs.SetOutput(&bytes.Buffer{})
+		flags := bindCommonFlags(fs)
+		reordered, err := reorderFlags(args, fs)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := fs.Parse(reordered); err != nil {
+			return nil, false, err
+		}
+		return fs.Args(), flags.offline, nil
+	}
+
+	gotArgs, offline, err := parseWithReorder([]string{"--offline", ".", "--"})
+	if err != nil {
+		t.Fatalf("parseWithReorder(--offline . --) failed: %v", err)
+	}
+	if !offline || len(gotArgs) != 1 || gotArgs[0] != "." {
+		t.Fatalf("parseWithReorder(--offline . --) = args=%v offline=%v, want [.] true", gotArgs, offline)
+	}
+
+	gotArgs, offline, err = parseWithReorder([]string{".", "--", "--not-a-flag"})
+	if err != nil {
+		t.Fatalf("parseWithReorder(. -- --not-a-flag) failed: %v", err)
+	}
+	if offline || len(gotArgs) != 2 || gotArgs[0] != "." || gotArgs[1] != "--not-a-flag" {
+		t.Fatalf("parseWithReorder(. -- --not-a-flag) = args=%v offline=%v, want [. --not-a-flag] false", gotArgs, offline)
+	}
+
+	gotArgs, offline, err = parseWithReorder([]string{"--offline", "--"})
+	if err != nil {
+		t.Fatalf("parseWithReorder(--offline --) failed: %v", err)
+	}
+	if !offline || len(gotArgs) != 0 {
+		t.Fatalf("parseWithReorder(--offline --) = args=%v offline=%v, want [] true", gotArgs, offline)
+	}
+
+	// End-to-end CLI tests:
+	cleanDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cleanDir, "README.md"), []byte("# Clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"check", "--offline", "--no-color", cleanDir, "--"}, &out, &errOut); code != 0 {
+		t.Fatalf("vetlo check --offline <dir> -- exited %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "PASS") {
+		t.Errorf("expected PASS for trailing -- invocation, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", cleanDir, "--offline", "--no-color", "--"}, &out, &errOut); code != 0 {
+		t.Fatalf("vetlo check <dir> --offline -- exited %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+	}
+
+	// `vetlo check <dir> -- --not-a-flag` must treat `--not-a-flag` as an extra positional
+	// operand (never reporting `--` as an extra operand or failing with unknown flag).
+	out.Reset()
+	errOut.Reset()
+	code := run([]string{"check", cleanDir, "--", "--not-a-flag"}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("vetlo check <dir> -- --not-a-flag exited %d, want 2 (stderr=%q)", code, errOut.String())
+	}
+	stderr := errOut.String()
+	if !strings.Contains(stderr, "unexpected extra arguments: [--not-a-flag]") {
+		t.Errorf("expected only [--not-a-flag] as extra argument, got stderr=%q", stderr)
+	}
+	if strings.Contains(stderr, "flag provided but not defined") {
+		t.Errorf("operand after -- was parsed as a flag: stderr=%q", stderr)
+	}
+
+	// `vetlo check --offline -- --not-a-flag` must treat `--not-a-flag` as target path, not an unknown flag.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"check", "--offline", "--", "--not-a-flag"}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("vetlo check --offline -- --not-a-flag exited %d, want 2 (stderr=%q)", code, errOut.String())
+	}
+	if strings.Contains(errOut.String(), "flag provided but not defined") {
+		t.Errorf("target after -- was parsed as a flag: stderr=%q", errOut.String())
 	}
 }

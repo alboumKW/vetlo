@@ -11,6 +11,18 @@ import (
 )
 
 func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\r' && (i+1 >= len(data) || data[i+1] != '\n') {
+			return []finding.Finding{{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Title:    "GitHub workflow uses unsupported bare-CR line endings (fail-closed)",
+				Detail:   "inspect GitHub workflow manually",
+				File:     relPath,
+			}}
+		}
+	}
+
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), maxScanFileBytes)
 
@@ -18,15 +30,17 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 
 	hasPullRequestTarget := false
 	inOnBlock := false
+	inExplicitOnKey := false
+	rootIndent := -1
 	hasDirectPRHeadCheckout := false
 	hasPRHeadMention := false
 	hasGitCheckoutVerb := false
 	hasTarballDownload := false
 	reusableCallIndent := -1
-	inMultilineRef := false
-	multilineRefIndent := -1
-	inExplicitRefKey := false
-	explicitRefIndent := -1
+	multilineKeyKind := "" // "", "ref", "repository"
+	multilineKeyIndent := -1
+	explicitKeyKind := "" // "", "ref", "repository"
+	explicitKeyIndent := -1
 	inReusableWith := false
 	textBlockIndent := -1
 	reusableWithIndent := -1
@@ -44,9 +58,26 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		if trimmed == "" {
 			continue
 		}
+		if trimmed == "---" || trimmed == "..." {
+			rootIndent = -1
+			inOnBlock = false
+			inExplicitOnKey = false
+			multilineKeyKind = ""
+			multilineKeyIndent = -1
+			explicitKeyKind = ""
+			explicitKeyIndent = -1
+			textBlockIndent = -1
+			reusableCallIndent = -1
+			inReusableWith = false
+			reusableWithIndent = -1
+			continue
+		}
 
 		lower := strings.ToLower(trimmed)
 		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if rootIndent < 0 {
+			rootIndent = indent
+		}
 
 		// Lines indented deeper than a block scalar key (`run: |`, `script: |`) are text.
 		// There a `repository:` line (a here-document, an API payload, a Markdown bullet)
@@ -60,33 +91,33 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 			}
 		}
 
-		if inMultilineRef {
-			if indent > multilineRefIndent {
-				if isUnsafeCheckoutRefValue(lower) {
+		if multilineKeyKind != "" {
+			if indent > multilineKeyIndent {
+				if isUnsafeCheckoutKeyValue(multilineKeyKind, trimmed) {
 					hasDirectPRHeadCheckout = true
 				}
 				continue
 			}
-			inMultilineRef = false
-			multilineRefIndent = -1
+			multilineKeyKind = ""
+			multilineKeyIndent = -1
 		}
 
-		if inExplicitRefKey {
-			if indent >= explicitRefIndent && strings.HasPrefix(trimmed, ":") {
+		if explicitKeyKind != "" {
+			if indent >= explicitKeyIndent && strings.HasPrefix(trimmed, ":") {
 				val := strings.TrimSpace(trimmed[1:])
 				if val == "" || isYAMLBlockScalarHeader(val) {
-					inMultilineRef = true
-					multilineRefIndent = indent
-				} else if isUnsafeCheckoutRefValue(strings.ToLower(val)) {
+					multilineKeyKind = explicitKeyKind
+					multilineKeyIndent = indent
+				} else if isUnsafeCheckoutKeyValue(explicitKeyKind, val) {
 					hasDirectPRHeadCheckout = true
 				}
-				inExplicitRefKey = false
-				explicitRefIndent = -1
+				explicitKeyKind = ""
+				explicitKeyIndent = -1
 				continue
 			}
-			if indent <= explicitRefIndent {
-				inExplicitRefKey = false
-				explicitRefIndent = -1
+			if indent <= explicitKeyIndent {
+				explicitKeyKind = ""
+				explicitKeyIndent = -1
 			}
 		}
 
@@ -101,28 +132,52 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 			}
 		}
 
-		if inOnBlock && indent == 0 && !strings.HasPrefix(trimmed, "-") {
+		if inExplicitOnKey {
+			if indent >= rootIndent && strings.HasPrefix(trimmed, ":") {
+				val := strings.TrimSpace(trimmed[1:])
+				if strings.Contains(val, "pull_request_target") {
+					hasPullRequestTarget = true
+					if prTargetLine == 0 {
+						prTargetLine = lineNum
+					}
+				}
+				if isOnBlockContinuationValue(val) {
+					inOnBlock = true
+				}
+				inExplicitOnKey = false
+				continue
+			}
+			if indent <= rootIndent {
+				inExplicitOnKey = false
+			}
+		}
+
+		if inOnBlock && indent <= rootIndent && !strings.HasPrefix(trimmed, "-") {
 			inOnBlock = false
 		}
-		if indent == 0 {
+		if indent == rootIndent {
 			if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, "pull_request_target") {
 				hasPullRequestTarget = true
 				if prTargetLine == 0 {
 					prTargetLine = lineNum
 				}
+			} else if isExplicitOnKeyLine(trimmed) {
+				inExplicitOnKey = true
+				continue
 			} else if isWorkflowOnKeyLine(trimmed) {
 				colon := strings.IndexByte(trimmed, ':')
 				val := ""
 				if colon >= 0 {
 					val = strings.TrimSpace(trimmed[colon+1:])
 				}
-				if val == "" {
-					inOnBlock = true
-				} else if strings.Contains(val, "pull_request_target") {
+				if strings.Contains(val, "pull_request_target") {
 					hasPullRequestTarget = true
 					if prTargetLine == 0 {
 						prTargetLine = lineNum
 					}
+				}
+				if isOnBlockContinuationValue(val) {
+					inOnBlock = true
 				}
 			}
 		} else if inOnBlock && strings.Contains(trimmed, "pull_request_target") {
@@ -131,7 +186,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 				prTargetLine = lineNum
 			}
 		}
-		if inOnBlock && indent == 0 && strings.HasPrefix(trimmed, "-") && strings.Contains(trimmed, "pull_request_target") {
+		if inOnBlock && indent == rootIndent && strings.HasPrefix(trimmed, "-") && strings.Contains(trimmed, "pull_request_target") {
 			hasPullRequestTarget = true
 			if prTargetLine == 0 {
 				prTargetLine = lineNum
@@ -140,15 +195,15 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		if !strings.HasPrefix(lower, "if:") && hasPRHeadReference(lower) {
 			hasPRHeadMention = true
 		}
-		if reusableCallIndent >= 0 && (indent < reusableCallIndent || (indent == reusableCallIndent && strings.HasPrefix(trimmed, "- "))) {
+		if reusableCallIndent >= 0 && (indent < reusableCallIndent || (indent == reusableCallIndent && (strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")))) {
 			reusableCallIndent = -1
 		}
-		if isReusableWorkflowUsesLine(trimmed) {
+		if !inTextBlock && isReusableWorkflowUsesLine(trimmed) {
 			reusableCallIndent = indent
-		} else if reusableCallIndent >= 0 && indent == reusableCallIndent && strings.HasPrefix(lower, "uses:") {
+		} else if !inTextBlock && reusableCallIndent >= 0 && indent == reusableCallIndent && len(extractWorkflowUses(trimmed)) > 0 {
 			reusableCallIndent = -1
 		}
-		if reusableCallIndent >= 0 && indent == reusableCallIndent && (lower == "with:" || strings.HasPrefix(lower, "with:")) {
+		if !inTextBlock && reusableCallIndent >= 0 && indent == reusableCallIndent && (lower == "with:" || strings.HasPrefix(lower, "with:")) {
 			if hasPRHeadReference(lower) {
 				hasDirectPRHeadCheckout = true
 			} else {
@@ -156,17 +211,17 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 				reusableWithIndent = indent
 			}
 		}
-		if isExplicitRefKeyLine(trimmed) {
-			inExplicitRefKey = true
-			explicitRefIndent = indent
+		if kind := explicitCheckoutKeyKind(trimmed); kind != "" && (!inTextBlock || kind == "ref") {
+			explicitKeyKind = kind
+			explicitKeyIndent = indent
 			continue
 		}
-		if startsMultilineRefKey(trimmed) {
+		if kind := startsMultilineCheckoutKey(trimmed); kind != "" && (!inTextBlock || kind == "ref") {
 			if isPRHeadCheckoutLine(trimmed, inTextBlock) {
 				hasDirectPRHeadCheckout = true
 			}
-			inMultilineRef = true
-			multilineRefIndent = indent
+			multilineKeyKind = kind
+			multilineKeyIndent = indent
 			continue
 		}
 		if isPRHeadCheckoutLine(trimmed, inTextBlock) {
@@ -184,36 +239,38 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 			hasTarballDownload = true
 		}
 
-		for _, ref := range extractWorkflowUses(trimmed) {
-			if strings.HasPrefix(ref, "./") || strings.HasPrefix(ref, "../") || strings.HasPrefix(ref, "docker://") {
-				continue
-			}
-			at := strings.LastIndexByte(ref, '@')
-			if at <= 0 || at == len(ref)-1 {
-				continue
-			}
-			action := ref[:at]
-			version := ref[at+1:]
-			if isFullCommitSHA(version) {
-				continue
-			}
+		if !inTextBlock {
+			for _, ref := range extractWorkflowUses(trimmed) {
+				if strings.HasPrefix(ref, "./") || strings.HasPrefix(ref, "../") || strings.HasPrefix(ref, "docker://") {
+					continue
+				}
+				at := strings.LastIndexByte(ref, '@')
+				if at <= 0 || at == len(ref)-1 {
+					continue
+				}
+				action := ref[:at]
+				version := ref[at+1:]
+				if isFullCommitSHA(version) {
+					continue
+				}
 
-			lowerVer := strings.ToLower(version)
-			if lowerVer == "main" || lowerVer == "master" || lowerVer == "head" || lowerVer == "latest" {
-				out = append(out, finding.Finding{
-					RuleID:   "VLT010",
-					Severity: finding.SeverityMedium,
-					Title:    fmt.Sprintf("GitHub Action %s pinned to floating branch @%s", action, version),
-					Detail:   fmt.Sprintf("uses: %s (pin to a 40-char commit SHA)", ref),
-					File:     relPath,
-					Line:     lineNum,
-				})
-				continue
-			}
+				lowerVer := strings.ToLower(version)
+				if lowerVer == "main" || lowerVer == "master" || lowerVer == "head" || lowerVer == "latest" {
+					out = append(out, finding.Finding{
+						RuleID:   "VLT010",
+						Severity: finding.SeverityMedium,
+						Title:    fmt.Sprintf("GitHub Action %s pinned to floating branch @%s", action, version),
+						Detail:   fmt.Sprintf("uses: %s (pin to a 40-char commit SHA)", ref),
+						File:     relPath,
+						Line:     lineNum,
+					})
+					continue
+				}
 
-			mutableTags[ref] = true
-			if firstTagLine == 0 {
-				firstTagLine = lineNum
+				mutableTags[ref] = true
+				if firstTagLine == 0 {
+					firstTagLine = lineNum
+				}
 			}
 		}
 	}
@@ -306,14 +363,54 @@ func stripYAMLTagPrefix(s string) string {
 	return s
 }
 
-func isExplicitRefKeyLine(trimmed string) bool {
+func isExplicitOnKeyLine(trimmed string) bool {
 	if !strings.HasPrefix(trimmed, "?") {
 		return false
 	}
 	rest := strings.TrimSpace(trimmed[1:])
 	rest = stripYAMLTagPrefix(rest)
 	rest = strings.Trim(rest, `"'`)
-	return strings.EqualFold(rest, "ref")
+	return strings.EqualFold(rest, "on") || strings.EqualFold(rest, "true")
+}
+
+func isOnBlockContinuationValue(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" || isYAMLBlockScalarHeader(v) {
+		return true
+	}
+	if strings.HasPrefix(v, "[") && !strings.Contains(v, "]") {
+		return true
+	}
+	if strings.HasPrefix(v, "{") && !strings.Contains(v, "}") {
+		return true
+	}
+	if strings.HasPrefix(v, "&") {
+		return true
+	}
+	return false
+}
+
+func explicitCheckoutKeyKind(trimmed string) string {
+	if !strings.HasPrefix(trimmed, "?") {
+		return ""
+	}
+	rest := strings.TrimSpace(trimmed[1:])
+	rest = stripYAMLTagPrefix(rest)
+	rest = strings.Trim(rest, `"'`)
+	if strings.EqualFold(rest, "ref") {
+		return "ref"
+	}
+	if strings.EqualFold(rest, "repository") {
+		return "repository"
+	}
+	return ""
+}
+
+func isUnsafeCheckoutKeyValue(kind, val string) bool {
+	if kind == "repository" {
+		return isUnsafeCheckoutRepoValue(val)
+	}
+	return isUnsafeCheckoutRefValue(val)
 }
 
 func isYAMLBlockScalarHeader(val string) bool {
@@ -331,12 +428,15 @@ func isYAMLBlockScalarHeader(val string) bool {
 }
 
 // extractYAMLKeyValues splits a single-line YAML key/value pair supporting optional YAML
-// tags (`!!str ref:`), quotes (`"ref":`, `'ref':`), spaces before `:` (`ref :`), and flow
-// mappings (`{ "ref": ... }`, including an unclosed `{ "ref":` split across two lines).
+// tags (`!!str ref:`), quotes (`"ref":`, `'ref':`), spaces before `:` (`ref :`), leading
+// sequence bullets (`- ` / `-\t`), and flow mappings (`{ "ref": ... }`, including an
+// unclosed `{ "ref":` split across two lines). Values retain their original case.
 func extractYAMLKeyValues(trimmed string, targetKey string) []string {
 	var vals []string
-	lower := strings.ToLower(trimmed)
-	s := strings.TrimSpace(strings.TrimPrefix(lower, "- "))
+	s := strings.TrimSpace(trimmed)
+	for len(s) >= 2 && s[0] == '-' && (s[1] == ' ' || s[1] == '\t') {
+		s = strings.TrimSpace(s[2:])
+	}
 
 	checkOne := func(seg string) {
 		seg = strings.TrimSpace(seg)
@@ -346,7 +446,7 @@ func extractYAMLKeyValues(trimmed string, targetKey string) []string {
 		}
 		key := stripYAMLTagPrefix(strings.TrimSpace(seg[:colon]))
 		key = strings.Trim(key, `"'`)
-		if key != targetKey {
+		if !strings.EqualFold(key, targetKey) {
 			return
 		}
 		val := strings.TrimSpace(seg[colon+1:])
@@ -366,25 +466,27 @@ func extractYAMLKeyValues(trimmed string, targetKey string) []string {
 	return vals
 }
 
-func startsMultilineRefKey(trimmed string) bool {
-	for _, val := range extractYAMLKeyValues(trimmed, "ref") {
-		v := strings.TrimSpace(val)
-		if v == "" || isYAMLBlockScalarHeader(v) {
-			return true
-		}
-		// A quoted scalar that does not close on this line continues on the next lines.
-		if (v[0] == '"' || v[0] == '\'') && (len(v) < 2 || v[len(v)-1] != v[0]) {
-			return true
+func startsMultilineCheckoutKey(trimmed string) string {
+	for _, key := range []string{"ref", "repository"} {
+		for _, val := range extractYAMLKeyValues(trimmed, key) {
+			v := strings.TrimSpace(val)
+			if v == "" || isYAMLBlockScalarHeader(v) {
+				return key
+			}
+			// A quoted scalar that does not close on this line continues on the next lines.
+			if (v[0] == '"' || v[0] == '\'') && (len(v) < 2 || v[len(v)-1] != v[0]) {
+				return key
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 // isUnsafeCheckoutRefValue returns true when a checkout `ref:` value is a YAML alias
 // (`*pr`), a dynamic expression (`${{ ... }}`), `refs/pull/...`, or `merge_commit_sha`
 // that is NOT purely an explicit safe base/default-branch ref.
 func isUnsafeCheckoutRefValue(val string) bool {
-	v := stripYAMLTagPrefix(strings.TrimSpace(val))
+	v := stripYAMLTagPrefix(strings.TrimSpace(strings.ToLower(val)))
 	v = strings.TrimSpace(strings.Trim(v, `"'`))
 	if v == "" {
 		return false
@@ -444,7 +546,7 @@ func isPRHeadCheckoutLine(trimmed string, inTextBlock bool) bool {
 	}
 	for _, val := range extractYAMLKeyValues(trimmed, "repository") {
 		if inTextBlock {
-			if strings.Contains(val, "pull_request.head.repo") {
+			if strings.Contains(strings.ToLower(val), "pull_request.head.repo") {
 				return true
 			}
 			continue
@@ -492,10 +594,13 @@ func isUnsafeReusableInputLine(trimmed string) bool {
 }
 
 func isUnsafeCheckoutRepoValue(val string) bool {
-	v := stripYAMLTagPrefix(strings.TrimSpace(val))
+	v := stripYAMLTagPrefix(strings.TrimSpace(strings.ToLower(val)))
 	v = strings.TrimSpace(strings.Trim(v, `"'`))
 	if v == "" {
 		return false
+	}
+	if strings.HasPrefix(v, "*") {
+		return true
 	}
 	if strings.Contains(v, "pull_request.head.repo") {
 		return true
@@ -632,27 +737,16 @@ func stripYAMLComment(line string) string {
 }
 
 func extractWorkflowUses(trimmed string) []string {
-	var refs []string
-	// Handle standard block syntax ("- uses: ..." or "uses: ...")
-	s := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-	if strings.HasPrefix(s, "uses:") {
-		val := strings.TrimSpace(strings.TrimPrefix(s, "uses:"))
-		val = strings.Trim(val, `"'`)
-		if val != "" {
-			refs = append(refs, val)
-		}
-		return refs
+	rawVals := extractYAMLKeyValues(trimmed, "uses")
+	if len(rawVals) == 0 {
+		return nil
 	}
-	// Handle YAML flow mapping syntax ("- { uses: owner/repo@v1, with: ... }")
-	if idx := strings.Index(s, "uses:"); idx >= 0 && (idx == 0 || s[idx-1] == '{' || s[idx-1] == ',' || s[idx-1] == ' ') {
-		rest := strings.TrimSpace(s[idx+len("uses:"):])
-		end := strings.IndexAny(rest, ",}")
-		if end >= 0 {
-			rest = strings.TrimSpace(rest[:end])
-		}
-		rest = strings.Trim(rest, `"'`)
-		if rest != "" {
-			refs = append(refs, rest)
+	var refs []string
+	for _, val := range rawVals {
+		v := stripYAMLTagPrefix(strings.TrimSpace(val))
+		v = strings.TrimSpace(strings.Trim(v, `"'`))
+		if v != "" {
+			refs = append(refs, v)
 		}
 	}
 	return refs

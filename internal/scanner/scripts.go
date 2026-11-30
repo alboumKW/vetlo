@@ -42,16 +42,8 @@ var suspiciousScriptTokens = []string{
 	"invoke-expression",
 	"iwr ",
 	"iex ",
-	"bash -c",
-	"sh -c",
-	"cmd /c",
-	"| sh",
-	"| bash",
 	"base64",
 	"eval(",
-	"node -e",
-	"python -c",
-	"python3 -c",
 	"http://",
 	"https://",
 }
@@ -269,9 +261,12 @@ func resolveDelegatedNPMScripts(rootCmd string, scripts map[string]any, windowsS
 		if len(extraArgs) == 0 {
 			return body, true
 		}
+		quotedArgs := make([]string, len(extraArgs))
 		estLen := len(body)
-		for _, arg := range extraArgs {
-			estLen += len(arg) + 4
+		for i, arg := range extraArgs {
+			q := quoteShellArg(arg, windowsSep, false)
+			quotedArgs[i] = q
+			estLen += len(q) + 1
 		}
 		if totalBytes+estLen > maxDelegatedNPMBytes {
 			return "", false
@@ -279,25 +274,9 @@ func resolveDelegatedNPMScripts(rootCmd string, scripts map[string]any, windowsS
 		var b strings.Builder
 		b.Grow(estLen)
 		b.WriteString(body)
-		for _, arg := range extraArgs {
+		for _, q := range quotedArgs {
 			b.WriteByte(' ')
-			if windowsSep {
-				if strings.ContainsAny(arg, " \t\n\r;&|\"") {
-					b.WriteByte('"')
-					b.WriteString(arg)
-					b.WriteByte('"')
-				} else {
-					b.WriteString(arg)
-				}
-				continue
-			}
-			if strings.ContainsAny(arg, " \t\n\r'\"\\;&|") {
-				b.WriteByte('\'')
-				b.WriteString(strings.ReplaceAll(arg, "'", `'\''`))
-				b.WriteByte('\'')
-			} else {
-				b.WriteString(arg)
-			}
+			b.WriteString(q)
 		}
 		return b.String(), true
 	}
@@ -567,7 +546,7 @@ func extractDelegatedNPMScripts(cmd string, scripts map[string]any, depth int, w
 	if depth > 3 {
 		return nil, nil, nil, true
 	}
-	tokens := splitShellTokens(cmd, windowsSep)
+	tokens := splitShellTypedTokens(cmd, windowsSep)
 	var out []delegatedNPMCall
 	var shells []string
 	var nodeOpts []string
@@ -590,33 +569,39 @@ func extractDelegatedNPMScripts(cmd string, scripts map[string]any, depth int, w
 	}
 
 	// Split token stream into individual shell commands.
-	var cur []string
-	processCmd := func(args []string) {
+	var cur []shellToken
+	processCmd := func(rawArgs []shellToken) {
+		typedArgs := stripShellRedirectionTokens(rawArgs)
 		i := 0
-		for i < len(args) {
-			tok := args[i]
-			if strings.Contains(tok, "=") && !strings.HasPrefix(tok, ".") && !strings.HasPrefix(tok, "/") && !strings.HasPrefix(tok, "$") {
+		for i < len(typedArgs) {
+			st := typedArgs[i]
+			tok := st.text
+			if !st.quoted && isShellControlWord(tok) {
+				i++
+				continue
+			}
+			if !st.isOp && strings.Contains(tok, "=") && !strings.HasPrefix(tok, ".") && !strings.HasPrefix(tok, "/") && !strings.HasPrefix(tok, "$") {
 				i++
 				continue
 			}
 			base := stripWinExecExt(strings.ToLower(path.Base(strings.ReplaceAll(tok, `\`, "/"))))
 			if base == "env" {
 				i++
-				for i < len(args) && (strings.HasPrefix(args[i], "-") || strings.Contains(args[i], "=")) {
+				for i < len(typedArgs) && (strings.HasPrefix(typedArgs[i].text, "-") || strings.Contains(typedArgs[i].text, "=")) {
 					i++
 				}
 				continue
 			}
 			if base == "exec" || base == "command" || base == "nohup" || base == "nice" || base == "time" || base == "builtin" {
 				i++
-				for i < len(args) && strings.HasPrefix(args[i], "-") {
-					flag := args[i]
+				for i < len(typedArgs) && strings.HasPrefix(typedArgs[i].text, "-") {
+					flag := typedArgs[i].text
 					i++
 					if flag == "--" {
 						break
 					}
 					if (base == "exec" && flag == "-a") || (base == "nice" && flag == "-n") {
-						if i < len(args) {
+						if i < len(typedArgs) {
 							i++
 						}
 					}
@@ -625,8 +610,12 @@ func extractDelegatedNPMScripts(cmd string, scripts map[string]any, depth int, w
 			}
 			break
 		}
-		if i >= len(args) {
+		if i >= len(typedArgs) {
 			return
+		}
+		args := make([]string, len(typedArgs))
+		for k, st := range typedArgs {
+			args[k] = st.text
 		}
 		base := stripWinExecExt(strings.ToLower(path.Base(strings.ReplaceAll(args[i], `\`, "/"))))
 		if base == "cd" || base == "pushd" || base == "popd" {
@@ -888,16 +877,35 @@ func extractDelegatedNPMScripts(cmd string, scripts map[string]any, depth int, w
 		add(base, scriptName, extra)
 	}
 
-	for _, tok := range tokens {
-		if tok == "&&" || tok == "||" || tok == ";" || tok == "|" || tok == "&" {
+	for _, st := range tokens {
+		if !st.quoted && st.isOp && isShellCommandSeparator(st.text) {
 			processCmd(cur)
 			cur = cur[:0]
 			continue
 		}
-		cur = append(cur, tok)
+		cur = append(cur, st)
 	}
 	processCmd(cur)
 	return out, shells, nodeOpts, hasDynamic
+}
+
+func stripShellRedirectionTokens(args []shellToken) []shellToken {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]shellToken, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if !args[i].quoted && args[i].isOp {
+			if isRedir, takesTarget, _ := classifyShellRedir(args[i].text); isRedir {
+				if takesTarget && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+		}
+		out = append(out, args[i])
+	}
+	return out
 }
 
 func isKnownPackageManagerBuiltin(manager, sub string) bool {
@@ -920,6 +928,28 @@ func isKnownPackageManagerBuiltin(manager, sub string) bool {
 	return false
 }
 
+// quoteShellArg wraps an argument so splitShellTypedTokens preserves it as a single
+// literal token (never splitting on separators, redirections, subshells, or control words).
+func quoteShellArg(arg string, windowsSep, quoteControlWord bool) string {
+	if windowsSep {
+		if arg == "" || strings.ContainsAny(arg, " \t\n\r'\";&|<>()$`{}!#") || (quoteControlWord && isShellControlWord(arg)) {
+			if !strings.ContainsRune(arg, '"') {
+				return `"` + arg + `"`
+			}
+			if !strings.ContainsRune(arg, '\'') {
+				return "'" + arg + "'"
+			}
+			// Contains both `'` and `"`: close `"`, emit single-quoted `"`, reopen `"`.
+			return `"` + strings.ReplaceAll(arg, `"`, `"'`+`"`+`'"`) + `"`
+		}
+		return arg
+	}
+	if arg == "" || strings.ContainsAny(arg, " \t\n\r'\"\\;&|<>()$`{}!#") || (quoteControlWord && isShellControlWord(arg)) {
+		return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+	}
+	return arg
+}
+
 // extractDelegatedNPMScriptsFromArgs invokes extractDelegatedNPMScripts on an argv slice
 // (such as VS Code tasks or devcontainer exec-form arrays). When execForm is false (e.g.
 // a VS Code shell task with `command: "bun run build", args: []`), args[0] is parsed using
@@ -933,27 +963,11 @@ func extractDelegatedNPMScriptsFromArgs(args []string, scripts map[string]any, e
 		if i > 0 {
 			b.WriteByte(' ')
 		}
-		if i == 0 && !execForm && strings.ContainsAny(a, " \t\n\r;&|") {
+		if i == 0 && !execForm && strings.ContainsAny(a, " \t\n\r;&|<>()$`") {
 			b.WriteString(a)
 			continue
 		}
-		if windowsSep {
-			if strings.ContainsAny(a, " \t\n\r;&|\"") {
-				b.WriteByte('"')
-				b.WriteString(a)
-				b.WriteByte('"')
-			} else {
-				b.WriteString(a)
-			}
-			continue
-		}
-		if a == "" || strings.ContainsAny(a, " \t\n\r'\"\\;&|") {
-			b.WriteByte('\'')
-			b.WriteString(strings.ReplaceAll(a, "'", `'\''`))
-			b.WriteByte('\'')
-		} else {
-			b.WriteString(a)
-		}
+		b.WriteString(quoteShellArg(a, windowsSep, execForm))
 	}
 	return extractDelegatedNPMScripts(b.String(), scripts, 0, windowsSep)
 }
@@ -1058,6 +1072,267 @@ func isSuspiciousCommand(cmd string) bool {
 	for _, tok := range suspiciousScriptTokens {
 		if strings.Contains(lower, tok) {
 			return true
+		}
+	}
+	if hasSuspiciousShellTokens(splitShellTypedTokens(cmd, false)) {
+		return true
+	}
+	if strings.ContainsRune(cmd, '\\') && hasSuspiciousShellTokens(splitShellTypedTokens(cmd, true)) {
+		return true
+	}
+	return false
+}
+
+func isSuspiciousEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	switch strings.ToLower(tok[:eq]) {
+	case "node_options", "ld_preload", "ld_library_path",
+		"dyld_insert_libraries", "dyld_library_path",
+		"bash_env", "pythonstartup", "git_ssh_command",
+		"npm_config_onload_script", "npm_config_script_shell",
+		"rustc_wrapper", "cargo_build_rustc_wrapper":
+		return true
+	}
+	return false
+}
+
+func isPythonInterpreterBase(base string) bool {
+	if base == "python" || base == "python3" || base == "python2" || base == "py" {
+		return true
+	}
+	if strings.HasPrefix(base, "python") && len(base) > len("python") {
+		c := base[len("python")]
+		return c >= '0' && c <= '9'
+	}
+	return false
+}
+
+func isNodeEvalFlag(tok string) bool {
+	lf := strings.ToLower(tok)
+	return lf == "-e" || lf == "--eval" || lf == "-p" || lf == "--print" ||
+		lf == "-pe" || lf == "-ep" ||
+		strings.HasPrefix(lf, "--eval=") || strings.HasPrefix(lf, "--print=")
+}
+
+func isPythonEvalFlag(tok string) bool {
+	if tok == "-c" || (len(tok) > 2 && tok[0] == '-' && tok[1] == 'c') {
+		return true
+	}
+	if len(tok) >= 2 && tok[0] == '-' && tok[1] != '-' {
+		for i := 1; i < len(tok); i++ {
+			ch := tok[i]
+			if ch == 'c' {
+				return true
+			}
+			// -m, -W, and -X consume the remainder of the option token as their value,
+			// so a 'c' inside e.g. -mcoverage or -Wonce is never Python's -c eval flag.
+			if ch == 'm' || ch == 'W' || ch == 'X' {
+				return false
+			}
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func isPythonModuleFlag(tok string) bool {
+	if tok == "-m" || (len(tok) > 2 && tok[0] == '-' && tok[1] == 'm') {
+		return true
+	}
+	if len(tok) >= 2 && tok[0] == '-' && tok[1] != '-' {
+		for i := 1; i < len(tok); i++ {
+			ch := tok[i]
+			if ch == 'm' {
+				return true
+			}
+			if ch == 'c' || ch == 'W' || ch == 'X' {
+				return false
+			}
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func isPerlOrRubyEvalFlag(tok string) bool {
+	lf := strings.ToLower(tok)
+	if lf == "-e" || lf == "--eval" || strings.HasPrefix(lf, "--eval=") {
+		return true
+	}
+	if len(tok) > 2 && tok[0] == '-' && (tok[1] == 'e' || tok[1] == 'E') {
+		return true
+	}
+	// Combined short flags like -pe, -ne, -pE, -nE.
+	if len(tok) >= 2 && tok[0] == '-' && tok[1] != '-' {
+		hasE := false
+		for i := 1; i < len(tok); i++ {
+			ch := tok[i]
+			if ch == 'e' || ch == 'E' {
+				hasE = true
+				continue
+			}
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				return false
+			}
+		}
+		return hasE
+	}
+	return false
+}
+
+func isShellControlWord(tok string) bool {
+	switch tok {
+	case "{", "}", "!", "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "coproc":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasSuspiciousShellTokens(tokens []shellToken) bool {
+	atCmdStart := true
+	afterPipe := false
+	curExec := ""
+	curWrapper := ""
+	seenPositional := false
+	expectRedirTarget := false
+	skipNextFlagArg := false
+
+	for _, st := range tokens {
+		tok := st.text
+		if !st.quoted && st.isOp && isShellCommandSeparator(tok) {
+			afterPipe = tok == "|"
+			atCmdStart = true
+			curExec = ""
+			curWrapper = ""
+			seenPositional = false
+			expectRedirTarget = false
+			skipNextFlagArg = false
+			continue
+		}
+		if expectRedirTarget {
+			expectRedirTarget = false
+			continue
+		}
+		if !st.quoted && st.isOp {
+			if isRedir, takesTarget, _ := classifyShellRedir(tok); isRedir {
+				expectRedirTarget = takesTarget
+				continue
+			}
+		}
+		if skipNextFlagArg {
+			skipNextFlagArg = false
+			continue
+		}
+
+		if atCmdStart {
+			if !st.quoted && isShellControlWord(tok) {
+				continue
+			}
+			if !st.isOp && strings.Contains(tok, "=") && !strings.HasPrefix(tok, ".") && !strings.HasPrefix(tok, "/") && !strings.HasPrefix(tok, "$") && !strings.HasPrefix(tok, "-") {
+				if isSuspiciousEnvAssignment(tok) {
+					return true
+				}
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				if curWrapper == "env" && (tok == "-u" || tok == "-C" || tok == "-S" || tok == "--unset" || tok == "--chdir") {
+					skipNextFlagArg = true
+				} else if (curWrapper == "exec" && tok == "-a") || (curWrapper == "nice" && tok == "-n") {
+					skipNextFlagArg = true
+				}
+				continue
+			}
+			rawBase := strings.ToLower(path.Base(strings.ReplaceAll(tok, `\`, "/")))
+			if rawBase == "cmd.exe" {
+				return true
+			}
+			base := stripWinExecExt(rawBase)
+			if base == "env" || base == "cross-env" || base == "export" || base == "exec" || base == "command" || base == "nohup" || base == "nice" || base == "time" || base == "builtin" || base == "sudo" {
+				curWrapper = base
+				continue
+			}
+			if afterPipe && isShellCommandToken(base) {
+				return true
+			}
+			atCmdStart = false
+			afterPipe = false
+			curWrapper = ""
+			curExec = base
+			seenPositional = false
+			continue
+		}
+
+		if seenPositional {
+			continue
+		}
+		lf := strings.ToLower(tok)
+		if isShellCommandToken(curExec) {
+			if isInlineShellFlag(tok) || (curExec == "cmd" && lf == "/k") {
+				return true
+			}
+			if curExec == "cmd" && strings.HasPrefix(tok, "/") {
+				continue
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") {
+				seenPositional = true
+			}
+			continue
+		}
+
+		switch {
+		case curExec == "node" || curExec == "nodejs":
+			if isNodeEvalFlag(tok) {
+				return true
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") {
+				seenPositional = true
+			} else if tok == "-r" || tok == "--require" || tok == "--import" || tok == "--loader" || tok == "--experimental-loader" || tok == "--env-file" {
+				skipNextFlagArg = true
+			}
+		case curExec == "bun":
+			if isNodeEvalFlag(tok) || lf == "eval" {
+				return true
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") {
+				seenPositional = true
+			} else if tok == "-r" || tok == "--preload" || tok == "--cwd" || tok == "--env-file" {
+				skipNextFlagArg = true
+			}
+		case curExec == "deno":
+			if lf == "eval" || lf == "-e" || lf == "--eval" || strings.HasPrefix(lf, "--eval=") {
+				return true
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") {
+				seenPositional = true
+			}
+		case isPythonInterpreterBase(curExec):
+			if isPythonEvalFlag(tok) {
+				return true
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") || isPythonModuleFlag(tok) {
+				seenPositional = true
+			} else if tok == "-W" || tok == "-X" {
+				skipNextFlagArg = true
+			}
+		case curExec == "perl" || curExec == "ruby":
+			if isPerlOrRubyEvalFlag(tok) {
+				return true
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") {
+				seenPositional = true
+			} else if tok == "-I" || tok == "-r" || tok == "-C" || tok == "-M" || tok == "-m" {
+				skipNextFlagArg = true
+			}
+		default:
+			seenPositional = true
 		}
 	}
 	return false

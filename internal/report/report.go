@@ -4,12 +4,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
+	"os"
+	"path"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/alboumKW/vetlo/internal/finding"
+	"github.com/alboumKW/vetlo/internal/lockfile"
 )
 
 type CheckStatus struct {
@@ -43,11 +47,15 @@ type Summary struct {
 }
 
 func NewSummary(base Summary, allFindings, displayed []finding.Finding) Summary {
-	finding.Sort(allFindings)
-	finding.Sort(displayed)
-	counts := finding.CountBySeverity(allFindings)
-	base.TotalFindings = len(allFindings)
-	base.HiddenFindings = len(allFindings) - len(displayed)
+	allCopy := make([]finding.Finding, len(allFindings))
+	copy(allCopy, allFindings)
+	displayedCopy := make([]finding.Finding, len(displayed))
+	copy(displayedCopy, displayed)
+	finding.Sort(allCopy)
+	finding.Sort(displayedCopy)
+	counts := finding.CountBySeverity(allCopy)
+	base.TotalFindings = len(allCopy)
+	base.HiddenFindings = len(allCopy) - len(displayedCopy)
 	if base.HiddenFindings < 0 {
 		base.HiddenFindings = 0
 	}
@@ -58,41 +66,160 @@ func NewSummary(base Summary, allFindings, displayed []finding.Finding) Summary 
 		"low":      counts[finding.SeverityLow],
 		"info":     counts[finding.SeverityInfo],
 	}
-	if displayed == nil {
-		displayed = []finding.Finding{}
+	base.Findings = displayedCopy
+	if base.DurationS == "" {
+		base.DurationS = formatDuration(base.Duration)
 	}
-	base.Findings = displayed
-	base.DurationS = formatDuration(base.Duration)
 	if len(base.Checks) == 0 {
-		base.Checks = buildCheckCoverage(base, allFindings)
+		base.Checks = BuildCheckCoverage(base, allCopy)
 	}
 	return base
 }
 
-func buildCheckCoverage(sum Summary, allFindings []finding.Finding) map[string]CheckStatus {
-	var hasAgeUnverified, hasOSVFailed bool
-	for _, f := range allFindings {
-		if f.RuleID != "VLT015" {
-			continue
-		}
-		lt := strings.ToLower(f.Title)
-		if strings.Contains(lt, "osv") {
-			hasOSVFailed = true
-		} else {
-			hasAgeUnverified = true
+func isCooldownDisabled(minAge string) bool {
+	switch strings.ToLower(strings.TrimSpace(minAge)) {
+	case "disabled", "0", "0s", "0m", "0h", "0d", "0w":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeCoveragePath(p string) string {
+	return normalizeCoveragePathWithSep(p, os.PathSeparator)
+}
+
+func normalizeCoveragePathWithSep(p string, sep byte) string {
+	norm := p
+	if sep == '\\' {
+		norm = strings.ReplaceAll(norm, "\\", "/")
+	}
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	return norm
+}
+
+func isSupportedLockfilePath(p string) bool {
+	norm := normalizeCoveragePath(p)
+	if norm == "" {
+		return false
+	}
+	return lockfile.IsSupportedLockfile(path.Base(norm))
+}
+
+func isUnsupportedLockfilePath(p string) bool {
+	norm := normalizeCoveragePath(p)
+	if norm == "" {
+		return false
+	}
+	return lockfile.IsUnsupportedLockfile(path.Base(norm))
+}
+
+func isHeadLockfileParseFailure(lowerTitle string) bool {
+	if strings.Contains(lowerTitle, "baseline") || strings.Contains(lowerTitle, "base lockfile") {
+		return false
+	}
+	return strings.Contains(lowerTitle, "could not be parsed") || strings.Contains(lowerTitle, "parsed 0 packages")
+}
+
+// BuildCheckCoverage computes per-check coverage status from summary metadata and
+// UNFILTERED raw findings so policy allowlists cannot hide degraded coverage.
+func BuildCheckCoverage(sum Summary, rawFindings []finding.Finding) map[string]CheckStatus {
+	var (
+		hasAgeUnverified bool
+		hasOSVFailed     bool
+		failedLockAll    = map[string]bool{}
+		failedLockParse  = map[string]bool{}
+		failedStatic     = map[string]bool{}
+	)
+	for i, f := range rawFindings {
+		covCheck := strings.ToLower(strings.TrimSpace(f.CoverageCheck))
+		switch strings.ToUpper(strings.TrimSpace(f.RuleID)) {
+		case "VLT015":
+			switch covCheck {
+			case "osv":
+				hasOSVFailed = true
+			case "cooldown":
+				hasAgeUnverified = true
+			default:
+				fp := strings.ToLower(strings.TrimSpace(f.Fingerprint))
+				switch {
+				case fp == "vlt015:osv" || strings.HasPrefix(fp, "vlt015:osv:"):
+					hasOSVFailed = true
+				case fp == "vlt015:age" || strings.HasPrefix(fp, "vlt015:age:"):
+					hasAgeUnverified = true
+				default:
+					lt := strings.ToLower(strings.TrimSpace(f.Title))
+					if strings.HasPrefix(lt, "osv ") {
+						hasOSVFailed = true
+					} else {
+						hasAgeUnverified = true
+					}
+				}
+			}
+		case "VLT014":
+			lt := strings.ToLower(strings.TrimSpace(f.Title))
+			if strings.Contains(lt, "unsupported lockfile") {
+				continue
+			}
+			key := normalizeCoveragePath(f.File)
+			if key == "" {
+				key = fmt.Sprintf("#%d", i)
+			}
+			switch covCheck {
+			case "lockfiles":
+				failedLockAll[key] = true
+				if isHeadLockfileParseFailure(lt) {
+					failedLockParse[key] = true
+				}
+			case "static":
+				failedStatic[key] = true
+			case "cooldown":
+				hasAgeUnverified = true
+			case "osv":
+				hasOSVFailed = true
+			default:
+				if isSupportedLockfilePath(f.File) || isUnsupportedLockfilePath(f.File) {
+					failedLockAll[key] = true
+					if isHeadLockfileParseFailure(lt) {
+						failedLockParse[key] = true
+					}
+				} else {
+					failedStatic[key] = true
+				}
+			}
 		}
 	}
 
 	staticStatus := CheckStatus{Status: "ran"}
+	var staticReasons []string
 	if len(sum.SkippedDirs) > 0 {
+		staticReasons = append(staticReasons, fmt.Sprintf("skipped %d dependency/cache dir(s) via --skip-installed-deps", len(sum.SkippedDirs)))
+	}
+	if len(failedStatic) > 0 {
+		staticReasons = append(staticReasons, fmt.Sprintf("%d file(s) or path(s) could not be parsed or inspected safely", len(failedStatic)))
+	}
+	if len(staticReasons) > 0 {
 		staticStatus = CheckStatus{
 			Status: "partial",
-			Reason: fmt.Sprintf("skipped %d dependency/cache dir(s) via --skip-installed-deps", len(sum.SkippedDirs)),
+			Reason: strings.Join(staticReasons, "; "),
 		}
 	}
 
 	lockStatus := CheckStatus{Status: "ran"}
-	if len(sum.UnsupportedLockfiles) > 0 {
+	cleanLockfiles := sum.Lockfiles - len(failedLockParse)
+	if len(failedLockAll) > 0 {
+		reason := fmt.Sprintf("%d lockfile(s) failed to parse or could not be inspected safely", len(failedLockAll))
+		if len(sum.UnsupportedLockfiles) > 0 {
+			reason += fmt.Sprintf("; unsupported lockfile(s) not checked: %s", strings.Join(sum.UnsupportedLockfiles, ", "))
+		}
+		if cleanLockfiles > 0 || sum.Packages > 0 {
+			lockStatus = CheckStatus{Status: "partial", Reason: reason}
+		} else {
+			lockStatus = CheckStatus{Status: "failed", Reason: reason}
+		}
+	} else if len(sum.UnsupportedLockfiles) > 0 {
 		if sum.Lockfiles == 0 {
 			lockStatus = CheckStatus{
 				Status: "skipped",
@@ -110,7 +237,7 @@ func buildCheckCoverage(sum Summary, allFindings []finding.Finding) map[string]C
 	switch {
 	case sum.Offline:
 		cooldownStatus = CheckStatus{Status: "skipped", Reason: "offline mode (--offline)"}
-	case sum.MinAge == "0" || sum.MinAge == "0s":
+	case isCooldownDisabled(sum.MinAge):
 		cooldownStatus = CheckStatus{Status: "skipped", Reason: "disabled (--min-age 0)"}
 	case hasAgeUnverified:
 		cooldownStatus = CheckStatus{Status: "partial", Reason: "some package release ages could not be verified online"}
@@ -150,11 +277,67 @@ func (e *errWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func orderedCheckNames(checks map[string]CheckStatus) []string {
+	preferred := []string{"static", "lockfiles", "cooldown", "osv"}
+	seen := make(map[string]bool, len(checks))
+	out := make([]string, 0, len(checks))
+	for _, name := range preferred {
+		if _, ok := checks[name]; ok {
+			out = append(out, name)
+			seen[name] = true
+		}
+	}
+	var extra []string
+	for name := range checks {
+		if !seen[name] {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	return append(out, extra...)
+}
+
+func isCheckSkipAlreadyNoted(sum Summary, name string) bool {
+	switch name {
+	case "cooldown":
+		return sum.Offline || isCooldownDisabled(sum.MinAge)
+	case "osv":
+		return sum.Offline || sum.SkipOSV
+	case "lockfiles":
+		return len(sum.UnsupportedLockfiles) > 0
+	default:
+		return false
+	}
+}
+
+func undisclosedIncompleteChecks(sum Summary) []string {
+	var out []string
+	for _, name := range orderedCheckNames(sum.Checks) {
+		st := sum.Checks[name]
+		switch st.Status {
+		case "failed", "partial":
+			out = append(out, fmt.Sprintf("%s=%s", name, st.Status))
+		case "skipped":
+			if name == "cooldown" && (sum.Offline || isCooldownDisabled(sum.MinAge)) {
+				continue
+			}
+			if name == "osv" && (sum.Offline || sum.SkipOSV) {
+				continue
+			}
+			out = append(out, fmt.Sprintf("%s=%s", name, st.Status))
+		}
+	}
+	return out
+}
+
 func RenderText(w io.Writer, sum Summary, useColor bool) error {
 	ew := &errWriter{w: w}
 	w = ew
 	c := palette(useColor)
 	finding.Sort(sum.Findings)
+	if len(sum.Checks) == 0 {
+		sum.Checks = BuildCheckCoverage(sum, sum.Findings)
+	}
 
 	modeLine := fmt.Sprintf("vetlo %s (%s)", sanitizeTerminal(sum.Mode), sanitizeTerminal(sum.Target))
 	if sum.Offline {
@@ -162,9 +345,16 @@ func RenderText(w io.Writer, sum Summary, useColor bool) error {
 	} else if sum.SkipOSV {
 		modeLine += " [skip-osv]"
 	}
+	dur := sum.DurationS
+	if dur == "" {
+		dur = formatDuration(sum.Duration)
+	}
 	fmt.Fprintf(w, "%s%s%s\n", c.bold, modeLine, c.reset)
 	fmt.Fprintf(w, "%sScanned %d file(s), %d lockfile(s), %d package(s) in %s (min-age: %s)%s\n",
-		c.dim, sum.Files, sum.Lockfiles, sum.Packages, formatDuration(sum.Duration), sanitizeTerminal(sum.MinAge), c.reset)
+		c.dim, sum.Files, sum.Lockfiles, sum.Packages, sanitizeTerminal(dur), sanitizeTerminal(sum.MinAge), c.reset)
+	if !sum.Offline && isCooldownDisabled(sum.MinAge) {
+		fmt.Fprintf(w, "%sNote: package release cooldown check disabled (--min-age 0)%s\n", c.yellow, c.reset)
+	}
 	if !sum.Offline && sum.SkipOSV {
 		fmt.Fprintf(w, "%sNote: OSV malware and vulnerability checks skipped (--skip-osv)%s\n", c.yellow, c.reset)
 	}
@@ -179,6 +369,26 @@ func RenderText(w io.Writer, sum Summary, useColor bool) error {
 	if sum.PrivatePackagesSkipped > 0 {
 		fmt.Fprintf(w, "%sNote: skipped %d private package(s) before public registry/OSV lookups%s\n",
 			c.dim, sum.PrivatePackagesSkipped, c.reset)
+	}
+	for _, name := range orderedCheckNames(sum.Checks) {
+		st := sum.Checks[name]
+		if st.Status == "" || st.Status == "ran" {
+			continue
+		}
+		if st.Status == "skipped" && isCheckSkipAlreadyNoted(sum, name) {
+			continue
+		}
+		noteColor := c.yellow
+		if st.Status == "failed" {
+			noteColor = c.red
+		}
+		if st.Reason != "" {
+			fmt.Fprintf(w, "%sNote: coverage %s=%s (%s)%s\n",
+				noteColor, sanitizeTerminal(name), sanitizeTerminal(st.Status), sanitizeTerminal(st.Reason), c.reset)
+		} else {
+			fmt.Fprintf(w, "%sNote: coverage %s=%s%s\n",
+				noteColor, sanitizeTerminal(name), sanitizeTerminal(st.Status), c.reset)
+		}
 	}
 	fmt.Fprintln(w)
 
@@ -211,10 +421,22 @@ func RenderText(w io.Writer, sum Summary, useColor bool) error {
 	extra := buildExtraNotes(sum)
 	if sum.TotalFindings == 0 && sum.Passed {
 		msg := "0 findings detected"
+		var caveats []string
 		if sum.Offline {
-			msg += " (offline: registry cooldown and OSV checks skipped)"
-		} else if sum.SkipOSV {
-			msg += " (OSV checks skipped)"
+			caveats = append(caveats, "offline: registry cooldown and OSV checks skipped")
+		} else {
+			if isCooldownDisabled(sum.MinAge) {
+				caveats = append(caveats, "registry cooldown disabled (--min-age 0)")
+			}
+			if sum.SkipOSV {
+				caveats = append(caveats, "OSV checks skipped")
+			}
+		}
+		if incomplete := undisclosedIncompleteChecks(sum); len(incomplete) > 0 {
+			caveats = append(caveats, "incomplete coverage: "+sanitizeTerminal(strings.Join(incomplete, ", ")))
+		}
+		if len(caveats) > 0 {
+			msg += " (" + strings.Join(caveats, "; ") + ")"
 		}
 		if extra != "" {
 			msg += " (" + extra + ")"
@@ -230,6 +452,9 @@ func RenderText(w io.Writer, sum Summary, useColor bool) error {
 		sum.Counts["medium"],
 		sum.Counts["low"],
 	)
+	if sum.Counts["info"] > 0 {
+		line += fmt.Sprintf(", %d info", sum.Counts["info"])
+	}
 	if extra != "" {
 		line += " (" + extra + ")"
 	}
@@ -260,12 +485,14 @@ func buildExtraNotes(sum Summary) string {
 
 func RenderJSON(w io.Writer, sum Summary) error {
 	finding.Sort(sum.Findings)
-	sum.DurationS = formatDuration(sum.Duration)
 	if sum.Counts == nil {
 		sum = NewSummary(sum, sum.Findings, sum.Findings)
 	}
+	if sum.DurationS == "" {
+		sum.DurationS = formatDuration(sum.Duration)
+	}
 	if len(sum.Checks) == 0 {
-		sum.Checks = buildCheckCoverage(sum, sum.Findings)
+		sum.Checks = BuildCheckCoverage(sum, sum.Findings)
 	}
 	if sum.Findings == nil {
 		sum.Findings = []finding.Finding{}
@@ -284,46 +511,80 @@ func RenderMarkdown(w io.Writer, sum Summary) error {
 		status = "FAIL"
 	}
 	if len(sum.Checks) == 0 {
-		sum.Checks = buildCheckCoverage(sum, sum.Findings)
+		sum.Checks = BuildCheckCoverage(sum, sum.Findings)
+	}
+	dur := sum.DurationS
+	if dur == "" {
+		dur = formatDuration(sum.Duration)
 	}
 	fmt.Fprintf(w, "## vetlo supply-chain check: %s\n\n", status)
-	fmt.Fprintf(w, "Scanned **%d** file(s), **%d** lockfile(s), and **%d** package(s) in `%s` (cooldown: `%s`).\n\n",
-		sum.Files, sum.Lockfiles, sum.Packages, formatDuration(sum.Duration), escapeMarkdown(sum.MinAge))
-	fmt.Fprintf(w, "Coverage: `static=%s`, `lockfiles=%s`, `cooldown=%s`, `osv=%s`.\n\n",
-		escapeMarkdown(sum.Checks["static"].Status),
-		escapeMarkdown(sum.Checks["lockfiles"].Status),
-		escapeMarkdown(sum.Checks["cooldown"].Status),
-		escapeMarkdown(sum.Checks["osv"].Status))
+	fmt.Fprintf(w, "Scanned **%d** file(s), **%d** lockfile(s), and **%d** package(s) in %s (cooldown: %s).\n\n",
+		sum.Files, sum.Lockfiles, sum.Packages, markdownCodeSpan(dur, false), markdownCodeSpan(sum.MinAge, false))
+	fmt.Fprintf(w, "Coverage: %s, %s, %s, %s.\n\n",
+		markdownCodeSpan("static="+sum.Checks["static"].Status, false),
+		markdownCodeSpan("lockfiles="+sum.Checks["lockfiles"].Status, false),
+		markdownCodeSpan("cooldown="+sum.Checks["cooldown"].Status, false),
+		markdownCodeSpan("osv="+sum.Checks["osv"].Status, false))
 
+	if !sum.Offline && isCooldownDisabled(sum.MinAge) {
+		fmt.Fprint(w, "> Note: package release cooldown check disabled (`--min-age 0`).\n\n")
+	}
 	if !sum.Offline && sum.SkipOSV {
 		fmt.Fprint(w, "> Note: OSV malware and vulnerability checks skipped (`--skip-osv`).\n\n")
 	}
 	if len(sum.UnsupportedLockfiles) > 0 {
-		fmt.Fprintf(w, "> Note: unsupported lockfile(s) not checked: `%s`\n\n", escapeMarkdown(strings.Join(sum.UnsupportedLockfiles, ", ")))
+		fmt.Fprintf(w, "> Note: unsupported lockfile(s) not checked: %s\n\n", markdownCodeSpan(strings.Join(sum.UnsupportedLockfiles, ", "), false))
 	}
 	if len(sum.SkippedDirs) > 0 {
-		fmt.Fprintf(w, "> Note: skipped dependency/cache dir(s): `%s`\n\n", escapeMarkdown(formatDirList(sum.SkippedDirs, 5)))
+		fmt.Fprintf(w, "> Note: skipped dependency/cache dir(s): %s\n\n", markdownCodeSpan(formatDirList(sum.SkippedDirs, 5), false))
 	}
 	if sum.PrivatePackagesSkipped > 0 {
 		fmt.Fprintf(w, "> Note: skipped **%d** private package(s) before public registry/OSV lookups.\n\n", sum.PrivatePackagesSkipped)
+	}
+	for _, name := range orderedCheckNames(sum.Checks) {
+		st := sum.Checks[name]
+		if st.Status != "failed" && st.Status != "partial" {
+			continue
+		}
+		if st.Reason != "" {
+			fmt.Fprintf(w, "> Note: coverage %s (%s).\n\n", markdownCodeSpan(name+"="+st.Status, false), escapeMarkdown(st.Reason))
+		} else {
+			fmt.Fprintf(w, "> Note: coverage %s.\n\n", markdownCodeSpan(name+"="+st.Status, false))
+		}
 	}
 	if extra := buildExtraNotes(sum); extra != "" {
 		fmt.Fprintf(w, "> %s\n\n", escapeMarkdown(extra))
 	}
 
 	if sum.TotalFindings == 0 && sum.Passed {
+		var caveats []string
 		if sum.Offline {
-			fmt.Fprintln(w, "0 findings detected (offline mode: registry cooldown and OSV checks skipped).")
-		} else if sum.SkipOSV {
-			fmt.Fprintln(w, "0 findings detected (OSV checks skipped).")
+			caveats = append(caveats, "offline mode: registry cooldown and OSV checks skipped")
+		} else {
+			if isCooldownDisabled(sum.MinAge) {
+				caveats = append(caveats, "registry cooldown disabled (`--min-age 0`)")
+			}
+			if sum.SkipOSV {
+				caveats = append(caveats, "OSV checks skipped")
+			}
+		}
+		if incomplete := undisclosedIncompleteChecks(sum); len(incomplete) > 0 {
+			caveats = append(caveats, "incomplete coverage: "+escapeMarkdown(strings.Join(incomplete, ", ")))
+		}
+		if len(caveats) > 0 {
+			fmt.Fprintf(w, "0 findings detected (%s).\n", strings.Join(caveats, "; "))
 		} else {
 			fmt.Fprintln(w, "0 findings detected.")
 		}
 		return ew.err
 	}
 
-	fmt.Fprintf(w, "**Summary:** %d total finding(s) (%d critical, %d high, %d medium, %d low).\n\n",
-		sum.TotalFindings, sum.Counts["critical"], sum.Counts["high"], sum.Counts["medium"], sum.Counts["low"])
+	infoPart := ""
+	if sum.Counts["info"] > 0 {
+		infoPart = fmt.Sprintf(", %d info", sum.Counts["info"])
+	}
+	fmt.Fprintf(w, "**Summary:** %d total finding(s) (%d critical, %d high, %d medium, %d low%s).\n\n",
+		sum.TotalFindings, sum.Counts["critical"], sum.Counts["high"], sum.Counts["medium"], sum.Counts["low"], infoPart)
 
 	if len(sum.Findings) == 0 {
 		fmt.Fprintln(w, "All findings are hidden by `--min-severity`.")
@@ -344,38 +605,189 @@ func RenderMarkdown(w io.Writer, sum Summary) error {
 		if f.Detail != "" {
 			desc += "<br>" + escapeMarkdown(f.Detail)
 		}
-		fmt.Fprintf(w, "| **%s** | `%s` | `%s` | %s |\n",
-			strings.ToUpper(string(f.Severity)), escapeMarkdown(f.RuleID), escapeMarkdown(loc), desc)
+		if helpURL := safeHelpURL(f.HelpURL); helpURL != "" {
+			desc += fmt.Sprintf("<br>[%s](%s)", escapeMarkdown(helpURL), helpURL)
+		}
+		fmt.Fprintf(w, "| **%s** | %s | %s | %s |\n",
+			escapeMarkdown(strings.ToUpper(string(f.Severity))),
+			markdownCodeSpan(f.RuleID, true),
+			markdownCodeSpan(loc, true),
+			desc)
 	}
 	return ew.err
 }
 
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func sarifRelativeTargetPrefixWithSep(sum Summary, sep byte) string {
+	if sum.Mode != "check" || sum.Target == "" {
+		return ""
+	}
+	raw := sum.Target
+	if sep == '\\' {
+		if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") || hasWindowsDrivePrefix(raw) {
+			return ""
+		}
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	} else if strings.HasPrefix(raw, "/") {
+		return ""
+	}
+	clean := path.Clean(raw)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || (sep == '\\' && hasWindowsDrivePrefix(clean)) {
+		return ""
+	}
+	return clean
+}
+
+func sarifArtifactURIWithSep(sum Summary, file string, sep byte) string {
+	if file == "" {
+		return "."
+	}
+	slash := file
+	if sep == '\\' {
+		slash = strings.ReplaceAll(slash, "\\", "/")
+	}
+	for strings.HasPrefix(slash, "./") {
+		slash = strings.TrimPrefix(slash, "./")
+	}
+	if slash == "" || slash == "." {
+		return "."
+	}
+	if prefix := sarifRelativeTargetPrefixWithSep(sum, sep); prefix != "" {
+		if !strings.HasPrefix(slash, "/") && !(sep == '\\' && hasWindowsDrivePrefix(slash)) {
+			slash = prefix + "/" + slash
+		}
+	}
+	return (&url.URL{Path: slash}).String()
+}
+
+func sarifArtifactURIForSummary(sum Summary, file string) string {
+	return sarifArtifactURIWithSep(sum, file, os.PathSeparator)
+}
+
+func sarifArtifactURI(file string) string {
+	return sarifArtifactURIForSummary(Summary{}, file)
+}
+
+func sarifSeverityScore(s finding.Severity) string {
+	switch s {
+	case finding.SeverityCritical:
+		return "9.5"
+	case finding.SeverityHigh:
+		return "8.0"
+	case finding.SeverityMedium:
+		return "5.5"
+	case finding.SeverityLow:
+		return "3.0"
+	case finding.SeverityInfo:
+		return "1.0"
+	default:
+		return "5.0"
+	}
+}
+
+type sarifRuleSpec struct {
+	sarifID string
+	baseID  string
+	desc    string
+	score   string
+}
+
+func resolveSARIFRuleSpec(f finding.Finding) sarifRuleSpec {
+	baseID := f.RuleID
+	meta, ok := finding.RuleCatalog[baseID]
+	if !ok {
+		return sarifRuleSpec{
+			sarifID: baseID,
+			baseID:  baseID,
+			desc:    baseID,
+			score:   sarifSeverityScore(f.Severity),
+		}
+	}
+	if f.Severity != "" && f.Severity != meta.DefaultSeverity {
+		return sarifRuleSpec{
+			sarifID: baseID + "/" + string(f.Severity),
+			baseID:  baseID,
+			desc:    fmt.Sprintf("%s (%s severity)", meta.Summary, f.Severity),
+			score:   sarifSeverityScore(f.Severity),
+		}
+	}
+	return sarifRuleSpec{
+		sarifID: baseID,
+		baseID:  baseID,
+		desc:    meta.Summary,
+		score:   meta.SecurityScore,
+	}
+}
+
+func safeHelpURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' ||
+			r == '<' || r == '>' || r == '"' || r == '\'' || r == '`' || r == '\\' || r == '(' || r == ')' || r == '|' {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Opaque != "" || u.User != nil {
+		return ""
+	}
+	return u.String()
+}
+
+func coverageNotificationDescription(name string) string {
+	switch name {
+	case "static":
+		return "Static repository scan coverage status"
+	case "lockfiles":
+		return "Lockfile parsing and inspection coverage status"
+	case "cooldown":
+		return "Package release-age cooldown check coverage status"
+	case "osv":
+		return "OSV malware and vulnerability verification coverage status"
+	case "private_packages":
+		return "Private packages excluded from public registry and OSV lookups"
+	default:
+		return "Check coverage status"
+	}
+}
+
 func RenderSARIF(w io.Writer, sum Summary) error {
 	finding.Sort(sum.Findings)
+	if sum.TotalFindings == 0 && len(sum.Findings) > 0 {
+		sum.TotalFindings = len(sum.Findings)
+	}
 
-	ruleIDs := map[string]bool{}
+	ruleSpecs := map[string]sarifRuleSpec{}
 	results := make([]map[string]any, 0, len(sum.Findings))
 
 	for _, f := range sum.Findings {
-		ruleIDs[f.RuleID] = true
+		spec := resolveSARIFRuleSpec(f)
+		ruleSpecs[spec.sarifID] = spec
 		msg := f.Title
 		if f.Detail != "" {
 			msg += ": " + f.Detail
 		}
 		res := map[string]any{
-			"ruleId": f.RuleID,
+			"ruleId": spec.sarifID,
 			"level":  sarifLevel(f.Severity),
 			"message": map[string]string{
 				"text": msg,
 			},
 		}
-		uri := f.File
-		if uri == "" {
-			uri = "."
-		}
 		loc := map[string]any{
 			"artifactLocation": map[string]string{
-				"uri": uri,
+				"uri": sarifArtifactURIForSummary(sum, f.File),
 			},
 		}
 		if f.Line > 0 {
@@ -386,71 +798,100 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 		res["locations"] = []map[string]any{
 			{"physicalLocation": loc},
 		}
+		resProps := map[string]any{
+			"vetlo_rule_id": spec.baseID,
+		}
+		if helpURL := safeHelpURL(f.HelpURL); helpURL != "" {
+			resProps["help_url"] = helpURL
+		}
+		res["properties"] = resProps
 		results = append(results, res)
 	}
 
-	sortedIDs := make([]string, 0, len(ruleIDs))
-	for id := range ruleIDs {
+	sortedIDs := make([]string, 0, len(ruleSpecs))
+	for id := range ruleSpecs {
 		sortedIDs = append(sortedIDs, id)
 	}
 	sort.Strings(sortedIDs)
 
 	rules := make([]map[string]any, 0, len(sortedIDs))
 	for _, id := range sortedIDs {
-		meta, ok := finding.RuleCatalog[id]
-		desc := id
-		score := "5.0"
-		if ok {
-			desc = meta.Summary
-			score = meta.SecurityScore
-		}
+		spec := ruleSpecs[id]
 		rules = append(rules, map[string]any{
-			"id": id,
+			"id": spec.sarifID,
 			"shortDescription": map[string]string{
-				"text": desc,
+				"text": spec.desc,
 			},
 			"helpUri": "https://github.com/alboumKW/vetlo#built-in-rules",
 			"properties": map[string]string{
-				"security-severity": score,
+				"security-severity": spec.score,
+				"vetlo_rule_id":     spec.baseID,
 			},
 		})
 	}
 
 	if len(sum.Checks) == 0 {
-		sum.Checks = buildCheckCoverage(sum, sum.Findings)
+		sum.Checks = BuildCheckCoverage(sum, sum.Findings)
 	}
 	var notifications []map[string]any
+	var notifDescriptors []map[string]any
 	for _, name := range []string{"static", "lockfiles", "cooldown", "osv"} {
 		st, ok := sum.Checks[name]
 		if !ok || st.Status == "ran" {
 			continue
 		}
-		level := "warning"
-		if st.Status == "failed" {
-			level = "error"
-		}
+		notifID := "vetlo.coverage." + name
 		msg := fmt.Sprintf("Check %q status: %s", name, st.Status)
 		if st.Reason != "" {
 			msg += " (" + st.Reason + ")"
 		}
+		// Keep level="warning" (never "error") with executionSuccessful=true so both
+		// SARIF 2.1.0 section 3.20.14 and GitHub Code Scanning accept the upload.
 		notifications = append(notifications, map[string]any{
 			"descriptor": map[string]string{
-				"id": "vetlo.coverage." + name,
+				"id": notifID,
 			},
-			"level": level,
+			"level": "warning",
 			"message": map[string]string{
 				"text": msg,
+			},
+			"properties": map[string]any{
+				"check":  name,
+				"status": st.Status,
+			},
+		})
+		notifDescriptors = append(notifDescriptors, map[string]any{
+			"id": notifID,
+			"shortDescription": map[string]string{
+				"text": coverageNotificationDescription(name),
+			},
+			"defaultConfiguration": map[string]string{
+				"level": "warning",
 			},
 		})
 	}
 	if sum.PrivatePackagesSkipped > 0 {
+		notifID := "vetlo.coverage.private_packages"
 		notifications = append(notifications, map[string]any{
 			"descriptor": map[string]string{
-				"id": "vetlo.coverage.private_packages",
+				"id": notifID,
 			},
 			"level": "note",
 			"message": map[string]string{
 				"text": fmt.Sprintf("Skipped %d private package(s) before public registry/OSV lookups", sum.PrivatePackagesSkipped),
+			},
+			"properties": map[string]any{
+				"check":  "private_packages",
+				"status": "skipped",
+			},
+		})
+		notifDescriptors = append(notifDescriptors, map[string]any{
+			"id": notifID,
+			"shortDescription": map[string]string{
+				"text": coverageNotificationDescription("private_packages"),
+			},
+			"defaultConfiguration": map[string]string{
+				"level": "note",
 			},
 		})
 	}
@@ -471,6 +912,9 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 		"files_scanned":            sum.Files,
 		"lockfiles_scanned":        sum.Lockfiles,
 		"packages_checked":         sum.Packages,
+		"total_findings":           sum.TotalFindings,
+		"hidden_findings":          sum.HiddenFindings,
+		"suppressed_findings":      sum.SuppressedFindings,
 		"checks":                   sum.Checks,
 		"private_packages_skipped": sum.PrivatePackagesSkipped,
 	}
@@ -481,18 +925,23 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 		runProps["skipped_dirs"] = sum.SkippedDirs
 	}
 
+	driver := map[string]any{
+		"name":           "vetlo",
+		"version":        sum.Version,
+		"informationUri": "https://github.com/alboumKW/vetlo",
+		"rules":          rules,
+	}
+	if len(notifDescriptors) > 0 {
+		driver["notifications"] = notifDescriptors
+	}
+
 	doc := map[string]any{
 		"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
 		"version": "2.1.0",
 		"runs": []map[string]any{
 			{
 				"tool": map[string]any{
-					"driver": map[string]any{
-						"name":           "vetlo",
-						"version":        sum.Version,
-						"informationUri": "https://github.com/alboumKW/vetlo",
-						"rules":          rules,
-					},
+					"driver": driver,
 				},
 				"invocations": []map[string]any{invocation},
 				"properties":  runProps,
@@ -517,8 +966,9 @@ func sarifLevel(s finding.Severity) string {
 	}
 }
 
-// sanitizeTerminal removes ANSI escape sequences and C0/C1 control characters
-// so untrusted repo strings cannot spoof or hijack terminal output.
+// sanitizeTerminal removes ANSI escape sequences, C0/C1 control characters,
+// Unicode format characters (Cf), and line/paragraph separators so untrusted
+// repo strings cannot spoof or hijack terminal output.
 func sanitizeTerminal(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -531,15 +981,24 @@ func sanitizeTerminal(s string) string {
 			b.WriteString(fmt.Sprintf("\\x%02x", r))
 			continue
 		}
+		if unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			if r <= 0xFFFF {
+				b.WriteString(fmt.Sprintf("\\u%04x", r))
+			} else {
+				b.WriteString(fmt.Sprintf("\\U%08x", r))
+			}
+			continue
+		}
 		b.WriteRune(r)
 	}
 	return b.String()
 }
 
-// escapeMarkdown neutralizes HTML tags, Markdown links/images, backticks, and table pipes.
+// escapeMarkdown neutralizes backslashes, HTML tags, Markdown links/images, backticks, and table pipes.
 func escapeMarkdown(s string) string {
 	s = sanitizeTerminal(s)
 	replacer := strings.NewReplacer(
+		`\`, `\\`,
 		"&", "&amp;",
 		"<", "&lt;",
 		">", "&gt;",
@@ -549,6 +1008,35 @@ func escapeMarkdown(s string) string {
 		"]", `\]`,
 	)
 	return replacer.Replace(s)
+}
+
+// markdownCodeSpan wraps s in a CommonMark code span using a backtick fence longer
+// than any backtick run in s, padding with spaces when required by CommonMark, and
+// escaping pipes only inside GFM table cells without mangling brackets or HTML entities.
+func markdownCodeSpan(s string, inTable bool) string {
+	s = sanitizeTerminal(s)
+	if inTable {
+		s = strings.ReplaceAll(s, "|", `\|`)
+	}
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	needsSpace := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		(len(s) > 0 && strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if needsSpace {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
 }
 
 func formatDuration(d time.Duration) string {

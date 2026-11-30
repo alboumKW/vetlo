@@ -1,6 +1,9 @@
 package finding
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSeverityParseSortAndThreshold(t *testing.T) {
 	sev, err := ParseSeverity("HIGH")
@@ -32,5 +35,20 @@ func TestSeverityParseSortAndThreshold(t *testing.T) {
 	}
 	if ExceedsThreshold(items, "") {
 		t.Errorf("expected ExceedsThreshold(none) == false")
+	}
+}
+
+func TestRuleCatalogSummaries(t *testing.T) {
+	vlt004 := RuleCatalog["VLT004"].Summary
+	if !strings.Contains(vlt004, "pnpm-workspace.yaml") || !strings.Contains(vlt004, ".gitmodules") {
+		t.Errorf("VLT004 summary should mention pnpm-workspace.yaml and .gitmodules, got %q", vlt004)
+	}
+	vlt011 := RuleCatalog["VLT011"].Summary
+	if !strings.Contains(vlt011, ".husky/") {
+		t.Errorf("VLT011 summary should mention .husky/, got %q", vlt011)
+	}
+	vlt013 := RuleCatalog["VLT013"].Summary
+	if !strings.Contains(vlt013, "deleted") {
+		t.Errorf("VLT013 summary should mention deleted, got %q", vlt013)
 	}
 }

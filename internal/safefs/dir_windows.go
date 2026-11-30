@@ -24,12 +24,35 @@ type Dir struct {
 	origPath  string
 }
 
+func windowsLongPath(abs string) string {
+	if strings.HasPrefix(abs, `\\?\`) || strings.HasPrefix(abs, `\\.\`) {
+		return abs
+	}
+	if len(abs) < 248 {
+		return abs
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + strings.TrimPrefix(abs, `\\`)
+	}
+	return `\\?\` + abs
+}
+
+func hasWindowsTrailingSpaceOrDot(name string) bool {
+	return strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".")
+}
+
 func openPinnedDirHandle(dir string, expected fs.FileInfo) (syscall.Handle, error) {
-	// Filesystem volume roots (e.g. C:\) cannot be renamed or deleted.
-	if filepath.Dir(filepath.Clean(dir)) == filepath.Clean(dir) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return syscall.InvalidHandle, err
+	}
+	abs = filepath.Clean(abs)
+	// Filesystem volume roots (e.g. C:\ or \\server\share) cannot be renamed or deleted.
+	if filepath.Dir(abs) == abs {
 		return syscall.InvalidHandle, nil
 	}
-	p, err := syscall.UTF16PtrFromString(dir)
+	winPath := windowsLongPath(abs)
+	p, err := syscall.UTF16PtrFromString(winPath)
 	if err != nil {
 		return syscall.InvalidHandle, err
 	}
@@ -58,8 +81,8 @@ func openPinnedDirHandle(dir string, expected fs.FileInfo) (syscall.Handle, erro
 		return syscall.InvalidHandle, fmt.Errorf("refusing symlink or non-directory %s", dir)
 	}
 	if expected != nil {
-		pinfo, err := os.Lstat(dir)
-		if err != nil || !os.SameFile(expected, pinfo) {
+		pinfo, err := os.Lstat(winPath)
+		if err != nil || pinfo.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 || !pinfo.IsDir() || !os.SameFile(expected, pinfo) {
 			_ = syscall.CloseHandle(h)
 			return syscall.InvalidHandle, fmt.Errorf("directory %s changed concurrently", dir)
 		}
@@ -139,6 +162,9 @@ func (d *Dir) SameAsPath(path string) bool {
 	if err != nil {
 		return false
 	}
+	if pinfo.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 || !pinfo.IsDir() {
+		return false
+	}
 	return os.SameFile(rinfo, pinfo)
 }
 
@@ -177,7 +203,10 @@ func (d *Dir) StartCommand(cmd *exec.Cmd) error {
 }
 
 func (d *Dir) OpenSubdirNoFollow(name string) (*Dir, bool, error) {
-	if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+	if d == nil || d.root == nil {
+		return nil, false, os.ErrClosed
+	}
+	if hasWindowsTrailingSpaceOrDot(name) {
 		return nil, false, fmt.Errorf("Windows trailing dot/space directory %q cannot be safely traversed via Win32", name)
 	}
 	curInfo, _ := d.root.Stat(".")
@@ -189,7 +218,7 @@ func (d *Dir) OpenSubdirNoFollow(name string) (*Dir, bool, error) {
 		return nil, true, fmt.Errorf("refusing to traverse symlink or irregular path %q", name)
 	}
 	if !linfo.IsDir() {
-		return nil, false, fmt.Errorf("not a directory: %q", name)
+		return nil, false, fmt.Errorf("not a directory %q: %w", name, syscall.ENOTDIR)
 	}
 	if curInfo != nil && os.SameFile(curInfo, linfo) {
 		return nil, false, fmt.Errorf("directory %q resolves to parent directory", name)
@@ -274,6 +303,9 @@ func (d *Dir) ReadEntries() ([]Entry, error) {
 }
 
 func (d *Dir) OpenFileReadOnly(rel string) (*os.File, error) {
+	if d == nil || d.root == nil {
+		return nil, os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return nil, err
@@ -300,6 +332,9 @@ func (d *Dir) OpenFileReadOnly(rel string) (*os.File, error) {
 	}
 
 	leaf := parts[len(parts)-1]
+	if hasWindowsTrailingSpaceOrDot(leaf) {
+		return nil, fmt.Errorf("Windows trailing dot/space path %q cannot be safely opened via Win32", leaf)
+	}
 	linfo, err := cur.root.Lstat(leaf)
 	if err != nil {
 		return nil, err
@@ -326,6 +361,9 @@ func (d *Dir) OpenFileReadOnly(rel string) (*os.File, error) {
 // IsSymlink reports whether rel or any parent component of rel inside d is a symlink or
 // junction, inspected strictly handle-relative through os.Root.
 func (d *Dir) IsSymlink(rel string) bool {
+	if d == nil || d.root == nil {
+		return false
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return false
@@ -348,7 +386,11 @@ func (d *Dir) IsSymlink(rel string) bool {
 		cur = next
 		owned = true
 	}
-	info, err := cur.root.Lstat(parts[len(parts)-1])
+	leaf := parts[len(parts)-1]
+	if hasWindowsTrailingSpaceOrDot(leaf) {
+		return false
+	}
+	info, err := cur.root.Lstat(leaf)
 	return err == nil && (info.Mode()&fs.ModeSymlink != 0 || info.Mode()&fs.ModeIrregular != 0)
 }
 
@@ -356,6 +398,9 @@ func (d *Dir) IsSymlink(rel string) bool {
 // the verified parent directory handle (omitting FILE_SHARE_DELETE) so no ancestor or
 // intermediate directory can be renamed or replaced during the metadata read.
 func (d *Dir) Readlink(rel string) (string, error) {
+	if d == nil || d.root == nil {
+		return "", os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return "", err
@@ -379,6 +424,9 @@ func (d *Dir) Readlink(rel string) (string, error) {
 		owned = true
 	}
 	leaf := parts[len(parts)-1]
+	if hasWindowsTrailingSpaceOrDot(leaf) {
+		return "", fmt.Errorf("Windows trailing dot/space path %q cannot be safely inspected via Win32", leaf)
+	}
 	linfo, err := cur.root.Lstat(leaf)
 	if err != nil {
 		return "", err
@@ -411,6 +459,9 @@ func (d *Dir) Readlink(rel string) (string, error) {
 }
 
 func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
+	if d == nil || d.root == nil {
+		return nil, os.ErrClosed
+	}
 	parts, err := splitRelPath(rel)
 	if err != nil {
 		return nil, err
@@ -447,6 +498,9 @@ func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
 		owned = true
 	}
 
+	if hasWindowsTrailingSpaceOrDot(base) {
+		return nil, fmt.Errorf("Windows trailing dot/space path %q cannot be safely written via Win32", base)
+	}
 	linfo, err := cur.root.Lstat(base)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {

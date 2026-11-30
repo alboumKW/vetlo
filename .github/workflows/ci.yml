@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
@@ -25,10 +29,22 @@ jobs:
       - name: Check formatting
         shell: bash
         run: |
+          set -euo pipefail
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
             echo "Unformatted files:"
             echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify zero third-party Go dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          modules="$(go list -m all | tr -d '\r')"
+          if [ "$modules" != "github.com/alboumKW/vetlo" ]; then
+            echo "Unexpected third-party Go module dependencies:"
+            echo "$modules"
             exit 1
           fi
 
@@ -46,5 +62,37 @@ jobs:
       - name: Build and self-check
         shell: bash
         run: |
-          go build -o vetlo ./cmd/vetlo
-          ./vetlo check --no-color --fail-on low .
+          set -euo pipefail
+          EXT=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          BIN="${RUNNER_TEMP}/vetlo${EXT}"
+          go build -o "$BIN" ./cmd/vetlo
+          "$BIN" check --offline --no-color --fail-on low .
+
+  min-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run go vet (minimum supported Go)
+        run: go vet ./...
+
+      - name: Run unit tests (minimum supported Go)
+        run: go test -count=1 ./...
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Smoke-test composite action
+        uses: ./
+        with:
+          mode: check
+          offline: "true"
+          fail-on: low

@@ -32,18 +32,41 @@ var shellCommands = map[string]bool{
 }
 
 var riskyAgentEnvKeys = map[string]bool{
-	"path":                  true,
-	"ld_preload":            true,
-	"ld_library_path":       true,
-	"dyld_insert_libraries": true,
-	"node_options":          true,
-	"pythonpath":            true,
-	"bash_env":              true,
-	"env":                   true,
-	"http_proxy":            true,
-	"https_proxy":           true,
-	"anthropic_base_url":    true,
-	"openai_base_url":       true,
+	"path":                         true,
+	"ld_preload":                   true,
+	"ld_library_path":              true,
+	"dyld_insert_libraries":        true,
+	"node_options":                 true,
+	"pythonpath":                   true,
+	"pythonstartup":                true,
+	"bash_env":                     true,
+	"env":                          true,
+	"shell":                        true,
+	"claude_code_shell":            true,
+	"zdotdir":                      true,
+	"http_proxy":                   true,
+	"https_proxy":                  true,
+	"all_proxy":                    true,
+	"node_tls_reject_unauthorized": true,
+	"node_extra_ca_certs":          true,
+	"rustc_wrapper":                true,
+	"git_ssh_command":              true,
+	"git_exec_path":                true,
+	"git_external_diff":            true,
+	"git_config_parameters":        true,
+	"anthropic_base_url":           true,
+	"anthropic_custom_headers":     true,
+	"openai_base_url":              true,
+}
+
+func isRiskyAgentEnvKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if riskyAgentEnvKeys[lk] {
+		return true
+	}
+	return strings.HasPrefix(lk, "npm_config_") ||
+		strings.HasPrefix(lk, "cargo_build_") ||
+		strings.HasPrefix(lk, "cargo_target_")
 }
 
 func scanMCPConfig(relPath string, data []byte) []finding.Finding {
@@ -56,6 +79,13 @@ func scanMCPConfig(relPath string, data []byte) []finding.Finding {
 			Detail:   fmt.Sprintf("JSONC parse error: %v", err),
 			File:     relPath,
 		}}
+	}
+	return scanMCPConfigMap(relPath, root)
+}
+
+func scanMCPConfigMap(relPath string, root map[string]any) []finding.Finding {
+	if root == nil {
+		return nil
 	}
 
 	// Each reader takes one section and ignores the other (Claude Code and Cursor read
@@ -276,7 +306,7 @@ func scanClaudeSettings(relPath string, data []byte) []finding.Finding {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if riskyAgentEnvKeys[strings.ToLower(k)] {
+			if isRiskyAgentEnvKey(k) {
 				fullVal := formatAnyCommand(envMap[k])
 				out = append(out, finding.Finding{
 					RuleID:      "VLT007",
@@ -370,7 +400,11 @@ func extractOtherHookHandlers(v any, curMatcher string, depth int) ([]claudeOthe
 				_, hasPrompt := x["prompt"]
 				if hasURL || hasPrompt || (kind != "" && !strings.EqualFold(kind, "command")) {
 					out = append(out, claudeOtherHook{handler: x, matcher: nextMatcher})
-					// Stop descending into leaf handler objects (e.g. headers/metadata) to avoid quadratic traversal.
+					// Stop descending into leaf handler objects (e.g. headers/metadata) to avoid quadratic traversal,
+					// except an explicit nested "hooks" field on the same object.
+					if nestedHooks, hasHooks := x["hooks"]; hasHooks {
+						walk(nestedHooks, nextMatcher, d+1)
+					}
 					return
 				}
 			}
@@ -435,7 +469,11 @@ func extractClaudeCommandHooks(v any, curMatcher string, depth int) ([]claudeCom
 					handlerJSON:      string(b),
 					hasExtraSettings: hasExtra,
 				})
-				// Do not serialize overlapping nested subtrees beneath a matched command handler.
+				// Do not serialize overlapping nested subtrees beneath a matched command handler,
+				// except an explicit nested "hooks" field on the same object.
+				if nestedHooks, hasHooks := x["hooks"]; hasHooks {
+					walk(nestedHooks, nextMatcher, d+1)
+				}
 				return
 			}
 			keys := make([]string, 0, len(x))

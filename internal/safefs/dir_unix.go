@@ -35,6 +35,21 @@ func dirWithDot(dir string) string {
 	return trimmed + "/."
 }
 
+func sameStatFD(fd int, info fs.FileInfo) bool {
+	want, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || want == nil {
+		return false
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return false
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return false
+	}
+	return st.Dev == want.Dev && st.Ino == want.Ino
+}
+
 // OpenDir opens dir as a directory handle without blocking on a FIFO.
 func OpenDir(dir string) (*Dir, error) {
 	dot := dirWithDot(dir)
@@ -52,22 +67,12 @@ func OpenDir(dir string) (*Dir, error) {
 		r.Close()
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), dir)
-	finfo, err := f.Stat()
-	if err != nil || !finfo.IsDir() || !os.SameFile(rinfo, finfo) {
-		_ = f.Close()
+	if !sameStatFD(fd, rinfo) {
+		_ = syscall.Close(fd)
 		r.Close()
 		return nil, fmt.Errorf("directory %s changed concurrently", dir)
 	}
-	// Keep fd open via dup so closing the wrapper *os.File doesn't close our retained dirFD.
-	retainedFD, err := syscall.Dup(fd)
-	_ = f.Close()
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	syscall.CloseOnExec(retainedFD)
-	return &Dir{root: r, dirFD: retainedFD, path: dir, origPath: dir}, nil
+	return &Dir{root: r, dirFD: fd, path: dir, origPath: dir}, nil
 }
 
 // OpenDirNoFollow opens canonDir without following a symlink and without blocking on a FIFO.
@@ -98,21 +103,12 @@ func OpenDirNoFollow(canonDir, origDir string) (*Dir, error) {
 		r.Close()
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), canonDir)
-	finfo, err := f.Stat()
-	if err != nil || !finfo.IsDir() || !os.SameFile(linfo, finfo) {
-		_ = f.Close()
+	if !sameStatFD(fd, rinfo) || !sameStatFD(fd, linfo) {
+		_ = syscall.Close(fd)
 		r.Close()
 		return nil, fmt.Errorf("directory %s changed concurrently", canonDir)
 	}
-	retainedFD, err := syscall.Dup(fd)
-	_ = f.Close()
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	syscall.CloseOnExec(retainedFD)
-	return &Dir{root: r, dirFD: retainedFD, path: canonDir, origPath: origDir}, nil
+	return &Dir{root: r, dirFD: fd, path: canonDir, origPath: origDir}, nil
 }
 
 func (d *Dir) Path() string     { return d.path }
@@ -138,6 +134,9 @@ func (d *Dir) SameAsPath(path string) bool {
 	}
 	pinfo, err := os.Lstat(path)
 	if err != nil {
+		return false
+	}
+	if pinfo.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 || !pinfo.IsDir() {
 		return false
 	}
 	return os.SameFile(rinfo, pinfo)
@@ -187,13 +186,23 @@ func (d *Dir) StartCommand(cmd *exec.Cmd) error {
 	if startErr != nil {
 		return startErr
 	}
-	return restoreErr
+	if restoreErr != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return restoreErr
+	}
+	return nil
 }
 
 // OpenSubdirNoFollow opens one child directory relative to d.root using "name/." so
 // Go's doInRoot opens name with O_DIRECTORY (failing immediately with ENOTDIR if name
 // became a FIFO), then verifies os.SameFile against handle-relative Lstat.
 func (d *Dir) OpenSubdirNoFollow(name string) (*Dir, bool, error) {
+	if d == nil || d.root == nil {
+		return nil, false, os.ErrClosed
+	}
 	linfo, err := d.root.Lstat(name)
 	if err != nil {
 		return nil, false, err
@@ -202,7 +211,7 @@ func (d *Dir) OpenSubdirNoFollow(name string) (*Dir, bool, error) {
 		return nil, true, fmt.Errorf("refusing to traverse symlink or irregular path %q", name)
 	}
 	if !linfo.IsDir() {
-		return nil, false, fmt.Errorf("not a directory: %q", name)
+		return nil, false, fmt.Errorf("not a directory %q: %w", name, syscall.ENOTDIR)
 	}
 	sub, err := d.root.OpenRoot(name + "/.")
 	if err != nil {

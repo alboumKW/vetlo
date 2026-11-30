@@ -4,27 +4,35 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/alboumKW/vetlo/internal/finding"
 )
 
 type buildRule struct {
 	needle string
+	re     *regexp.Regexp
 	reason string
+}
+
+func commandNewRegex(cmdName string) *regexp.Regexp {
+	return regexp.MustCompile(`command\s*::\s*new\s*\(\s*(?:r#*)?"(?:[^"]*[/\\])?` + regexp.QuoteMeta(cmdName) + `(?:\.exe)?"`)
 }
 
 var buildRSRules = []buildRule{
 	{needle: "reqwest::", reason: "uses reqwest HTTP client inside build.rs"},
 	{needle: "ureq::", reason: "uses ureq HTTP client inside build.rs"},
 	{needle: "tcpstream::connect", reason: "opens raw TCP network connection inside build.rs"},
-	{needle: `command::new("curl")`, reason: "invokes curl during cargo build"},
-	{needle: `command::new("wget")`, reason: "invokes wget during cargo build"},
-	{needle: `command::new("powershell")`, reason: "invokes powershell during cargo build"},
-	{needle: `command::new("pwsh")`, reason: "invokes pwsh during cargo build"},
-	{needle: `command::new("bash")`, reason: "invokes bash shell during cargo build"},
-	{needle: `command::new("sh")`, reason: "invokes sh shell during cargo build"},
-	{needle: `command::new("cmd")`, reason: "invokes cmd.exe during cargo build"},
+	{needle: `command::new("curl")`, re: commandNewRegex("curl"), reason: "invokes curl during cargo build"},
+	{needle: `command::new("wget")`, re: commandNewRegex("wget"), reason: "invokes wget during cargo build"},
+	{needle: `command::new("powershell")`, re: commandNewRegex("powershell"), reason: "invokes powershell during cargo build"},
+	{needle: `command::new("pwsh")`, re: commandNewRegex("pwsh"), reason: "invokes pwsh during cargo build"},
+	{needle: `command::new("bash")`, re: commandNewRegex("bash"), reason: "invokes bash shell during cargo build"},
+	{needle: `command::new("sh")`, re: commandNewRegex("sh"), reason: "invokes sh shell during cargo build"},
+	{needle: `command::new("zsh")`, re: commandNewRegex("zsh"), reason: "invokes zsh shell during cargo build"},
+	{needle: `command::new("cmd")`, re: commandNewRegex("cmd"), reason: "invokes cmd.exe during cargo build"},
 	{needle: ".ssh/", reason: "references SSH directory inside build.rs"},
 	{needle: ".aws/", reason: "references AWS credentials directory inside build.rs"},
 	{needle: ".npmrc", reason: "references .npmrc credentials inside build.rs"},
@@ -42,16 +50,23 @@ func scanBuildRS(relPath string, data []byte) []finding.Finding {
 	var out []finding.Finding
 	idxByRule := map[string]int{}
 	lineNum := 0
+	var stripper rustCommentStripper
 
 	for sc.Scan() {
 		lineNum++
-		line := strings.TrimSpace(stripRustLineComment(sc.Text()))
+		line := strings.TrimSpace(stripper.stripLine(sc.Text()))
 		if line == "" {
 			continue
 		}
 		lower := strings.ToLower(line)
 		for _, rule := range buildRSRules {
-			if strings.Contains(lower, rule.needle) {
+			matched := false
+			if rule.re != nil {
+				matched = rule.re.MatchString(lower)
+			} else {
+				matched = strings.Contains(lower, rule.needle)
+			}
+			if matched {
 				if idx, exists := idxByRule[rule.needle]; exists {
 					// Append subsequent matched lines into Fingerprint so adding a second
 					// suspicious invocation in a PR always produces a new diff finding.
@@ -83,29 +98,173 @@ func scanBuildRS(relPath string, data []byte) []finding.Finding {
 	return out
 }
 
-// stripRustLineComment strips // comments while ignoring // inside quoted string literals.
-func stripRustLineComment(line string) string {
-	inStr := false
+type rustCommentStripper struct {
+	blockCommentDepth int
+	inStr             bool
+	inRawStr          bool
+	rawHashes         int
+}
+
+func isRustIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// matchRustRawStringOpener checks whether line[i:] starts a Rust raw string (`r"`, `r#"`,
+// `br#"`, `cr#"`) at a non-identifier boundary, returning (endOfOpenerExclusive, hashCount, ok).
+func matchRustRawStringOpener(line string, i int) (int, int, bool) {
+	if i > 0 && isRustIdentByte(line[i-1]) {
+		return 0, 0, false
+	}
+	pos := i
+	if (line[pos] == 'b' || line[pos] == 'c') && pos+1 < len(line) && line[pos+1] == 'r' {
+		pos += 2
+	} else if line[pos] == 'r' {
+		pos++
+	} else {
+		return 0, 0, false
+	}
+	hashes := 0
+	for pos < len(line) && line[pos] == '#' {
+		hashes++
+		pos++
+	}
+	if pos < len(line) && line[pos] == '"' {
+		return pos + 1, hashes, true
+	}
+	return 0, 0, false
+}
+
+// matchRustCharLiteral checks whether line[i:] (with line[i] == '\”) is a Rust character
+// literal (e.g. '\"', '\”, '\n', '\x7f', '\u{1234}', or 'x') rather than a lifetime (`'a`),
+// returning the exclusive end index when matched.
+func matchRustCharLiteral(line string, i int) (int, bool) {
+	if i >= len(line) || line[i] != '\'' || i+1 >= len(line) {
+		return 0, false
+	}
+	if line[i+1] == '\\' {
+		// Escaped char literal: consume '\' + escaped body until closing '\''.
+		for j := i + 2; j < len(line); j++ {
+			if j == i+2 {
+				continue
+			}
+			if line[j] == '\'' {
+				return j + 1, true
+			}
+			if line[j] == '\n' || line[j] == '\r' {
+				return 0, false
+			}
+		}
+		return 0, false
+	}
+	if line[i+1] == '\'' || line[i+1] == '\n' || line[i+1] == '\r' {
+		return 0, false
+	}
+	_, size := utf8.DecodeRuneInString(line[i+1:])
+	end := i + 1 + size
+	if end < len(line) && line[end] == '\'' {
+		return end + 1, true
+	}
+	return 0, false
+}
+
+// stripLine strips Rust // line comments and nested /* ... */ block comments while
+// respecting normal strings, raw strings (r#"..."#), and character literals ('\"').
+func (s *rustCommentStripper) stripLine(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
 	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inStr {
+
+	for i := 0; i < len(line); {
+		if s.blockCommentDepth > 0 {
+			if line[i] == '/' && i+1 < len(line) && line[i+1] == '*' {
+				s.blockCommentDepth++
+				i += 2
+				continue
+			}
+			if line[i] == '*' && i+1 < len(line) && line[i+1] == '/' {
+				s.blockCommentDepth--
+				i += 2
+				if s.blockCommentDepth == 0 {
+					b.WriteByte(' ')
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		if s.inRawStr {
+			c := line[i]
+			b.WriteByte(c)
+			if c == '"' {
+				matched := true
+				for h := 0; h < s.rawHashes; h++ {
+					if i+1+h >= len(line) || line[i+1+h] != '#' {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					for h := 0; h < s.rawHashes; h++ {
+						b.WriteByte('#')
+					}
+					i += 1 + s.rawHashes
+					s.inRawStr = false
+					s.rawHashes = 0
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		if s.inStr {
+			c := line[i]
+			b.WriteByte(c)
 			if escaped {
 				escaped = false
 			} else if c == '\\' {
 				escaped = true
 			} else if c == '"' {
-				inStr = false
+				s.inStr = false
 			}
+			i++
 			continue
+		}
+
+		c := line[i]
+		if c == '/' && i+1 < len(line) {
+			if line[i+1] == '/' {
+				return b.String()
+			}
+			if line[i+1] == '*' {
+				s.blockCommentDepth = 1
+				i += 2
+				continue
+			}
+		}
+		if c == '\'' {
+			if end, ok := matchRustCharLiteral(line, i); ok {
+				b.WriteString(line[i:end])
+				i = end
+				continue
+			}
+		}
+		if c == 'r' || c == 'b' || c == 'c' {
+			if end, hashes, ok := matchRustRawStringOpener(line, i); ok {
+				b.WriteString(line[i:end])
+				s.inRawStr = true
+				s.rawHashes = hashes
+				i = end
+				continue
+			}
 		}
 		if c == '"' {
-			inStr = true
+			b.WriteByte(c)
+			s.inStr = true
+			i++
 			continue
 		}
-		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
-			return line[:i]
-		}
+		b.WriteByte(c)
+		i++
 	}
-	return line
+	return b.String()
 }

@@ -88,3 +88,119 @@ func TestWindowsTrailingSpaceAndDotEntriesFailClosed(t *testing.T) {
 		t.Fatalf("expected OpenSubdirNoFollow(%q) to fail closed", "hidden.")
 	}
 }
+
+func TestOpenPinnedDirHandleRelativeAndLongPath(t *testing.T) {
+	if got := windowsLongPath(`C:\short`); got != `C:\short` {
+		t.Fatalf("windowsLongPath short = %q", got)
+	}
+	longDrive := `C:\` + string(make([]byte, 0))
+	for len(longDrive) < 260 {
+		longDrive += `aaaaaaaaaa\`
+	}
+	longDrive += "leaf"
+	if got := windowsLongPath(longDrive); got != `\\?\`+longDrive {
+		t.Fatalf("windowsLongPath drive = %q, want %q", got, `\\?\`+longDrive)
+	}
+	longUNC := `\\server\share\`
+	for len(longUNC) < 260 {
+		longUNC += `bbbbbbbbbb\`
+	}
+	longUNC += "leaf"
+	if got := windowsLongPath(longUNC); got != `\\?\UNC\`+longUNC[2:] {
+		t.Fatalf("windowsLongPath UNC = %q, want %q", got, `\\?\UNC\`+longUNC[2:])
+	}
+
+	// Relative "." must resolve via filepath.Abs so it is pinned (not misclassified as volume root).
+	parent := t.TempDir()
+	relDir := filepath.Join(parent, "relpin")
+	if err := os.Mkdir(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(relDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	info, err := os.Lstat(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := openPinnedDirHandle(".", info)
+	if err != nil {
+		t.Fatalf("openPinnedDirHandle(.): %v", err)
+	}
+	if h == 0 || h == syscall.InvalidHandle {
+		t.Fatalf("expected valid pinHandle for relative '.', got %v", h)
+	}
+	_ = syscall.CloseHandle(h)
+	_ = os.Chdir(origWD)
+
+	// Long directory path (>= 248 chars) must also pin cleanly via \\?\.
+	deep := parent
+	for len(deep) < 255 {
+		deep = filepath.Join(deep, "segment_1234567890_abcdefghij")
+		if err := os.Mkdir(windowsLongPath(deep), 0o755); err != nil {
+			t.Fatalf("mkdir long path %d chars: %v", len(deep), err)
+		}
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(windowsLongPath(parent)) })
+	deepInfo, err := os.Lstat(windowsLongPath(deep))
+	if err != nil {
+		t.Fatalf("Lstat long dir: %v", err)
+	}
+	lh, err := openPinnedDirHandle(deep, deepInfo)
+	if err != nil {
+		t.Fatalf("openPinnedDirHandle long dir (%d chars): %v", len(deep), err)
+	}
+	if lh == 0 || lh == syscall.InvalidHandle {
+		t.Fatalf("expected valid pinHandle for long dir, got %v", lh)
+	}
+	_ = syscall.CloseHandle(lh)
+}
+
+func TestWindowsTrailingSpaceAndDotLeafGuardsAndSameAsPath(t *testing.T) {
+	parent := t.TempDir()
+	regFile := filepath.Join(parent, "real")
+	if err := os.WriteFile(regFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := OpenDir(parent)
+	if err != nil {
+		t.Fatalf("OpenDir: %v", err)
+	}
+	defer d.Close()
+
+	for _, badLeaf := range []string{"real.", "real ", "out.", "out "} {
+		if f, err := d.OpenFileReadOnly(badLeaf); err == nil {
+			_ = f.Close()
+			t.Errorf("expected OpenFileReadOnly(%q) to fail closed", badLeaf)
+		}
+		if _, err := d.Readlink(badLeaf); err == nil {
+			t.Errorf("expected Readlink(%q) to fail closed", badLeaf)
+		}
+		if f, err := d.CreateReportFile(badLeaf); err == nil {
+			_ = f.Close()
+			t.Errorf("expected CreateReportFile(%q) to fail closed", badLeaf)
+		}
+		if d.IsSymlink(badLeaf) {
+			t.Errorf("expected IsSymlink(%q) = false", badLeaf)
+		}
+	}
+
+	if d.SameAsPath(regFile) {
+		t.Fatalf("expected SameAsPath on regular file to return false")
+	}
+
+	// If NTFS directory symlinks are permitted, SameAsPath must reject a symlink targeting d.Path().
+	symDir := filepath.Join(t.TempDir(), "sym_to_parent")
+	if err := os.Symlink(parent, symDir); err == nil {
+		if d.SameAsPath(symDir) {
+			t.Fatalf("expected SameAsPath on directory symlink to return false")
+		}
+	}
+}

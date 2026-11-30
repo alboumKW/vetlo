@@ -1718,6 +1718,9 @@ func scanNPMRC(relPath string, data []byte) []finding.Finding {
 		// unknown .npmrc key as npm_config_* to install scripts, e.g. electron_mirror,
 		// sqlite3_binary_host_mirror, disturl, proxy, strict-ssl).
 		if isNPMRCDownloadOrNetworkKey(lowerKey) || isHTTPURLString(strings.TrimSpace(e.val)) {
+			if (lowerKey == "strict-ssl" || lowerKey == "strictssl") && strings.EqualFold(strings.TrimSpace(e.val), "true") {
+				return
+			}
 			origin := lockfile.SourceOriginLabel(e.val)
 			detailVal := origin
 			if origin == "(unparsed source)" {
@@ -1768,8 +1771,18 @@ func scanNPMRC(relPath string, data []byte) []finding.Finding {
 
 func isNPMRCExecKey(lowerKey string) bool {
 	switch lowerKey {
-	case "script-shell", "onload-script", "node-options", "pnpmfile", "python", "browser", "shell", "editor",
-		"cache", "store-dir", "virtual-store-dir", "cache-dir", "modules-dir", "git", "prefix", "userconfig", "globalconfig", "init-module", "tmp":
+	case "script-shell", "scriptshell",
+		"onload-script", "onloadscript",
+		"node-options", "nodeoptions",
+		"pnpmfile", "global-pnpmfile", "globalpnpmfile",
+		"node-gyp", "node_gyp", "nodegyp",
+		"python", "browser", "shell", "editor",
+		"cache", "store-dir", "storedir",
+		"virtual-store-dir", "virtualstoredir",
+		"cache-dir", "cachedir",
+		"modules-dir", "modulesdir",
+		"git", "prefix", "userconfig", "globalconfig",
+		"init-module", "initmodule", "tmp":
 		return true
 	default:
 		return false
@@ -1778,13 +1791,20 @@ func isNPMRCExecKey(lowerKey string) bool {
 
 func isNPMRCDownloadOrNetworkKey(lowerKey string) bool {
 	switch lowerKey {
-	case "disturl", "proxy", "https-proxy", "http-proxy", "cafile", "strict-ssl", "ca":
+	case "disturl", "dist-url", "proxy", "https-proxy", "httpsproxy", "http-proxy", "httpproxy",
+		"cafile", "ca-file", "strict-ssl", "strictssl", "ca":
 		return true
 	}
 	return strings.Contains(lowerKey, "mirror") ||
 		strings.Contains(lowerKey, "binary_host") ||
+		strings.Contains(lowerKey, "binary-host") ||
+		strings.Contains(lowerKey, "binaryhost") ||
 		strings.Contains(lowerKey, "binary_site") ||
+		strings.Contains(lowerKey, "binary-site") ||
+		strings.Contains(lowerKey, "binarysite") ||
 		strings.Contains(lowerKey, "binary_url") ||
+		strings.Contains(lowerKey, "binary-url") ||
+		strings.Contains(lowerKey, "binaryurl") ||
 		strings.HasSuffix(lowerKey, "_url") ||
 		strings.HasSuffix(lowerKey, "-url")
 }
@@ -2036,11 +2056,59 @@ func isDefaultNPMRegistryURL(raw string) bool {
 }
 
 type cargoSetting struct {
-	fullPath []string
-	line     int
-	isArray  bool
-	strVal   string
-	arrVal   []string
+	fullPath    []string
+	line        int
+	isArray     bool
+	strVal      string
+	arrVal      []string
+	envRelative bool
+}
+
+var sensitiveCargoEnvKeys = map[string]bool{
+	"LD_PRELOAD":              true,
+	"DYLD_INSERT_LIBRARIES":   true,
+	"LD_LIBRARY_PATH":         true,
+	"PATH":                    true,
+	"CC":                      true,
+	"CXX":                     true,
+	"RUSTC":                   true,
+	"RUSTC_WRAPPER":           true,
+	"RUSTC_WORKSPACE_WRAPPER": true,
+	"RUSTFLAGS":               true,
+	"CARGO_ENCODED_RUSTFLAGS": true,
+	"HTTP_PROXY":              true,
+	"HTTPS_PROXY":             true,
+	"BASH_ENV":                true,
+	"NODE_OPTIONS":            true,
+}
+
+func isBuiltinCargoCredentialProvider(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "cargo:token", "cargo:libsecret", "cargo:macos-keychain", "cargo:wincred":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCargoCredentialProviderExec(st cargoSetting) bool {
+	if st.isArray {
+		if len(st.arrVal) == 0 {
+			return false
+		}
+		last := st.fullPath[len(st.fullPath)-1]
+		if last == "global-credential-providers" {
+			for _, item := range st.arrVal {
+				if strings.TrimSpace(item) != "" && !isBuiltinCargoCredentialProvider(item) {
+					return true
+				}
+			}
+			return false
+		}
+		return !isBuiltinCargoCredentialProvider(st.arrVal[0])
+	}
+	return strings.TrimSpace(st.strVal) != "" && !isBuiltinCargoCredentialProvider(st.strVal)
 }
 
 // scanCargoConfig inspects .cargo/config.toml and .cargo/config for arbitrary executable
@@ -2239,6 +2307,38 @@ func scanCargoConfig(relPath string, data []byte) []finding.Finding {
 				RawSource:   rawSource,
 				Fingerprint: "cargo:" + hookID + "=" + sha256Hex(rawIdentity),
 			})
+		case p0 == "env" && (len(st.fullPath) == 2 || (len(st.fullPath) == 3 && last == "value")):
+			envKey := st.fullPath[1]
+			if sensitiveCargoEnvKeys[strings.ToUpper(envKey)] {
+				envHookID := "env." + envKey
+				out = append(out, finding.Finding{
+					RuleID:      "VLT009",
+					Severity:    finding.SeverityHigh,
+					Title:       fmt.Sprintf("Cargo config sets sensitive [env].%s variable", envKey),
+					Detail:      fmt.Sprintf("[env] %s = %q (line %d; affects cargo builds and build scripts)", envKey, truncateText(safeDisplay, 120), st.line),
+					File:        relPath,
+					Line:        st.line,
+					Hook:        envHookID,
+					Command:     approvalVal,
+					Fingerprint: "cargo:" + envHookID + "=" + sha256Hex(rawIdentity),
+				})
+			}
+		case (p0 == "registry" && len(st.fullPath) == 2 && (last == "credential-provider" || last == "global-credential-providers")) ||
+			(p0 == "registries" && len(st.fullPath) >= 3 && last == "credential-provider"):
+			if isCargoCredentialProviderExec(st) {
+				sectionLabel := "[" + strings.Join(st.fullPath[:len(st.fullPath)-1], ".") + "]"
+				out = append(out, finding.Finding{
+					RuleID:      "VLT009",
+					Severity:    finding.SeverityHigh,
+					Title:       fmt.Sprintf("Cargo config %s.%s executes external credential provider", sectionLabel, last),
+					Detail:      fmt.Sprintf("%s %s = %q (line %d; executes during cargo registry operations)", sectionLabel, last, truncateText(safeDisplay, 120), st.line),
+					File:        relPath,
+					Line:        st.line,
+					Hook:        hookID,
+					Command:     approvalVal,
+					Fingerprint: "cargo:" + hookID + "=" + sha256Hex(rawIdentity),
+				})
+			}
 		case p0 == "registries" && len(st.fullPath) >= 3 && last == "index":
 			regName := strings.Join(st.fullPath[1:len(st.fullPath)-1], ".")
 			// Only suppress crates.io index URL for crates-io itself; switching a named
@@ -2386,7 +2486,7 @@ func parseCargoConfigSettings(relPath string, data []byte) ([]cargoSetting, []fi
 	tripleStartLine := 0
 
 	isSectionRelevant := func(parts []string) bool {
-		return len(parts) > 0 && (parts[0] == "build" || parts[0] == "target" || parts[0] == "source" || parts[0] == "registries" || parts[0] == "include")
+		return len(parts) > 0 && (parts[0] == "build" || parts[0] == "target" || parts[0] == "source" || parts[0] == "registries" || parts[0] == "registry" || parts[0] == "env" || parts[0] == "include")
 	}
 
 	failClosed := func(lineNum int, msg string) {
@@ -2522,11 +2622,25 @@ func parseCargoConfigSettings(relPath string, data []byte) ([]cargoSetting, []fi
 			continue
 		}
 
-		isRelevantRoot := len(fullPath) > 0 && (fullPath[0] == "build" || fullPath[0] == "target" || fullPath[0] == "source" || fullPath[0] == "registries" || fullPath[0] == "include")
+		isRelevantRoot := isSectionRelevant(fullPath)
 
 		if strings.HasPrefix(val, "{") {
+			if fullPath[0] == "env" && len(fullPath) == 2 {
+				envVal, hasVal, rel, err := parseCargoEnvInlineTable(val)
+				if err != nil {
+					failClosed(lineNum, "unsupported [env] inline TOML table: "+err.Error())
+				} else if hasVal {
+					settings = append(settings, cargoSetting{
+						fullPath:    fullPath,
+						line:        lineNum,
+						strVal:      envVal,
+						envRelative: rel,
+					})
+				}
+				continue
+			}
 			if isRelevantRoot {
-				failClosed(lineNum, "inline TOML table in build/target/source/registries section is not supported")
+				failClosed(lineNum, "inline TOML table in build/target/source/registries/registry/env section is not supported")
 			}
 			continue
 		}
@@ -2583,42 +2697,240 @@ func parseCargoConfigSettings(relPath string, data []byte) ([]cargoSetting, []fi
 	return settings, errFindings
 }
 
+// parseCargoEnvInlineTable parses Cargo's documented [env] inline table form
+// (`{ value = "...", relative = true, force = true }`) strictly, failing closed on
+// nested structures, unknown keys, or invalid scalars.
+func parseCargoEnvInlineTable(raw string) (string, bool, bool, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+		return "", false, false, fmt.Errorf("expected single-line inline TOML table")
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	if inner == "" {
+		return "", false, false, nil
+	}
+	var parts []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' && quote == '"' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '{' || c == '}' || c == '[' || c == ']' {
+			return "", false, false, fmt.Errorf("nested tables or arrays are not supported in [env] inline table")
+		}
+		if c == ',' {
+			parts = append(parts, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if quote != 0 {
+		return "", false, false, fmt.Errorf("unclosed quote in [env] inline table")
+	}
+	if strings.TrimSpace(cur.String()) != "" {
+		parts = append(parts, cur.String())
+	}
+	seen := map[string]bool{}
+	var envVal string
+	hasVal := false
+	relative := false
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		eq := indexOutsideTOMLQuotes(p, '=')
+		if eq <= 0 {
+			return "", false, false, fmt.Errorf("invalid entry %q", p)
+		}
+		kParts, err := splitTOMLKeyPath(strings.TrimSpace(p[:eq]))
+		if err != nil || len(kParts) != 1 {
+			return "", false, false, fmt.Errorf("invalid key in [env] inline table")
+		}
+		k := kParts[0]
+		if seen[k] {
+			return "", false, false, fmt.Errorf("duplicate key %q in [env] inline table", k)
+		}
+		seen[k] = true
+		vRaw := strings.TrimSpace(p[eq+1:])
+		switch k {
+		case "value":
+			v, err := unquoteTOMLScalar(vRaw)
+			if err != nil {
+				return "", false, false, err
+			}
+			envVal = v
+			hasVal = true
+		case "relative":
+			if vRaw != "true" && vRaw != "false" {
+				return "", false, false, fmt.Errorf("invalid boolean for relative")
+			}
+			relative = vRaw == "true"
+		case "force":
+			if vRaw != "true" && vRaw != "false" {
+				return "", false, false, fmt.Errorf("invalid boolean for force")
+			}
+		default:
+			return "", false, false, fmt.Errorf("unexpected key %q in [env] inline table", k)
+		}
+	}
+	return envVal, hasVal, relative, nil
+}
+
+// splitCargoFlagsString splits a Cargo string-valued rustflags/rustdocflags value on
+// whitespace outside single/double quotes and strips quotes without eating Windows backslashes.
+func splitCargoFlagsString(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			flush()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return out
+}
+
+func stripFlagQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
 // extractCargoRustflagsLinkers inspects Cargo rustflags/rustdocflags tokens and returns
-// any linker executables configured via `-C linker=...`, `-Clinker=...`, `--codegen linker=...`,
-// `--codegen=linker=...`, or path-valued `-C link-arg=-fuse-ld=...`.
+// any linker executables or response files configured via `-C linker=...`, `-Clinker=...`,
+// `--codegen linker=...`, `--codegen=linker=...`, `@file`, or linker args via `link-arg=`
+// and `link-args=` (`-fuse-ld=<path>`, `--ld-path=...`, `-B<dir>`, `@file`).
 func extractCargoRustflagsLinkers(st cargoSetting) []string {
 	var toks []string
 	if st.isArray {
 		toks = st.arrVal
 	} else {
-		toks = strings.Fields(st.strVal)
+		toks = splitCargoFlagsString(st.strVal)
 	}
 	var linkers []string
+	var linkArgs []string
 	for i := 0; i < len(toks); i++ {
-		t := strings.TrimSpace(toks[i])
+		t := stripFlagQuotes(toks[i])
+		if strings.HasPrefix(t, "@") && len(t) > 1 {
+			if val := stripFlagQuotes(t[1:]); val != "" {
+				linkers = append(linkers, val)
+			}
+			continue
+		}
 		var cgArg string
 		switch {
 		case (t == "-C" || t == "--codegen") && i+1 < len(toks):
-			cgArg = strings.TrimSpace(toks[i+1])
+			cgArg = stripFlagQuotes(toks[i+1])
 			i++
 		case strings.HasPrefix(t, "-C") && len(t) > 2:
-			cgArg = strings.TrimSpace(strings.TrimPrefix(t[2:], "="))
+			cgArg = stripFlagQuotes(strings.TrimPrefix(t[2:], "="))
 		case strings.HasPrefix(t, "--codegen="):
-			cgArg = strings.TrimSpace(t[len("--codegen="):])
+			cgArg = stripFlagQuotes(t[len("--codegen="):])
 		default:
 			continue
 		}
 		if strings.HasPrefix(cgArg, "linker=") {
-			if val := strings.TrimSpace(cgArg[len("linker="):]); val != "" {
+			if val := stripFlagQuotes(cgArg[len("linker="):]); val != "" {
 				linkers = append(linkers, val)
 			}
 			continue
 		}
-		if strings.HasPrefix(cgArg, "link-arg=-fuse-ld=") {
-			val := strings.TrimSpace(cgArg[len("link-arg=-fuse-ld="):])
+		if strings.HasPrefix(cgArg, "link-arg=") {
+			if val := stripFlagQuotes(cgArg[len("link-arg="):]); val != "" {
+				linkArgs = append(linkArgs, val)
+			}
+			continue
+		}
+		if strings.HasPrefix(cgArg, "link-args=") {
+			rawArgs := stripFlagQuotes(cgArg[len("link-args="):])
+			linkArgs = append(linkArgs, splitCargoFlagsString(rawArgs)...)
+		}
+	}
+	for i := 0; i < len(linkArgs); i++ {
+		a := stripFlagQuotes(linkArgs[i])
+		if a == "" {
+			continue
+		}
+		if strings.HasPrefix(a, "@") && len(a) > 1 {
+			if val := stripFlagQuotes(a[1:]); val != "" {
+				linkers = append(linkers, val)
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-fuse-ld=") {
+			val := stripFlagQuotes(a[len("-fuse-ld="):])
 			if val != "" && strings.ContainsAny(val, `/\.`) {
 				linkers = append(linkers, val)
 			}
+			continue
+		}
+		if strings.HasPrefix(a, "--ld-path=") {
+			if val := stripFlagQuotes(a[len("--ld-path="):]); val != "" {
+				linkers = append(linkers, val)
+			}
+			continue
+		}
+		if a == "--ld-path" && i+1 < len(linkArgs) {
+			if val := stripFlagQuotes(linkArgs[i+1]); val != "" {
+				linkers = append(linkers, val)
+			}
+			i++
+			continue
+		}
+		if a == "-B" && i+1 < len(linkArgs) {
+			if val := stripFlagQuotes(linkArgs[i+1]); val != "" {
+				linkers = append(linkers, val)
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-B") && len(a) > 2 {
+			if val := stripFlagQuotes(a[2:]); val != "" {
+				linkers = append(linkers, val)
+			}
+			continue
 		}
 	}
 	return linkers
@@ -3025,6 +3337,15 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 		}
 	}
 	text := strings.TrimPrefix(string(data), "\xEF\xBB\xBF")
+	if strings.Contains(text, "\xEF\xBB\xBF") {
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Title:    "pnpm-workspace.yaml contains unexpected extra UTF-8 BOM (fail-closed)",
+			Detail:   "inspect pnpm-workspace.yaml manually",
+			File:     relPath,
+		}}
+	}
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	var out []finding.Finding
 	seenTopKey := false
@@ -3039,18 +3360,6 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 			File:     relPath,
 			Line:     lineNum,
 		})
-	}
-
-	isSecExecKey := func(lk string) bool {
-		switch lk {
-		case "pnpmfile", "globalpnpmfile", "global-pnpmfile", "scriptshell", "script-shell",
-			"nodeoptions", "node-options", "onloadscript", "onload-script",
-			"storedir", "store-dir", "virtualstoredir", "virtual-store-dir",
-			"cachedir", "cache-dir", "modulesdir", "modules-dir":
-			return true
-		default:
-			return false
-		}
 	}
 
 	for idx, rawLine := range lines {
@@ -3111,7 +3420,7 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 				return out
 			}
 
-			if isSecExecKey(lowerKey) || lowerKey == "registry" || strings.HasSuffix(lowerKey, ":registry") {
+			if isNPMRCExecKey(lowerKey) || isNPMRCDownloadOrNetworkKey(lowerKey) || lowerKey == "registry" || strings.HasSuffix(lowerKey, ":registry") {
 				if rawVal == "" || strings.HasPrefix(rawVal, "|") || strings.HasPrefix(rawVal, ">") ||
 					strings.HasPrefix(rawVal, "{") || strings.HasPrefix(rawVal, "[") || strings.Contains(rawVal, `\`) {
 					failClosed(lineNum, fmt.Sprintf("multiline, flow, or escaped value for %s is not supported", key))
@@ -3133,7 +3442,7 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 			// only of quote characters is not empty: pnpm loads a file with that literal name.
 			val, quoted, scalarOK := pnpmWorkspaceScalar(rawVal)
 			if !scalarOK {
-				if isSecExecKey(lowerKey) || lowerKey == "registry" || strings.HasSuffix(lowerKey, ":registry") {
+				if isNPMRCExecKey(lowerKey) || isNPMRCDownloadOrNetworkKey(lowerKey) || lowerKey == "registry" || strings.HasSuffix(lowerKey, ":registry") {
 					failClosed(lineNum, fmt.Sprintf("multi-line or nested-quote value for %s is not supported", key))
 				}
 				continue
@@ -3154,7 +3463,7 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 						Fingerprint: "pnpm-workspace:" + key + "=" + sha256Hex(val),
 					})
 				}
-			case isSecExecKey(lowerKey):
+			case isNPMRCExecKey(lowerKey):
 				if val != "" && (quoted || (val != "null" && val != "~")) {
 					safeDisplay := redactCommandSecrets(val)
 					out = append(out, finding.Finding{
@@ -3177,6 +3486,29 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 						Severity:    finding.SeverityHigh,
 						Title:       fmt.Sprintf("pnpm-workspace.yaml sets %s registry override", key),
 						Detail:      fmt.Sprintf("%s -> %s (line %d)", key, origin, lineNum),
+						File:        relPath,
+						Line:        lineNum,
+						Ecosystem:   string(lockfile.EcosystemNPM),
+						Source:      origin,
+						RawSource:   val,
+						Fingerprint: "pnpm-workspace:" + key + "=" + sha256Hex(val),
+					})
+				}
+			case isNPMRCDownloadOrNetworkKey(lowerKey):
+				if val != "" && (quoted || (val != "null" && val != "~")) {
+					if (lowerKey == "strict-ssl" || lowerKey == "strictssl") && strings.EqualFold(val, "true") {
+						continue
+					}
+					origin := lockfile.SourceOriginLabel(val)
+					detailVal := origin
+					if origin == "(unparsed source)" {
+						detailVal = fmt.Sprintf("%q", truncateText(redactCommandSecrets(val), 120))
+					}
+					out = append(out, finding.Finding{
+						RuleID:      "VLT004",
+						Severity:    finding.SeverityHigh,
+						Title:       fmt.Sprintf("pnpm-workspace.yaml sets %s download/network override", key),
+						Detail:      fmt.Sprintf("%s -> %s (line %d)", key, detailVal, lineNum),
 						File:        relPath,
 						Line:        lineNum,
 						Ecosystem:   string(lockfile.EcosystemNPM),
@@ -3302,9 +3634,7 @@ func scanGitmodules(relPath string, data []byte) []finding.Finding {
 		lowerURL := strings.ToLower(rawURL)
 		sev := finding.SeverityMedium
 		title := fmt.Sprintf("Git submodule %q points to external URL", e.section)
-		if strings.HasPrefix(lowerURL, "ext::") || strings.HasPrefix(lowerURL, "file://") ||
-			strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "git://") ||
-			strings.HasPrefix(lowerURL, "-") || strings.HasPrefix(lowerURL, "ssh://-") {
+		if isRiskyGitmoduleURL(rawURL, lowerURL) {
 			sev = finding.SeverityHigh
 			title = fmt.Sprintf("Git submodule %q uses risky protocol/URL", e.section)
 		}
@@ -3338,7 +3668,42 @@ func scanGitmodules(relPath string, data []byte) []finding.Finding {
 	return out
 }
 
-// gitConfigEntry is one key of a git config file as git reads it.
+func isRiskyGitmoduleURL(rawURL, lowerURL string) bool {
+	if hasGitRemoteHelperScheme(lowerURL) ||
+		strings.HasPrefix(lowerURL, "file:") ||
+		strings.HasPrefix(lowerURL, "http://") ||
+		strings.HasPrefix(lowerURL, "git://") ||
+		strings.HasPrefix(lowerURL, "-") {
+		return true
+	}
+	if strings.HasPrefix(lowerURL, "ssh://") ||
+		strings.HasPrefix(lowerURL, "git+ssh://") ||
+		strings.HasPrefix(lowerURL, "ssh+git://") {
+		u, err := url.Parse(rawURL)
+		if err != nil || strings.HasPrefix(u.Hostname(), "-") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGitRemoteHelperScheme(s string) bool {
+	idx := strings.Index(s, "::")
+	if idx <= 0 {
+		return false
+	}
+	if !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		return false
+	}
+	for i := 1; i < idx; i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 type gitConfigEntry struct {
 	section string // subsection name when the header has one, else the section name
 	key     string // lower-cased

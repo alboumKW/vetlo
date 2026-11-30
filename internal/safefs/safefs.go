@@ -28,11 +28,24 @@ type Entry struct {
 }
 
 func splitRelPath(rel string) ([]string, error) {
-	cleaned := filepath.ToSlash(filepath.Clean(rel))
-	parts := strings.Split(cleaned, "/")
-	if len(parts) == 0 {
+	if rel == "" {
 		return nil, fmt.Errorf("invalid relative path %q", rel)
 	}
+	if strings.IndexByte(rel, 0) >= 0 {
+		return nil, fmt.Errorf("invalid relative path %q: contains NUL byte", rel)
+	}
+	if filepath.VolumeName(rel) != "" || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("invalid absolute or volume path %q", rel)
+	}
+	slash := filepath.ToSlash(rel)
+	if strings.HasPrefix(slash, "/") {
+		return nil, fmt.Errorf("invalid absolute path %q", rel)
+	}
+	slash = strings.TrimPrefix(slash, "./")
+	if slash == "" {
+		return nil, fmt.Errorf("invalid relative path %q", rel)
+	}
+	parts := strings.Split(slash, "/")
 	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return nil, fmt.Errorf("invalid path component %q in %q", part, rel)

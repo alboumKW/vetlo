@@ -2,7 +2,11 @@ package scanner
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"path"
+	"slices"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -30,6 +34,7 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 	if !hasNonASCII {
 		return nil
 	}
+	jsonFile := strings.EqualFold(path.Ext(relPath), ".json")
 
 	// Decode byte-by-byte via utf8.DecodeRune so a single invalid UTF-8 byte
 	// cannot disable scanning for the rest of the file.
@@ -56,12 +61,17 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 		vsTotal     int
 		vsLine      int
 		curLine     = 1
+		lineStart   int
+		bidiChecked bool
+		benignBidi  bool
 	)
 
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		if r == '\n' {
 			curLine++
+			lineStart = i + 1
+			bidiChecked = false
 			zwRun = 0
 			zwLineCount = 0
 			vsRun = 0
@@ -80,10 +90,23 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 		}
 
 		switch {
-		case isBidiOverride(r):
-			bidiCount++
-			if bidiLine == 0 {
-				bidiLine = curLine
+		case isBidiFormatting(r):
+			if !bidiChecked {
+				line := runes[lineStart:]
+				if end := slices.Index(line, '\n'); end >= 0 {
+					line = line[:end]
+					if end > 0 && line[end-1] == '\r' {
+						line = line[:end-1]
+					}
+				}
+				benignBidi = bidiLineIsBenign(line, jsonFile)
+				bidiChecked = true
+			}
+			if !benignBidi {
+				bidiCount++
+				if bidiLine == 0 {
+					bidiLine = curLine
+				}
 			}
 			zwRun = 0
 			vsRun = 0
@@ -98,7 +121,7 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 			// Ordinary ZWNJ/ZWJ joiners between complex-script letters (e.g. Persian/Arabic/Indic)
 			// or emoji ZWJ sequences are normal orthography, not steganography. Runs of 2+
 			// adjacent joiners or joiners in Latin/code text are still counted and flagged.
-			if isLegitimateScriptJoiner(runes, i) {
+			if isLegitimateScriptJoiner(runes, i) || isLegitimateWordSeparator(runes, i) {
 				zwRun = 0
 				vsRun = 0
 				continue
@@ -116,7 +139,7 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 				zwMaxLine = zwLineCount
 			}
 			vsRun = 0
-		case isVariationSelector(r):
+		case isVariationSelector(r) && !(r == 0xFE0F && i > 0 && isEmojiPresentationBase(runes[i-1])):
 			vsRun++
 			vsTotal++
 			if vsLine == 0 {
@@ -199,13 +222,383 @@ func matchStandardSubdivisionFlag(runes []rune, start int) (int, bool) {
 	}
 }
 
-func isBidiOverride(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
+const (
+	lre = '\u202a'
+	rle = '\u202b'
+	pdf = '\u202c'
+	lri = '\u2066'
+	rli = '\u2067'
+	fsi = '\u2068'
+	pdi = '\u2069'
+)
+
+func isBidiFormatting(r rune) bool {
+	return (r >= lre && r <= 0x202E) || (r >= lri && r <= pdi)
+}
+
+// Check the contents of each span and its position on the line. At base level
+// zero, ASCII letters and W7 digits bound the runs that L2 can reverse.
+func bidiLineIsBenign(line []rune, jsonFile bool) bool {
+	ltrPairs := ltrBracketPairs(line)
+	var rtlOpeners uint8
+	var seenRTL, afterControl, afterDelimiter bool
+	afterLTR := true
+	var firstStrong rune // P2 skips isolates but includes text inside embeddings.
+	plainRTL, labelSeparator, spans := true, false, 0
+	hasProseComma := false
+	for i := 0; i < len(line); {
+		r := line[i]
+		var rtl, control, delimiter bool
+		switch {
+		case isBidiFormatting(r):
+			n := bidiSpanLen(line[i:])
+			if n == 0 {
+				return false
+			}
+			spans++
+			control = true
+			if r == lre || r == rle {
+				rtl, afterLTR = true, false
+				if firstStrong == 0 {
+					for _, c := range line[i+1 : i+n-1] {
+						if unicode.IsLetter(c) {
+							firstStrong = c
+							break
+						}
+					}
+				}
+			}
+			i += n
+		case isASCIILetter(r) || isASCIIDigit(r) && afterLTR:
+			if isASCIILetter(r) {
+				if firstStrong == 0 {
+					firstStrong = r
+				}
+				afterLTR = true
+			}
+			plainRTL = false
+			seenRTL, afterControl, afterDelimiter, rtlOpeners = false, false, false, 0
+			i++
+			continue
+		case isASCIIDigit(r):
+			rtl, delimiter, plainRTL = true, true, false
+			i++
+		case isRTLWordRune(r):
+			if !unicode.IsLetter(r) && (i == 0 || !isRTLWordRune(line[i-1])) {
+				return false // An unanchored mark can inherit a delimiter's direction (W1).
+			}
+			if firstStrong == 0 {
+				firstStrong = r
+			}
+			if labelSeparator && spans == 0 {
+				plainRTL = false
+			}
+			rtl, afterLTR = true, false
+			i++
+		case r == 0x060C, (r == 0x200C || r == 0x200D) && isLegitimateScriptJoiner(line, i):
+			// Arabic comma is CS. As with ASCII comma, W4 needs a digit on
+			// both sides. A contextual joiner disappears under X9.
+			i++
+		case r == '\t' && firstStrong == 0 && spans == 0 && plainRTL:
+			i++ // Leading indentation.
+			continue
+		case r < ' ' || r >= 0x7F:
+			return false // Unknown direction, hidden mark or paragraph boundary.
+		default:
+			// A comma after a value in RTL prose occurs in Hebrew translations.
+			proseComma := r == ',' && i > 0 && line[i-1] == pdi &&
+				i+2 < len(line) && line[i+1] == ' ' && isRTLWordRune(line[i+2])
+			hasProseComma = hasProseComma || proseComma
+			delimiter = r != ' ' && !proseComma
+			if r == ':' || r == '|' {
+				plainRTL = plainRTL && !labelSeparator && spans == 0 && firstStrong != 0
+				labelSeparator = true
+			} else if delimiter {
+				plainRTL = false
+			}
+			if !afterLTR && (ltrPairs == nil || !ltrPairs[i]) {
+				// A W4 separator lies between its two numbers, already in the run.
+				// W5 can extend the run past a number to a terminator.
+				// N0 can resolve both ends of a bracket pair to RTL.
+				switch r {
+				case '#', '$', '%':
+					rtl = true
+				case '(', '[', '{':
+					rtlOpeners |= bracketBit(r)
+					rtl = true
+				case ')', ']', '}':
+					rtl = rtlOpeners&bracketBit(r) != 0
+				}
+			}
+			i++
+		}
+
+		// Only the part from the first to the last possible RTL position can
+		// reverse. Flag it if a value can cross syntax, a number or another value.
+		if seenRTL || rtl {
+			afterDelimiter = afterDelimiter || delimiter || (afterControl && control)
+			afterControl = afterControl || control
+			if rtl && afterControl && afterDelimiter {
+				return false
+			}
+			seenRTL = true
+		}
+	}
+	// In a paragraph with an RTL base even the boundaries can reverse. Only
+	// exempt a single value in plain RTL text, optionally after a label.
+	rtlProse := plainRTL && spans == 1
+	if hasProseComma && !rtlProse && !(jsonFile && spans == 1 && quotedJSONField(line)) {
+		return false
+	}
+	return spans > 0 && (firstStrong == 0 || isASCIILetter(firstStrong) || rtlProse)
+}
+
+// A comma in a quoted JSON translation cannot separate two source arguments.
+func quotedJSONField(line []rune) bool {
+	key, value, ok := strings.Cut(string(line), ":")
+	key = strings.Trim(key, " \t")
+	value = strings.Trim(strings.TrimSuffix(strings.Trim(value, " \t"), ","), " \t")
+	return ok && strings.HasPrefix(key, "\"") && strings.HasPrefix(value, "\"") &&
+		json.Valid([]byte(key)) && json.Valid([]byte(value))
+}
+
+// Return the length of one complete localization span, or zero. Each frame
+// owns its braces and punctuation. The only nested form is a number in RTL prose.
+func bidiSpanLen(line []rune) int {
+	opener := line[0]
+	closer := pdi
+	switch opener {
+	case lre, rle:
+		closer = pdf
+	case lri, rli, fsi:
+	default:
+		return 0
+	}
+	if len(line) < 3 {
+		return 0
+	}
+	if (opener == rli || opener == rle || opener == fsi) && isRTLWordRune(line[1]) {
+		word := false
+		for i := 1; i < len(line); {
+			r := line[i]
+			switch {
+			case isRTLWordRune(r):
+				if !word && !unicode.IsLetter(r) {
+					return 0
+				}
+				word = true
+			case r == ' ' && word:
+				word = false
+			case r == closer && word:
+				return i + 1
+			case r == lri && opener != rle && i > 1 && !word:
+				start := i + 1
+				i = start
+				for i < len(line) && isASCIIDigit(line[i]) {
+					i++
+				}
+				if i == start || i+2 >= len(line) || line[i] != pdi || line[i+1] != ' ' || !unicode.IsLetter(line[i+2]) {
+					return 0
+				}
+				i += 2
+				continue
+			default:
+				return 0
+			}
+			i++
+		}
+		return 0
+	}
+	end := 1
+	for end < len(line) && !isBidiFormatting(line[end]) {
+		end++
+	}
+	if end == len(line) || line[end] != closer || !safeBidiValue(line[1:end], opener) {
+		return 0
+	}
+	return end + 1
+}
+
+// An ASCII name starts with a strong L and ends with an alphanumeric. Its
+// internal separators stay L under W7 and N1. Symmetric placeholder braces
+// can mirror as a pair. A compound numeric field needs an LTR isolate's own
+// start of sequence. FSI defaults to LRI when the field has no strong letters.
+func safeBidiValue(value []rune, opener rune) bool {
+	if len(value) == 0 {
+		return false
+	}
+	if isASCIIDigit(value[0]) {
+		for i := 1; i < len(value); i++ {
+			if isASCIIDigit(value[i]) {
+				continue
+			}
+			if (opener != lri && opener != fsi) || !strings.ContainsRune(".:,-\u2013", value[i]) {
+				return false
+			}
+			if value[i] == ',' && i+1 < len(value) && value[i+1] == ' ' {
+				i++
+			}
+			if i+1 >= len(value) || !isASCIIDigit(value[i+1]) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(value) > 1 && value[0] == '@' && value[1] == '{' {
+		if opener == rli || opener == rle {
+			return false
+		}
+		value = value[1:]
+	}
+	placeholder := value[0] == '{'
+	if placeholder {
+		for depth := 0; depth < 2 && len(value) >= 2 && value[0] == '{' && value[len(value)-1] == '}'; depth++ {
+			value = value[1 : len(value)-1]
+		}
+	}
+	if len(value) == 0 || !isASCIILetter(value[0]) {
+		return false
+	}
+	alnum := true
+	for _, r := range value[1:] {
+		if isASCIILetter(r) || isASCIIDigit(r) {
+			alnum = true
+			continue
+		}
+		if !alnum || !(r == '_' || !placeholder && strings.ContainsRune(" .@-", r)) {
+			return false
+		}
+		alnum = false
+	}
+	return alnum
+}
+
+func isASCIILetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+func isASCIIDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+func isRTLWordRune(r rune) bool {
+	// These Arabic vowel marks have Script=Inherited and Script_Extensions=Arab Syrc.
+	if (r >= 0x064B && r <= 0x0655) || r == 0x0670 {
+		return true
+	}
+	return r >= 0x80 && unicode.In(r, unicode.Arabic, unicode.Hebrew) &&
+		(unicode.IsLetter(r) || unicode.Is(unicode.Mn, r)) && !isInvisibleTextRune(r)
+}
+
+func bracketBit(r rune) uint8 {
+	switch r {
+	case '(', ')':
+		return 1
+	case '[', ']':
+		return 2
+	case '{', '}':
+		return 4
+	}
+	return 0
+}
+
+// BD16 tracks at most 63 open brackets. In an LTR paragraph, a paired
+// bracket enclosing an ASCII letter in the same isolating run resolves L (N0).
+func ltrBracketPairs(line []rune) []bool {
+	var out []bool
+	var stack [63]struct{ pos, letters int }
+	level, letters, depth := 0, 0, 0
+	for i, r := range line {
+		switch {
+		case r >= lre && r <= 0x202E:
+			return nil
+		case r >= lri && r <= fsi:
+			depth++
+		case r == pdi:
+			depth--
+		case depth != 0:
+		case r >= 0x80 && unicode.In(r, unicode.Ps, unicode.Pe):
+			return nil
+		case isASCIILetter(r):
+			letters++
+		case r == '(' || r == '[' || r == '{':
+			if level == len(stack) {
+				return nil
+			}
+			stack[level].pos, stack[level].letters = i, letters
+			level++
+		case r == ')' || r == ']' || r == '}':
+			for k := level - 1; k >= 0; k-- {
+				entry := stack[k]
+				if bracketBit(line[entry.pos]) != bracketBit(r) {
+					continue
+				}
+				if letters > entry.letters {
+					if out == nil {
+						out = make([]bool, len(line))
+					}
+					out[entry.pos], out[i] = true, true
+				}
+				level = k
+				break
+			}
+		}
+	}
+	return out
+}
+
+// A word break needs an adjacent script letter. A final vowel mark belongs to
+// its base letter. Blanks cannot supply a base or hide another invisible neighbor.
+func isLegitimateWordSeparator(runes []rune, i int) bool {
+	if runes[i] != 0x200B || i == 0 || i+1 == len(runes) {
+		return false
+	}
+	left, right := i-1, i+1
+	// Each space or mark run can be visited only from its two ends.
+	for left >= 0 && runes[left] == ' ' {
+		left--
+	}
+	for right < len(runes) && runes[right] == ' ' {
+		right++
+	}
+	leftAdjacent, rightAdjacent := left == i-1, right == i+1
+	wordEnd := left
+	for left >= 0 && unicode.IsMark(runes[left]) && isNoSpaceScriptRune(runes[left]) {
+		left--
+	}
+	leftBase := left >= 0 && unicode.IsLetter(runes[left]) && isNoSpaceScriptRune(runes[left])
+	if left != wordEnd && !leftBase {
+		return false
+	}
+	rightBase := right < len(runes) && unicode.IsLetter(runes[right]) && isNoSpaceScriptRune(runes[right])
+	if !(leftAdjacent && leftBase || rightAdjacent && rightBase) {
+		return false
+	}
+	// A real ASCII space can end a word at the margin, including before CRLF.
+	if left < 0 || right == len(runes) {
+		return true
+	}
+	leftMargin := !leftAdjacent && runes[left] == '\n'
+	rightMargin := !rightAdjacent && (runes[right] == '\n' ||
+		runes[right] == '\r' && right+1 < len(runes) && runes[right+1] == '\n')
+	return (leftMargin || isVisibleOrSpace(runes[left])) && (rightMargin || isVisibleOrSpace(runes[right]))
+}
+
+func isInvisibleTextRune(r rune) bool {
+	return r == utf8.RuneError || r == 0x2800 || unicode.IsControl(r) ||
+		unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
+func isVisibleOrSpace(r rune) bool {
+	return !isInvisibleTextRune(r) && (r == ' ' || unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r))
+}
+
+func isNoSpaceScriptRune(r rune) bool {
+	return unicode.In(r, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar) &&
+		(unicode.IsLetter(r) || unicode.IsMark(r)) && !isInvisibleTextRune(r)
 }
 
 func isInvisibleZeroWidth(r rune) bool {
 	switch r {
-	case 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
+	case 0x17B4, 0x17B5, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
 		return true
 	default:
 		return false
@@ -224,8 +617,14 @@ func isLegitimateScriptJoiner(runes []rune, i int) bool {
 	if isInvisibleZeroWidth(prev) || isInvisibleZeroWidth(next) {
 		return false
 	}
-	if isJoinerScriptRune(prev) && isJoinerScriptRune(next) {
-		return true
+	if isJoinerScriptRune(next) {
+		left := i - 1
+		for left >= 0 && unicode.IsMark(runes[left]) && isJoinerScriptRune(runes[left]) {
+			left--
+		}
+		if left >= 0 && unicode.IsLetter(runes[left]) && isJoinerScriptRune(runes[left]) {
+			return true
+		}
 	}
 	// Standard emoji ZWJ sequences (restricted to actual emoji/symbol ranges; a standalone
 	// VS16 U+FE0F is only accepted immediately after a real emoji base, never on its own).
@@ -237,6 +636,11 @@ func isLegitimateScriptJoiner(runes []rune, i int) bool {
 
 func isEmojiBase(r rune) bool {
 	return unicode.Is(unicodeEmojiTable, r)
+}
+
+// ASCII digits, hash and star also take VS16 in keycap emoji.
+func isEmojiPresentationBase(r rune) bool {
+	return isASCIIDigit(r) || r == '#' || r == '*' || isEmojiBase(r)
 }
 
 // unicodeEmojiTable contains all 1,426 non-ASCII Emoji=Yes code points from Unicode 17.0.0 emoji-data.txt.
@@ -398,7 +802,7 @@ var unicodeEmojiTable = &unicode.RangeTable{
 }
 
 func isJoinerScriptRune(r rune) bool {
-	return unicode.In(r,
+	return (unicode.IsLetter(r) || unicode.IsMark(r)) && !isInvisibleTextRune(r) && unicode.In(r,
 		unicode.Arabic,
 		unicode.Syriac,
 		unicode.Devanagari,
@@ -417,7 +821,5 @@ func isJoinerScriptRune(r rune) bool {
 }
 
 func isVariationSelector(r rune) bool {
-	// Skip FE0F (standard emoji presentation selector) from total count by only counting
-	// steganographic variation selectors (U+E0100..U+E01EF) and non-FE0F selectors (U+FE00..U+FE0E).
-	return (r >= 0xFE00 && r <= 0xFE0E) || (r >= 0xE0100 && r <= 0xE01EF)
+	return (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF)
 }

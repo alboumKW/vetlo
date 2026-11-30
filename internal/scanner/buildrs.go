@@ -49,6 +49,7 @@ func scanBuildRS(relPath string, data []byte) []finding.Finding {
 
 	var out []finding.Finding
 	idxByRule := map[string]int{}
+	fpByIdx := map[int]*strings.Builder{}
 	lineNum := 0
 	var stripper rustCommentStripper
 
@@ -68,9 +69,17 @@ func scanBuildRS(relPath string, data []byte) []finding.Finding {
 			}
 			if matched {
 				if idx, exists := idxByRule[rule.needle]; exists {
-					// Append subsequent matched lines into Fingerprint so adding a second
-					// suspicious invocation in a PR always produces a new diff finding.
-					out[idx].Fingerprint += "\n" + line
+					// Append subsequent matched lines into Fingerprint via strings.Builder
+					// (linear time) so adding a second suspicious invocation in a PR always
+					// produces a new diff finding without quadratic string concatenation.
+					sb := fpByIdx[idx]
+					if sb == nil {
+						sb = &strings.Builder{}
+						sb.WriteString(out[idx].Fingerprint)
+						fpByIdx[idx] = sb
+					}
+					sb.WriteByte('\n')
+					sb.WriteString(line)
 					continue
 				}
 				idxByRule[rule.needle] = len(out)
@@ -85,6 +94,9 @@ func scanBuildRS(relPath string, data []byte) []finding.Finding {
 				})
 			}
 		}
+	}
+	for idx, sb := range fpByIdx {
+		out[idx].Fingerprint = sb.String()
 	}
 	if err := sc.Err(); err != nil {
 		out = append(out, finding.Finding{
@@ -143,7 +155,12 @@ func matchRustCharLiteral(line string, i int) (int, bool) {
 	}
 	if line[i+1] == '\\' {
 		// Escaped char literal: consume '\' + escaped body until closing '\''.
-		for j := i + 2; j < len(line); j++ {
+		// Valid Rust char escapes (e.g. '\u{10FFFF}') are bounded well within 32 bytes.
+		limit := len(line)
+		if i+32 < limit {
+			limit = i + 32
+		}
+		for j := i + 2; j < limit; j++ {
 			if j == i+2 {
 				continue
 			}

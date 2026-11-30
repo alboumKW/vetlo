@@ -119,6 +119,7 @@ func FuzzScanFile(f *testing.F) {
 		".gitmodules",
 		".vscode/tasks.json",
 		".vscode/settings.json",
+		"bench.code-workspace",
 		".devcontainer/devcontainer.json",
 		".mcp.json",
 		".claude/settings.json",
@@ -166,6 +167,7 @@ func FuzzExtractHookRefs(f *testing.F) {
 		"package.json",
 		".vscode/tasks.json",
 		".vscode/settings.json",
+		"bench.code-workspace",
 		".devcontainer/devcontainer.json",
 		".mcp.json",
 		".claude/settings.json",
@@ -205,12 +207,17 @@ func FuzzStripJSONC(f *testing.F) {
 		[]byte(`{"unterminated": "abc`),
 		[]byte(`/* unterminated comment`),
 		[]byte(`{"escaped": "\\\"", "ok": true,}`),
+		[]byte(`{"dup": 1, "dup": 2}`),
+		[]byte(`{"a": [,]}`),
+		[]byte(strings.Repeat("[", maxJSONCDepth+16) + strings.Repeat("]", maxJSONCDepth+16)),
 	}
 	for _, s := range seeds {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = stripJSONC(data)
+		var out any
+		_ = decodeJSONC(data, &out)
 	})
 }
 

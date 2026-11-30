@@ -41,6 +41,7 @@ var securitySensitiveDirNames = map[string]bool{
 	".husky":        true,
 	".devcontainer": true,
 	".cargo":        true,
+	".yarn":         true,
 	".clinerules":   true,
 	".windsurf":     true,
 	".roo":          true,
@@ -127,6 +128,8 @@ var unicodeExactNames = map[string]bool{
 	"brewfile":      true,
 	"procfile":      true,
 	"jenkinsfile":   true,
+	".yarnrc":       true,
+	".env.yarn":     true,
 }
 
 // IsUnicodeTextPath reports whether a path is scanned by VLT005.
@@ -508,6 +511,18 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	if isNPMRCPath(base) {
 		out = append(out, scanNPMRC(norm, data)...)
 	}
+	if isYarnRCYMLPath(base) {
+		out = append(out, scanYarnRCYML(norm, data)...)
+	}
+	if isYarnRCV1Path(base) {
+		out = append(out, scanYarnRCV1(norm, data)...)
+	}
+	if isYarnEnvFilePath(base) {
+		out = append(out, scanYarnEnvFile(norm, data)...)
+	}
+	if isYarnPnPFilePath(base) {
+		out = append(out, scanYarnPnPFile(norm, data)...)
+	}
 	if base == ".gitmodules" {
 		out = append(out, scanGitmodules(norm, data)...)
 	}
@@ -590,7 +605,9 @@ func IsSecurityRelevant(norm string) bool {
 	base := strings.ToLower(filepath.Base(lower))
 	if base == "package.json" || base == "package.yaml" || base == "package.json5" || base == "binding.gyp" ||
 		base == "build.rs" || base == ".vetlo.json" || base == ".gitmodules" ||
-		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) || isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
+		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) ||
+		isYarnRCYMLPath(base) || isYarnRCV1Path(base) || isYarnEnvFilePath(base) || isYarnPnPFilePath(base) ||
+		isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
 		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) || isGeminiEnvPath(lower) ||
 		isGitHubWorkflowPath(lower) ||
 		lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||

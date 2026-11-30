@@ -26,6 +26,7 @@ type composeYAMLNode struct {
 	kind                              composeYAMLKind
 	value                             string
 	fields                            map[string]composeYAMLNode
+	keys                              []string
 	items                             []composeYAMLNode
 	flow, quoted, multiline, detached bool
 }
@@ -43,19 +44,35 @@ type composeYAML struct {
 	row, col             int
 	handles              map[string]string
 	started, lastLiteral bool
+	maxNodes             int
+	maxDepth             int
+	nodeCount            int
+	rejectBlockScalar    bool
 }
 
 func newComposeYAML(data []byte) (*composeYAML, error) {
+	return newComposeYAMLWithLimits(data, 0, 0, 0, false)
+}
+
+func newComposeYAMLWithLimits(data []byte, maxLines, maxNodes, maxDepth int, rejectBlockScalar bool) (*composeYAML, error) {
 	s := strings.TrimPrefix(string(data), "\uFEFF")
-	p := &composeYAML{}
+	p := &composeYAML{
+		maxNodes:          maxNodes,
+		maxDepth:          maxDepth,
+		rejectBlockScalar: rejectBlockScalar,
+	}
 	physical := 0
-	addLine := func(text string, br rune) {
+	addLine := func(text string, br rune) error {
+		if maxLines > 0 && len(p.lines) >= maxLines {
+			return fmt.Errorf("YAML line limit exceeded")
+		}
 		body := strings.TrimLeft(text, " ")
 		rest := strings.TrimLeft(body, "\t ")
 		p.lines = append(p.lines, composeYAMLLine{
 			text: text, indent: len(text) - len(body), blank: rest == "" || rest[0] == '#',
 			breakRune: br, physical: physical,
 		})
+		return nil
 	}
 	start := 0
 	for i := 0; i < len(s); {
@@ -69,7 +86,9 @@ func newComposeYAML(data []byte) (*composeYAML, error) {
 			if c != '\u2028' && c != '\u2029' {
 				br = '\n'
 			}
-			addLine(s[start:i], br)
+			if err := addLine(s[start:i], br); err != nil {
+				return nil, err
+			}
 			if c == '\r' && i+1 < len(s) && s[i+1] == '\n' {
 				size++
 			}
@@ -84,8 +103,28 @@ func newComposeYAML(data []byte) (*composeYAML, error) {
 		}
 		i += size
 	}
-	addLine(s[start:], 0)
+	if err := addLine(s[start:], 0); err != nil {
+		return nil, err
+	}
 	return p, nil
+}
+
+func (p *composeYAML) bumpNode() error {
+	if p.maxNodes <= 0 {
+		return nil
+	}
+	p.nodeCount++
+	if p.nodeCount > p.maxNodes {
+		return fmt.Errorf("YAML node limit exceeded")
+	}
+	return nil
+}
+
+func (p *composeYAML) depthLimit() int {
+	if p.maxDepth > 0 && p.maxDepth < composeMaxDepth {
+		return p.maxDepth
+	}
+	return composeMaxDepth
 }
 
 func (p *composeYAML) rest() string { return p.lines[p.row].text[p.col:] }
@@ -383,8 +422,11 @@ const composeMaxDepth = 512
 
 func (p *composeYAML) block(parent, depth int, pending yamlProperties, collection bool) (composeYAMLNode, error) {
 	var n composeYAMLNode
-	if depth > composeMaxDepth {
+	if depth > p.depthLimit() {
 		return n, fmt.Errorf("Compose YAML nesting limit exceeded")
+	}
+	if err := p.bumpNode(); err != nil {
+		return n, err
 	}
 	indent := p.col
 	local, err := p.properties()
@@ -458,6 +500,9 @@ func (p *composeYAML) child(parent, depth int, seqItem bool) (composeYAMLNode, e
 func (p *composeYAML) blockMap(indent, depth, colon int, keyProps yamlProperties) (composeYAMLNode, error) {
 	n := composeYAMLNode{kind: yamlMap, fields: make(map[string]composeYAMLNode)}
 	for {
+		if err := p.bumpNode(); err != nil {
+			return n, err
+		}
 		s := p.rest()
 		if colon <= 0 {
 			return n, fmt.Errorf("expected YAML mapping key")
@@ -482,6 +527,7 @@ func (p *composeYAML) blockMap(indent, depth, colon int, keyProps yamlProperties
 			return n, err
 		}
 		n.fields[key] = v
+		n.keys = append(n.keys, key)
 		p.skipBlank()
 		if p.boundary() || p.col != indent {
 			return n, nil
@@ -500,6 +546,9 @@ func (p *composeYAML) blockMap(indent, depth, colon int, keyProps yamlProperties
 func (p *composeYAML) blockSeq(indent, depth int) (composeYAMLNode, error) {
 	n := composeYAMLNode{kind: yamlSeq}
 	for {
+		if err := p.bumpNode(); err != nil {
+			return n, err
+		}
 		p.col++
 		v, err := p.child(indent, depth, true)
 		if err != nil {
@@ -514,6 +563,9 @@ func (p *composeYAML) blockSeq(indent, depth int) (composeYAMLNode, error) {
 }
 
 func (p *composeYAML) literal(parent int) (composeYAMLNode, error) {
+	if p.rejectBlockScalar {
+		return composeYAMLNode{}, fmt.Errorf("YAML block scalars are unsupported (fail-closed)")
+	}
 	n := composeYAMLNode{kind: yamlLiteral}
 	s := p.rest()
 	i := 1
@@ -627,8 +679,11 @@ func flowSeparator(s string) bool {
 
 func (p *composeYAML) inline(depth int, flow bool) (composeYAMLNode, error) {
 	var n composeYAMLNode
-	if depth > composeMaxDepth {
+	if depth > p.depthLimit() {
 		return n, fmt.Errorf("Compose YAML nesting limit exceeded")
+	}
+	if err := p.bumpNode(); err != nil {
+		return n, err
 	}
 	row := p.row
 	s := p.rest()
@@ -829,6 +884,9 @@ func (p *composeYAML) flowCollection(depth int) (composeYAMLNode, error) {
 			n.multiline = p.lines[p.row].physical != p.lines[start].physical
 			return n, nil
 		}
+		if err := p.bumpNode(); err != nil {
+			return n, err
+		}
 		entryRow := p.row
 		entry, err := p.flowNode(depth + 1)
 		if err != nil {
@@ -866,8 +924,9 @@ func (p *composeYAML) flowCollection(depth int) (composeYAMLNode, error) {
 					return n, fmt.Errorf("duplicate YAML key %q", key)
 				}
 				n.fields[key] = value
+				n.keys = append(n.keys, key)
 			} else {
-				n.items = append(n.items, composeYAMLNode{kind: yamlMap, flow: true, fields: map[string]composeYAMLNode{key: value}})
+				n.items = append(n.items, composeYAMLNode{kind: yamlMap, flow: true, fields: map[string]composeYAMLNode{key: value}, keys: []string{key}})
 			}
 		} else {
 			n.items = append(n.items, entry)

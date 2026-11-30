@@ -3,6 +3,8 @@ package gitdiff
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -683,6 +685,25 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					res.NewFindings = append(res.NewFindings, diffNPMRCIgnoreScripts(ch.oldPath, baseData, nil)...)
 				}
 			}
+			if (strings.EqualFold(path.Base(ch.oldPath), ".yarnrc.yml") || strings.EqualFold(path.Base(ch.oldPath), ".yarnrc")) && effectiveBase != "" {
+				isYML := strings.EqualFold(path.Base(ch.oldPath), ".yarnrc.yml")
+				baseData, baseReadErr := readFileAt(rx, effectiveBase, ch.oldPath, maxDiffFileBytes)
+				if baseReadErr != nil {
+					res.NewFindings = append(res.NewFindings, finding.Finding{
+						RuleID:   "VLT014",
+						Severity: finding.SeverityHigh,
+						Category: "coverage",
+						Title:    "Baseline Yarn config could not be read for registry-removal check",
+						Detail:   fmt.Sprintf("could not inspect removed %s at %s (%s)", ch.oldPath, effectiveBase, lockfile.RedactErrorText(baseReadErr.Error())),
+						File:     ch.oldPath,
+					})
+				} else if len(baseData) > 0 {
+					res.NewFindings = append(res.NewFindings, diffRemovedYarnRegistries(ch.oldPath, baseData, nil, isYML)...)
+					if isYML {
+						res.NewFindings = append(res.NewFindings, diffYarnRCYMLActivationRemovals(ch.oldPath, baseData, nil)...)
+					}
+				}
+			}
 			if ch.status == "D" {
 				continue
 			}
@@ -903,9 +924,10 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 
 		var baseData []byte
 		var baseReadErr error
+		isYarnConfigDiff := (strings.EqualFold(path.Base(ch.newPath), ".yarnrc.yml") || strings.EqualFold(path.Base(ch.newPath), ".yarnrc")) && ch.oldPath == ch.newPath
 		if ch.status != "A" && ch.oldPath != "" {
 			baseData, baseReadErr = readFileAt(rx, effectiveBase, ch.oldPath, limit)
-			if baseReadErr != nil && isMissingGitObjectError(baseReadErr) && !(strings.EqualFold(path.Base(ch.newPath), ".npmrc") && ch.oldPath == ch.newPath) {
+			if baseReadErr != nil && isMissingGitObjectError(baseReadErr) && !(strings.EqualFold(path.Base(ch.newPath), ".npmrc") && ch.oldPath == ch.newPath) && !isYarnConfigDiff {
 				res.NewFindings = append(res.NewFindings, finding.Finding{
 					RuleID:   "VLT014",
 					Severity: finding.SeverityHigh,
@@ -970,6 +992,24 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				}
 				if len(baseData) > 0 {
 					res.NewFindings = append(res.NewFindings, diffNPMRCIgnoreScripts(ch.newPath, baseData, headData)...)
+				}
+			}
+		}
+		if isYarnConfigDiff && ch.status != "A" {
+			isYML := strings.EqualFold(path.Base(ch.newPath), ".yarnrc.yml")
+			if baseReadErr != nil {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:   "VLT014",
+					Severity: finding.SeverityHigh,
+					Category: "coverage",
+					Title:    "Baseline Yarn config could not be read for registry-removal check",
+					Detail:   fmt.Sprintf("could not inspect baseline %s at %s (%s)", ch.oldPath, effectiveBase, lockfile.RedactErrorText(baseReadErr.Error())),
+					File:     ch.newPath,
+				})
+			} else if len(baseData) > 0 {
+				res.NewFindings = append(res.NewFindings, diffRemovedYarnRegistries(ch.newPath, baseData, headData, isYML)...)
+				if isYML {
+					res.NewFindings = append(res.NewFindings, diffYarnRCYMLActivationRemovals(ch.newPath, baseData, headData)...)
 				}
 			}
 		}
@@ -1588,10 +1628,29 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		seenHookTargets := map[string]bool{}
 		dirPkgCache := map[dirPkgCacheKey]nodeDirPkgMeta{}
 		scopeCache := map[pkgScopeCacheKey]nodePkgScopeMeta{}
-		for _, manifestPath := range hookManifests {
+
+		type manifestQueueItem struct {
+			path         string
+			isYarnDotEnv bool
+		}
+		manifestQueue := make([]manifestQueueItem, 0, len(hookManifests))
+		seenDynamicYarnEnv := map[string]bool{}
+		for _, mp := range hookManifests {
+			manifestQueue = append(manifestQueue, manifestQueueItem{path: mp})
+			if strings.EqualFold(path.Base(mp), ".env.yarn") {
+				seenDynamicYarnEnv[mp] = true
+			}
+		}
+		const maxDynamicYarnEnvFiles = 64
+		dynamicYarnEnvCount := 0
+		dynamicYarnEnvOverflow := false
+
+		for qi := 0; qi < len(manifestQueue); qi++ {
+			manifestPath := manifestQueue[qi].path
+			isDynamicYarnEnv := manifestQueue[qi].isYarnDotEnv
 			// Skip shadowed .cargo/config.toml ONLY when sibling .cargo/config actually exists
 			// at head (checking the retained working-tree handle for unstaged deletions).
-			if isCargoConfigTOMLPath(manifestPath) {
+			if !isDynamicYarnEnv && isCargoConfigTOMLPath(manifestPath) {
 				sibCargo := siblingPath(manifestPath, "config")
 				if sibExists, sibSym, sibErr := pathExistsAtHead(rx, rng.Head, sibCargo, symlinkSet); sibErr == nil && sibExists && !sibSym {
 					continue
@@ -1619,18 +1678,26 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			var composeFiles []string
 			var composeService string
 			var isCompose bool
-			if cf, cs, ic, composeCfgErr := scanner.ExtractDevcontainerComposeConfig(manifestPath, data); ic {
-				composeFiles, composeService, isCompose = cf, cs, ic
-				if composeCfgErr != nil {
-					extractOpts.ComposeMountErr = composeCfgErr
-				} else {
-					mounts, mErr := loadComposeServiceMountsAtHead(rx, rng.Head, symlinkSet, composeFiles, composeService)
-					extractOpts.ComposeMounts = mounts
-					extractOpts.ComposeMountErr = mErr
-					extractOpts.HasComposeMounts = mErr == nil
+			if !isDynamicYarnEnv {
+				if cf, cs, ic, composeCfgErr := scanner.ExtractDevcontainerComposeConfig(manifestPath, data); ic {
+					composeFiles, composeService, isCompose = cf, cs, ic
+					if composeCfgErr != nil {
+						extractOpts.ComposeMountErr = composeCfgErr
+					} else {
+						mounts, mErr := loadComposeServiceMountsAtHead(rx, rng.Head, symlinkSet, composeFiles, composeService)
+						extractOpts.ComposeMounts = mounts
+						extractOpts.ComposeMountErr = mErr
+						extractOpts.HasComposeMounts = mErr == nil
+					}
 				}
 			}
-			refs, parseErr := scanner.ExtractHookRefsWithOptions(manifestPath, data, extractOpts)
+			var refs []scanner.HookRef
+			var parseErr error
+			if isDynamicYarnEnv {
+				refs, parseErr = scanner.ExtractYarnDotEnvHookRefs(manifestPath, data)
+			} else {
+				refs, parseErr = scanner.ExtractHookRefsWithOptions(manifestPath, data, extractOpts)
+			}
 			if parseErr != nil {
 				if !reportedVLT014[manifestPath] {
 					reportedVLT014[manifestPath] = true
@@ -1646,6 +1713,89 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				if len(refs) == 0 {
 					continue
 				}
+			}
+			// Recursively enqueue custom Yarn injected env files (e.g. `.env.custom` configured
+			// by `injectEnvironmentFiles` or `YARN_INJECT_ENVIRONMENT_FILES`) so preloads and
+			// scripts referenced inside unchanged custom env files are also watched.
+			for _, ref := range refs {
+				if ref.Trigger != "Yarn injectEnvironmentFiles" &&
+					ref.Trigger != "Yarn env injectEnvironmentFiles" &&
+					!(ref.Trigger == "Yarn environment file" && !strings.EqualFold(path.Base(ref.TargetPath), ".env.yarn")) {
+					continue
+				}
+				if ref.CaseInsensitive {
+					ensureTrackedIndex()
+				}
+				resolvedEnv, _, unsafeReason := resolveHookTargetInRepo(rx, rng.Head, symlinkSet, symlinkByLower, trackedPrefixesByLower, ref.TargetPath, ref.CaseInsensitive)
+				if unsafeReason != "" {
+					covKey := "yarn-env-resolve:" + manifestPath + "|" + ref.TargetPath
+					if !reportedVLT014[covKey] {
+						reportedVLT014[covKey] = true
+						res.NewFindings = append(res.NewFindings, finding.Finding{
+							RuleID:      "VLT014",
+							Severity:    finding.SeverityHigh,
+							Category:    "coverage",
+							Title:       "Yarn injected environment file could not be resolved safely",
+							Detail:      fmt.Sprintf("referenced by %s: %s", manifestPath, lockfile.RedactErrorText(unsafeReason)),
+							File:        manifestPath,
+							Fingerprint: covKey,
+						})
+					}
+					continue
+				}
+				if resolvedEnv == "" || seenDynamicYarnEnv[resolvedEnv] {
+					continue
+				}
+				ex, isSym, exErr := pathExistsAtHead(rx, rng.Head, resolvedEnv, symlinkSet)
+				if exErr != nil {
+					if !reportedVLT014[resolvedEnv] {
+						reportedVLT014[resolvedEnv] = true
+						res.NewFindings = append(res.NewFindings, finding.Finding{
+							RuleID:   "VLT014",
+							Severity: finding.SeverityHigh,
+							Category: "coverage",
+							Title:    "Yarn injected environment file could not be inspected",
+							Detail:   lockfile.RedactErrorText(exErr.Error()),
+							File:     resolvedEnv,
+						})
+					}
+					continue
+				}
+				if isSym {
+					if !reportedVLT014[resolvedEnv] {
+						reportedVLT014[resolvedEnv] = true
+						res.NewFindings = append(res.NewFindings, finding.Finding{
+							RuleID:   "VLT014",
+							Severity: finding.SeverityHigh,
+							Category: "coverage",
+							Title:    "Symlinked Yarn injected environment file could not be inspected",
+							Detail:   "vetlo does not follow symlinks; inspect injected environment file manually",
+							File:     resolvedEnv,
+						})
+					}
+					continue
+				}
+				if !ex {
+					continue
+				}
+				if dynamicYarnEnvCount >= maxDynamicYarnEnvFiles {
+					if !dynamicYarnEnvOverflow {
+						dynamicYarnEnvOverflow = true
+						res.NewFindings = append(res.NewFindings, finding.Finding{
+							RuleID:      "VLT014",
+							Severity:    finding.SeverityHigh,
+							Category:    "coverage",
+							Title:       "Yarn injected environment file expansion exceeded safety limit",
+							Detail:      fmt.Sprintf("more than %d custom Yarn injected env files referenced; inspect remaining env files manually", maxDynamicYarnEnvFiles),
+							File:        manifestPath,
+							Fingerprint: "yarn-env-expansion-limit:" + manifestPath,
+						})
+					}
+					continue
+				}
+				seenDynamicYarnEnv[resolvedEnv] = true
+				dynamicYarnEnvCount++
+				manifestQueue = append(manifestQueue, manifestQueueItem{path: resolvedEnv, isYarnDotEnv: true})
 			}
 			// pnpm 11 stopped reading `pnpmfile=` from .npmrc: when a sibling package.json
 			// positively pins pnpm >= 11, drop inactive .npmrc pnpmfile hook refs so editing
@@ -4197,6 +4347,176 @@ func diffRemovedPrivateNPMRCScopes(filePath string, headData []byte, baseFinding
 			Source:      fallbackOrigin,
 			RawSource:   fallbackRaw,
 			Fingerprint: "npmrc-removed:" + k + "=" + bf.Source + "->" + fallbackOrigin,
+		})
+	}
+	return out
+}
+
+func diffSHA256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// diffRemovedYarnRegistries reports VLT004 when a diff removes a private registry mapping
+// from .yarnrc.yml or .yarnrc (or reverts it to a standard public registry) and the effective
+// head fallback registry differs from the removed mapping.
+func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML bool) []finding.Finding {
+	var baseRegs, headRegs map[string]string
+	var headDefault string
+	var baseUncertain, headUncertain bool
+	if isYML {
+		baseRegs, _, baseUncertain = scanner.ExtractYarnRCYMLRegistries(baseData)
+		headRegs, headDefault, headUncertain = scanner.ExtractYarnRCYMLRegistries(headData)
+	} else {
+		baseRegs, _, baseUncertain = scanner.ExtractYarnRCV1Registries(baseData)
+		headRegs, headDefault, headUncertain = scanner.ExtractYarnRCV1Registries(headData)
+	}
+
+	cfgName := ".yarnrc"
+	if isYML {
+		cfgName = ".yarnrc.yml"
+	}
+
+	var out []finding.Finding
+	if baseUncertain {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       fmt.Sprintf("Baseline %s had unparseable registry settings (incomplete diff comparison)", cfgName),
+			Detail:      fmt.Sprintf("baseline %s contained unsupported syntax; verify no registry mapping was silently removed", cfgName),
+			File:        filePath,
+			Fingerprint: "yarnrc-base-unparseable:" + filePath,
+		})
+	}
+
+	// Nested Yarn configs inherit removed registry keys (e.g. npmPublishRegistry,
+	// npmAuditRegistry, npmScopes.*, or npmRegistryServer) from ancestor .yarnrc.yml /
+	// .yarnrc files BEFORE falling back to another key in the same file. Whenever a key
+	// is removed from a nested config, its effective inherited destination is uncertain
+	// and must never be skipped via sameRegistryURL or suppressed by allow_registries.
+	normFile := filepath.ToSlash(strings.TrimPrefix(filePath, "./"))
+	isNestedCfg := path.Dir(normFile) != "." && path.Dir(normFile) != ""
+
+	keys := make([]string, 0, len(baseRegs))
+	for k := range baseRegs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		baseURL := baseRegs[k]
+		// Only flag removal of non-standard (private/custom) registry mappings.
+		if scanner.IsStandardYarnRegistryURL(baseURL) {
+			continue
+		}
+		// Classic command-scoped registry flags (e.g. --install.registry) also suppress
+		// standard public URLs in head scan via normalized key "registry".
+		isTopLevel := k == "npmRegistryServer" || k == "npmPublishRegistry" || k == "npmAuditRegistry" || k == "registry" ||
+			(!isYML && scanner.NormalizeYarnRCV1Key(k) == "registry")
+		headURL, keyStillPresent := headRegs[k]
+		if keyStillPresent {
+			// If head still has a non-standard URL for this key, diffFindings reports any URL change.
+			// If a top-level or Classic command-scoped registry reverted to a standard registry URL
+			// (which head scan suppresses), fall through to report the redirect back to public default.
+			if !(isTopLevel && scanner.IsStandardYarnRegistryURL(headURL)) {
+				continue
+			}
+		}
+
+		// Determine effective head fallback registry for this key. When a key is completely
+		// removed from a nested config, an ancestor RC file can still supply that exact key
+		// before falling back to this file's npmRegistryServer.
+		fallbackRaw := headDefault
+		inheritedFallbackUncertain := false
+		if keyStillPresent {
+			fallbackRaw = headURL
+		} else if isNestedCfg {
+			inheritedFallbackUncertain = true
+		} else if isYML {
+			if strings.HasSuffix(k, ".npmPublishRegistry") {
+				if pub, ok := headRegs["npmPublishRegistry"]; ok {
+					fallbackRaw = pub
+				}
+			} else if strings.HasSuffix(k, ".npmAuditRegistry") {
+				if aud, ok := headRegs["npmAuditRegistry"]; ok {
+					fallbackRaw = aud
+				}
+			}
+		}
+
+		safeKey := scanner.FormatYarnSafeLabel(k, 80)
+		if headUncertain {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       fmt.Sprintf("%s removed registry mapping %s with uncertain fallback", cfgName, safeKey),
+				Detail:      fmt.Sprintf("%s was removed from %s while head contains unsupported syntax; verify effective fallback registry manually", safeKey, filePath),
+				File:        filePath,
+				Fingerprint: "yarnrc-removed-uncertain:" + diffSHA256Hex(k),
+			})
+			continue
+		}
+		if !inheritedFallbackUncertain && sameRegistryURL(baseURL, fallbackRaw) {
+			continue
+		}
+
+		baseOrigin := scanner.FormatYarnRemoteEndpoint(baseURL)
+		fallbackOrigin := scanner.FormatYarnRemoteEndpoint(fallbackRaw)
+		rawSrc := ""
+		noAllow := true
+		if inheritedFallbackUncertain {
+			fallbackOrigin = "(inherited ancestor or https://registry.yarnpkg.com)"
+		} else if scanner.IsCleanAllowableYarnRegistryURL(fallbackRaw) {
+			rawSrc = strings.TrimSpace(fallbackRaw)
+			noAllow = false
+		}
+		out = append(out, finding.Finding{
+			RuleID:          "VLT004",
+			Severity:        finding.SeverityHigh,
+			Title:           fmt.Sprintf("%s removed private registry mapping %s", cfgName, safeKey),
+			Detail:          fmt.Sprintf("%s: %s -> %s (removing private registry redirects installs/audits to fallback registry)", safeKey, baseOrigin, fallbackOrigin),
+			File:            filePath,
+			Ecosystem:       string(lockfile.EcosystemNPM),
+			Source:          fallbackOrigin,
+			RawSource:       rawSrc,
+			NoRegistryAllow: noAllow,
+			Fingerprint:     "yarnrc-removed:" + diffSHA256Hex(k+"\x00"+baseURL+"\x00"+fallbackOrigin+"\x00"+fallbackRaw),
+		})
+	}
+	return out
+}
+
+// diffYarnRCYMLActivationRemovals reports when a diff removes hardening toggles in .yarnrc.yml
+// (ignorePath: true or explicit empty injectEnvironmentFiles: []) that can reactivate an
+// inherited yarnPath or pre-existing .env.yarn without modifying the target file itself.
+func diffYarnRCYMLActivationRemovals(filePath string, baseData, headData []byte) []finding.Finding {
+	baseSt := scanner.ExtractYarnRCYMLActivationState(baseData)
+	headSt := scanner.ExtractYarnRCYMLActivationState(headData)
+	var out []finding.Finding
+	if baseSt.IgnorePathTrue && !headSt.IgnorePathTrue && !headSt.Uncertain {
+		// If both base and head define yarnPath in this same file, yarnPath's own fingerprint
+		// already surfaces the ignorePath activation in diffFindings.
+		if !(baseSt.HasYarnPath && headSt.HasYarnPath) {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityHigh,
+				Title:       ".yarnrc.yml removed or disabled ignorePath safeguard",
+				Detail:      "removing ignorePath: true can activate a yarnPath executable configured in this or an ancestor/child .yarnrc.yml",
+				File:        filePath,
+				Fingerprint: "yarnrc-removed-ignorePath:" + filePath,
+			})
+		}
+	}
+	if baseSt.InjectEnvExplicitZero && !headSt.InjectEnvExplicitZero && !headSt.Uncertain {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT008",
+			Severity:    finding.SeverityHigh,
+			Title:       ".yarnrc.yml re-enabled environment file injection",
+			Detail:      "removing injectEnvironmentFiles: [] restores default .env.yarn loading",
+			File:        filePath,
+			Fingerprint: "yarnrc-reenabled-injectEnv:" + filePath,
 		})
 	}
 	return out

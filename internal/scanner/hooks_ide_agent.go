@@ -34,19 +34,20 @@ func (b *vsCodeExpandBudget) consume(n int) error {
 }
 
 type vsCodeHookSink struct {
-	norm               string
-	opts               HookExtractOptions
-	addCmd             func(ruleID, trigger, hookName, cmd, baseDir, wsRoot string, windowsSep bool, allowWinFallback ...bool)
-	addArgs            func(ruleID, trigger, hookName string, args []string, baseDir, wsRoot string, execForm, windowsSep bool, allowWinFallback ...bool)
-	addCmdWithPkgMode  func(ruleID, trigger, hookName, cmd, baseDir, wsRoot string, windowsSep, suppressBackslashAmbig, allowPkgScripts bool)
-	addArgsWithPkgMode func(ruleID, trigger, hookName string, args []string, baseDir, wsRoot string, execForm, windowsSep, suppressBackslashAmbig, allowPkgScripts bool)
-	addDelegatedPkgRef func(ruleID, trigger, hookName, pkgDir, manager, scriptName string, extraArgs []string, caseInsensitive, isContainer bool, dcBaseDir, dcWsTarget, dcWsSource string, dcExtra []DevcontainerExtraMount)
-	extractMCP         func(root map[string]any, baseDir, wsRoot string)
-	extractRiskyEnv    func(ruleID, trigger, hookPrefix string, envMap map[string]any, baseDir, wsRoot string, platformOnlyWin, platformOnlyPOSIX bool)
-	addDirectTarget    func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool)
-	hasBunCall         func(calls []delegatedNPMCall) bool
-	setCoverageErr     func(err error)
-	refCountExceeded   func() bool
+	norm                string
+	opts                HookExtractOptions
+	addCmd              func(ruleID, trigger, hookName, cmd, baseDir, wsRoot string, windowsSep bool, allowWinFallback ...bool)
+	addArgs             func(ruleID, trigger, hookName string, args []string, baseDir, wsRoot string, execForm, windowsSep bool, allowWinFallback ...bool)
+	addCmdWithPkgMode   func(ruleID, trigger, hookName, cmd, baseDir, wsRoot string, windowsSep, suppressBackslashAmbig, allowPkgScripts bool)
+	addArgsWithPkgMode  func(ruleID, trigger, hookName string, args []string, baseDir, wsRoot string, execForm, windowsSep, suppressBackslashAmbig, allowPkgScripts bool)
+	addDelegatedPkgRef  func(ruleID, trigger, hookName, pkgDir, manager, scriptName string, extraArgs []string, caseInsensitive, isContainer bool, dcBaseDir, dcWsTarget, dcWsSource string, dcExtra []DevcontainerExtraMount)
+	extractMCP          func(root map[string]any, baseDir, wsRoot string)
+	extractRiskyEnv     func(ruleID, trigger, hookPrefix string, envMap map[string]any, baseDir, wsRoot string, platformOnlyWin, platformOnlyPOSIX bool)
+	addDirectTarget     func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool)
+	addNodeModuleTarget func(ruleID, trigger, hookName, targetPath string, dirOnly, caseInsensitive bool)
+	hasBunCall          func(calls []delegatedNPMCall) bool
+	setCoverageErr      func(err error)
+	refCountExceeded    func() bool
 }
 
 // extractVSCodeSettingsHookRefs extracts repository-local executable targets from a

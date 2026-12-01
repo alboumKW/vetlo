@@ -2,12 +2,14 @@ package scanner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/alboumKW/vetlo/internal/finding"
 	"github.com/alboumKW/vetlo/internal/lockfile"
@@ -62,94 +64,238 @@ func isGeminiRiskyEnvKey(key string) bool {
 	case "GEMINI_CLI_IDE_SERVER_STDIO_COMMAND",
 		"GEMINI_CLI_IDE_SERVER_STDIO_ARGS",
 		"GEMINI_CLI_SYSTEM_SETTINGS_PATH",
-		"GEMINI_CLI_SYSTEM_DEFAULTS_PATH":
+		"GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+		"GEMINI_SANDBOX_PROXY_COMMAND",
+		"GEMINI_SANDBOX",
+		"GEMINI_SANDBOX_IMAGE",
+		"SANDBOX_FLAGS",
+		"SANDBOX_MOUNTS",
+		"SEATBELT_PROFILE",
+		"BUILD_SANDBOX":
 		return true
 	default:
 		return false
 	}
 }
 
-// scanGeminiEnvFile audits .gemini/.env files loaded automatically by Gemini CLI
-// for execution-influencing environment variables (such as NODE_OPTIONS, LD_PRELOAD,
-// BASH_ENV, or GEMINI_CLI_IDE_SERVER_STDIO_COMMAND). Raw values are omitted from Detail.
-func scanGeminiEnvFile(relPath string, data []byte) []finding.Finding {
+func isJSHorizSpaceRune(r rune) bool {
+	switch r {
+	case ' ', '\t', '\v', '\f', '\u00A0', '\u1680', '\u202F', '\u205F', '\u3000', '\uFEFF':
+		return true
+	}
+	return r >= '\u2000' && r <= '\u200A'
+}
+
+func trimLeftJSHorizSpace(s string) string {
+	for len(s) > 0 {
+		r, sz := utf8.DecodeRuneInString(s)
+		if r == utf8.RuneError && sz == 1 {
+			break
+		}
+		if !isJSHorizSpaceRune(r) {
+			break
+		}
+		s = s[sz:]
+	}
+	return s
+}
+
+func trimRightJSHorizSpace(s string) string {
+	for len(s) > 0 {
+		r, sz := utf8.DecodeLastRuneInString(s)
+		if r == utf8.RuneError && sz == 1 {
+			break
+		}
+		if !isJSHorizSpaceRune(r) {
+			break
+		}
+		s = s[:len(s)-sz]
+	}
+	return s
+}
+
+func isGeminiDotEnvKeyByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+}
+
+type geminiDotEnvEntry struct {
+	key  string
+	val  string
+	line int
+}
+
+// parseStrictGeminiDotEnv parses .gemini/.env strictly to match Gemini CLI's dotenv 17.x
+// parser while failing closed on ambiguous forms (bare CR, NUL, U+2028/U+2029, colon-form
+// `KEY: v`, backticks, multiline/unterminated quotes, backslash escapes other than \n/\r,
+// continuation lines without `=`, or case-colliding keys).
+func parseStrictGeminiDotEnv(data []byte) ([]geminiDotEnvEntry, error) {
+	const (
+		maxLines = 16384
+		maxKeys  = 4096
+	)
 	for i := 0; i < len(data); i++ {
+		if data[i] == 0 {
+			return nil, errors.New("NUL byte in .gemini/.env")
+		}
 		if data[i] == '\r' && (i+1 >= len(data) || data[i+1] != '\n') {
-			return []finding.Finding{{
-				RuleID:      "VLT014",
-				Severity:    finding.SeverityHigh,
-				Title:       "Gemini .env file uses unsupported bare-CR line endings (fail-closed)",
-				Detail:      "inspect Gemini .env file manually",
-				File:        relPath,
-				Fingerprint: "gemini-env-cr=" + sha256Hex(string(data)),
-			}}
+			return nil, errors.New("unsupported bare-CR line ending in .gemini/.env")
 		}
 	}
-	text := strings.TrimPrefix(string(data), "\uFEFF")
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-
-	type envEntry struct {
-		key  string
-		val  string
-		line int
+	if !utf8.Valid(data) {
+		return nil, errors.New("invalid UTF-8 in .gemini/.env")
 	}
-	var entries []envEntry
-	lines := strings.Split(text, "\n")
-	for i := 0; i < len(lines); i++ {
-		lineNum := i + 1
-		trimmed := strings.TrimSpace(lines[i])
+	text := string(data)
+	for i := 0; i < len(text); {
+		r, sz := utf8.DecodeRuneInString(text[i:])
+		if r == '\u2028' || r == '\u2029' {
+			return nil, errors.New("unsupported Unicode line separator in .gemini/.env")
+		}
+		i += sz
+	}
+
+	var entries []geminiDotEnvEntry
+	byKey := map[string]int{}
+	byLower := map[string]string{}
+
+	lineNum := 0
+	for pos := 0; pos <= len(text); {
+		lineNum++
+		if lineNum > maxLines {
+			return nil, errors.New("line limit exceeded in .gemini/.env")
+		}
+		nl := strings.IndexByte(text[pos:], '\n')
+		var rawLine string
+		if nl < 0 {
+			rawLine = text[pos:]
+			pos = len(text) + 1
+		} else {
+			rawLine = text[pos : pos+nl]
+			pos += nl + 1
+		}
+		rawLine = strings.TrimSuffix(rawLine, "\r")
+
+		// Trim ECMA-262 horizontal whitespace (including mid-file U+FEFF) matching dotenv's `\s`.
+		trimmed := trimRightJSHorizSpace(trimLeftJSHorizSpace(rawLine))
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "export ") || strings.HasPrefix(trimmed, "export\t") {
-			trimmed = strings.TrimSpace(trimmed[len("export"):])
+		if strings.HasPrefix(trimmed, "export") && len(trimmed) > len("export") {
+			afterExport := trimmed[len("export"):]
+			stripped := trimLeftJSHorizSpace(afterExport)
+			if len(stripped) < len(afterExport) {
+				trimmed = stripped
+			}
 		}
-		eq := strings.IndexByte(trimmed, '=')
-		if eq <= 0 {
-			continue
+
+		// Validate key strictly BEFORE inspecting separator or value so value bytes never leak.
+		keyEnd := 0
+		for keyEnd < len(trimmed) && isGeminiDotEnvKeyByte(trimmed[keyEnd]) {
+			keyEnd++
 		}
-		key := strings.TrimSpace(trimmed[:eq])
-		val := strings.TrimSpace(trimmed[eq+1:])
-		if len(val) > 0 && (val[0] == '"' || val[0] == '\'') {
-			q := val[0]
-			var buf strings.Builder
-			buf.WriteString(val[1:])
-			closed := false
-			checkClose := func(s string) (string, bool) {
-				for j := 0; j < len(s); j++ {
-					if q == '"' && s[j] == '\\' && j+1 < len(s) {
-						j++
+		if keyEnd == 0 {
+			return nil, fmt.Errorf("line %d: invalid key syntax in .gemini/.env", lineNum)
+		}
+		key := trimmed[:keyEnd]
+		rest := trimLeftJSHorizSpace(trimmed[keyEnd:])
+		if rest == "" {
+			return nil, fmt.Errorf("line %d: malformed assignment in .gemini/.env", lineNum)
+		}
+		if rest[0] == ':' {
+			return nil, fmt.Errorf("line %d: unsupported colon-form assignment in .gemini/.env", lineNum)
+		}
+		if rest[0] != '=' {
+			return nil, fmt.Errorf("line %d: malformed assignment in .gemini/.env", lineNum)
+		}
+
+		rawVal := trimLeftJSHorizSpace(rest[1:])
+		var val string
+		if len(rawVal) > 0 && rawVal[0] == '`' {
+			return nil, fmt.Errorf("line %d: unsupported backtick-quoted value in .gemini/.env", lineNum)
+		}
+		if len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
+			q := rawVal[0]
+			closedAt := -1
+			var b strings.Builder
+			for i := 1; i < len(rawVal); i++ {
+				if rawVal[i] == '\\' {
+					if q == '\'' {
+						if i+1 < len(rawVal) && rawVal[i+1] == '\'' {
+							return nil, fmt.Errorf("line %d: unsupported escaped quote in single-quoted .gemini/.env value", lineNum)
+						}
+						b.WriteByte('\\')
 						continue
 					}
-					if s[j] == q {
-						return s[:j], true
+					if i+1 >= len(rawVal) {
+						return nil, fmt.Errorf("line %d: dangling backslash in double-quoted .gemini/.env value", lineNum)
+					}
+					switch rawVal[i+1] {
+					case 'n':
+						b.WriteByte('\n')
+						i++
+						continue
+					case 'r':
+						b.WriteByte('\r')
+						i++
+						continue
+					default:
+						return nil, fmt.Errorf("line %d: unsupported backslash escape in double-quoted .gemini/.env value", lineNum)
 					}
 				}
-				return s, false
-			}
-			if inner, ok := checkClose(buf.String()); ok {
-				val = inner
-				closed = true
-			} else {
-				for !closed && i+1 < len(lines) {
-					i++
-					buf.WriteByte('\n')
-					if inner, ok := checkClose(lines[i]); ok {
-						buf.WriteString(inner)
-						val = buf.String()
-						closed = true
-					} else {
-						buf.WriteString(lines[i])
-					}
+				if rawVal[i] == q {
+					closedAt = i
+					break
 				}
-				if !closed {
-					val = buf.String()
-				}
+				b.WriteByte(rawVal[i])
 			}
-		} else if hash := strings.IndexByte(val, '#'); hash >= 0 {
-			val = strings.TrimSpace(val[:hash])
+			if closedAt < 0 {
+				return nil, fmt.Errorf("line %d: unterminated or multiline quoted value in .gemini/.env", lineNum)
+			}
+			trailing := trimLeftJSHorizSpace(rawVal[closedAt+1:])
+			if trailing != "" && !strings.HasPrefix(trailing, "#") {
+				return nil, fmt.Errorf("line %d: unexpected trailing content after quoted value in .gemini/.env", lineNum)
+			}
+			val = b.String()
+		} else {
+			unquoted := rawVal
+			if hash := strings.IndexByte(unquoted, '#'); hash >= 0 {
+				unquoted = unquoted[:hash]
+			}
+			val = trimRightJSHorizSpace(unquoted)
 		}
-		entries = append(entries, envEntry{key: key, val: val, line: lineNum})
+
+		lk := strings.ToLower(key)
+		if prevKey, seenLower := byLower[lk]; seenLower && prevKey != key {
+			return nil, fmt.Errorf("line %d: case-colliding duplicate key in .gemini/.env", lineNum)
+		}
+		if existingIdx, ok := byKey[key]; ok {
+			entries[existingIdx] = geminiDotEnvEntry{key: key, val: val, line: lineNum}
+			continue
+		}
+		if len(entries) >= maxKeys {
+			return nil, errors.New("key limit exceeded in .gemini/.env")
+		}
+		byKey[key] = len(entries)
+		byLower[lk] = key
+		entries = append(entries, geminiDotEnvEntry{key: key, val: val, line: lineNum})
+	}
+	return entries, nil
+}
+
+// scanGeminiEnvFile audits .gemini/.env files loaded automatically by Gemini CLI
+// for execution-influencing environment variables (such as NODE_OPTIONS, LD_PRELOAD,
+// BASH_ENV, GEMINI_CLI_IDE_SERVER_STDIO_COMMAND, or GEMINI_SANDBOX_PROXY_COMMAND).
+// Ambiguous dotenv syntax fails closed with HIGH VLT014. Raw values are omitted from Detail.
+func scanGeminiEnvFile(relPath string, data []byte) []finding.Finding {
+	entries, err := parseStrictGeminiDotEnv(data)
+	if err != nil {
+		return []finding.Finding{{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Title:       "Malformed or ambiguous .gemini/.env could not be parsed safely",
+			Detail:      err.Error(),
+			File:        relPath,
+			Fingerprint: "gemini-env-malformed=" + sha256Hex(string(data)),
+		}}
 	}
 
 	var out []finding.Finding

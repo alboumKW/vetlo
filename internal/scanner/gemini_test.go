@@ -764,6 +764,33 @@ func TestGeminiEnvFileAndLinearEnvSyntax(t *testing.T) {
 		t.Fatalf("expected 0 findings on benign .gemini/.env, got %+v", benign)
 	}
 
+	// P1-A: ambiguous dotenv shapes that dotenv 17.x accepts must either fail closed with HIGH VLT014
+	// or detect the risky key as HIGH VLT007 (never exit clean with 0 findings).
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"colon_separator", "NODE_OPTIONS: --require ./evil.js\n", "VLT014"},
+		{"next_line_quoted_value", "NODE_OPTIONS=\n\"--require ./evil.js\"\n", "VLT014"},
+		{"unclosed_quote_earlier", "GREETING=\"hello\nNODE_OPTIONS=--require ./evil.js\n", "VLT014"},
+		{"escaped_quote_earlier", "GREETING=\"hello\\\"\nNODE_OPTIONS=--require ./evil.js\n", "VLT014"},
+		{"backtick_value", "NODE_OPTIONS=`--require ./evil.js`\n", "VLT014"},
+		{"midfile_bom_before_key", "APP=1\n\uFEFFNODE_OPTIONS=--require ./evil.js\n", "VLT007"},
+		{"unicode_nbsp_export", "export\u00A0NODE_OPTIONS=--require ./evil.js\n", "VLT007"},
+	} {
+		fsShape := ScanFile(".gemini/.env", []byte(tc.raw))
+		if len(fsShape) != 1 || fsShape[0].RuleID != tc.want || fsShape[0].Severity != finding.SeverityHigh {
+			t.Fatalf("%s: expected HIGH %s, got %+v", tc.name, tc.want, fsShape)
+		}
+	}
+
+	// P1-B: GEMINI_SANDBOX_PROXY_COMMAND and related sandbox env vars must emit HIGH VLT007.
+	fsSandbox := ScanFile(".gemini/.env", []byte("GEMINI_SANDBOX=true\nGEMINI_SANDBOX_PROXY_COMMAND=sh ./tools/proxy.sh\n"))
+	if len(fsSandbox) != 2 || fsSandbox[0].RuleID != "VLT007" || fsSandbox[1].RuleID != "VLT007" {
+		t.Fatalf("expected 2 HIGH VLT007 findings for sandbox env vars, got %+v", fsSandbox)
+	}
+
 	// Unclosed `${${${...` must run in strictly linear time (no quadratic IndexByte scan).
 	longUnclosed := strings.Repeat("${", 100000)
 	if hasGeminiEnvVarSyntax(longUnclosed) {

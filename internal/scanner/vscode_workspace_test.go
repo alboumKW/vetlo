@@ -3,6 +3,7 @@ package scanner
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -1387,12 +1388,93 @@ func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
 			t.Fatalf("expected 200 VLT006 findings (0 conflict VLT014 on unreferenced conflicts), got %d", len(dosFS))
 		}
 
-		// P3: Absolute Windows drive letter C:/Users/me/proj must not trigger ambiguous ADS VLT014.
-		if hasAmbiguousWindowsFolderSegment("C:/Users/me/proj") {
-			t.Fatalf("absolute Windows drive prefix C:/Users/me/proj should not be flagged as NTFS stream")
+		// P3: Absolute Windows drive letter C:/Users/me/proj must not trigger ambiguous ADS VLT014,
+		// while bare drive-relative "C:" / "c:" and NTFS streams after drive prefix MUST be flagged.
+		if hasAmbiguousWindowsFolderSegment("C:/Users/me/proj") || hasAmbiguousWindowsFolderSegment(`C:\`) {
+			t.Fatalf("absolute Windows drive prefix should not be flagged as ambiguous")
 		}
-		if !hasAmbiguousWindowsFolderSegment("C:/Users/me/sub::$DATA") {
-			t.Fatalf("NTFS stream after drive prefix must still be flagged")
+		for _, badDrv := range []string{"C:", "c:", "C:sub", "C:/Users/me/sub::$DATA"} {
+			if !hasAmbiguousWindowsFolderSegment(badDrv) {
+				t.Fatalf("drive-relative or ADS path %q must be flagged as ambiguous", badDrv)
+			}
+		}
+
+		// R4 P1-1 & P1-2: Long dotted key conflict index + repeated unbalanced `${` stay strictly linear.
+		longDotted := strings.Repeat("a", 200000) + strings.Repeat(".", 100000)
+		wsLongDot := []byte(`{"folders":[{"path":"."}],"settings":{"` + longDotted + `":1},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"echo ${config:` + longDotted + `}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		if fsLong := ScanFile("longdot.code-workspace", wsLongDot); !hasRule(fsLong, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 on long dotted conflicted key, got %+v", fsLong)
+		}
+		unbal := strings.Repeat("${", 100000)
+		tasksUnbal := []byte(`{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"` + unbal + `","runOptions":{"runOn":"folderOpen"}}]}`)
+		if fsUnbal := ScanFile(".vscode/tasks.json", tasksUnbal); len(fsUnbal) != 1 || fsUnbal[0].RuleID != "VLT006" {
+			t.Fatalf("expected single VLT006 on unbalanced ${ command, got %+v", fsUnbal)
 		}
 	})
+}
+
+func TestVSCodeConflictTrieAndBraceTableEquivalence(t *testing.T) {
+	refHits := func(paths map[string]bool, key string) bool {
+		if len(paths) == 0 || key == "" {
+			return false
+		}
+		for p := range paths {
+			if p == key {
+				return true
+			}
+			if len(key) > len(p) && key[:len(p)] == p && key[len(p)] == '.' {
+				return true
+			}
+			if len(p) > len(key) && p[:len(key)] == key && p[len(key)] == '.' {
+				return true
+			}
+		}
+		return false
+	}
+	randKey := func(r *rand.Rand, alpha string, max int) string {
+		n := 1 + r.Intn(max)
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alpha[r.Intn(len(alpha))]
+		}
+		return string(b)
+	}
+
+	r1 := rand.New(rand.NewSource(1))
+	for iter := 0; iter < 5000; iter++ {
+		paths := map[string]bool{}
+		for i := r1.Intn(6); i > 0; i-- {
+			paths[randKey(r1, "ab.[]", 7)] = true
+		}
+		idx := newVSCodeConflictIndex(paths)
+		for j := 0; j < 20; j++ {
+			k := randKey(r1, "ab.[]", 8)
+			if got, want := vsCodeKeyHitsConflict(idx, k), refHits(paths, k); got != want {
+				t.Fatalf("paths=%v key=%q got %v want %v", paths, k, got, want)
+			}
+		}
+	}
+
+	r2 := rand.New(rand.NewSource(2))
+	for iter := 0; iter < 10000; iter++ {
+		s := randKey(r2, "${}a", 24)
+		var ends []int32
+		tbl := vsCodeBraceEnds(s)
+		for p := 0; p+1 < len(s); p++ {
+			if s[p] != '$' || s[p+1] != '{' {
+				continue
+			}
+			want := vsCodeVarTokenEnd(s[p+2:])
+			got := -1
+			if e := tbl[p+1]; e >= 0 {
+				got = int(e) - (p + 2)
+			}
+			if got != want {
+				t.Fatalf("s=%q p=%d table %d direct %d", s, p, got, want)
+			}
+			if g2 := vsCodeVarTokenEndAt(s, p, &ends); g2 != want {
+				t.Fatalf("s=%q p=%d lazy %d direct %d", s, p, g2, want)
+			}
+		}
+	}
 }

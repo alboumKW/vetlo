@@ -414,7 +414,7 @@ type vsCodeRewriteOpts struct {
 	folderRoot         string
 	namedFolders       map[string][]vsCodeNamedFolder
 	settingsTree       map[string]any
-	settingsConflicts  map[string]bool
+	settingsConflicts  *vsCodeConflictIndex
 	posixMode          bool
 	budget             *vsCodeExpandBudget
 	usedUnscopedFolder bool
@@ -555,6 +555,7 @@ func rewriteVSCodeWorkspaceString(s string, opts *vsCodeRewriteOpts, cfgDepth in
 		}
 	}
 
+	var tokenEnds []int32
 	for i := 0; i < len(s); {
 		idx := strings.Index(s[i:], "${")
 		if idx < 0 {
@@ -570,7 +571,7 @@ func rewriteVSCodeWorkspaceString(s string, opts *vsCodeRewriteOpts, cfgDepth in
 		}
 		start := i + idx
 		rest := s[start+2:]
-		closeIdx := vsCodeVarTokenEnd(rest)
+		closeIdx := vsCodeVarTokenEndAt(s, start, &tokenEnds)
 		if closeIdx < 0 {
 			recordErr(errors.New("unterminated VS Code variable reference"))
 			if err := writeChunk("${"); err != nil {
@@ -1006,10 +1007,11 @@ func extractVSCodeWorkspaceHookRefs(sink *vsCodeHookSink, data []byte) error {
 	if wsFolders.parseErr != nil {
 		return fmt.Errorf("parse %s: %w", sink.norm, wsFolders.parseErr)
 	}
-	tasksDoc, settingsTree, settingsConflicts, mcpMap, sectionErrs := validateVSCodeWorkspaceSections(root)
+	tasksDoc, settingsTree, settingsConflictPaths, mcpMap, sectionErrs := validateVSCodeWorkspaceSections(root)
 	if len(sectionErrs) > 0 {
 		return fmt.Errorf("parse %s: %s", sink.norm, sectionErrs[0])
 	}
+	settingsConflicts := newVSCodeConflictIndex(settingsConflictPaths)
 
 	if !hasActiveLocalVSCodeWorkspaceHooks(tasksDoc, settingsTree, mcpMap) {
 		return nil

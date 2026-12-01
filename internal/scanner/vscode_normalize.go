@@ -106,32 +106,58 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 	}
 	if len(conflicts) == 0 {
 		conflicts = nil
-	} else {
-		origConflicts := make([]string, 0, len(conflicts))
-		for cp, isConflict := range conflicts {
-			if isConflict {
-				origConflicts = append(origConflicts, cp)
-			}
-		}
-		prefixSteps := 0
-		for _, cp := range origConflicts {
-			for i := 0; i < len(cp); i++ {
-				if cp[i] == '.' {
-					prefixSteps++
-					if prefixSteps > maxVSCodeConfigWorkSteps {
-						return nil, nil, fmt.Errorf("%w: conflict index exceeded safety limit", errVSCodeConfigConflict)
-					}
-					p := cp[:i]
-					if _, ok := conflicts[p]; !ok {
-						// false marks a proper dot-prefix of a recorded conflict path
-						// so vsCodeKeyHitsConflict runs in O(len(key)) instead of O(|conflicts|).
-						conflicts[p] = false
-					}
-				}
-			}
-		}
 	}
 	return tree, conflicts, nil
+}
+
+// vsCodeConflictIndex is a segment trie of recorded non-security conflict paths, split on
+// '.' matching VS Code's toValuesTree/getConfigurationValue key splitting. Building it and
+// querying a key both hash each key byte once, keeping cost O(len(key)) regardless of
+// conflict count or dot density.
+type vsCodeConflictIndex struct {
+	edges     map[vsCodeConflictEdge]int32
+	conflict  []bool
+	saturated bool // build hit the work limit: every ${config:} lookup fails closed
+}
+
+type vsCodeConflictEdge struct {
+	parent int32
+	seg    string
+}
+
+func newVSCodeConflictIndex(paths map[string]bool) *vsCodeConflictIndex {
+	if len(paths) == 0 {
+		return nil
+	}
+	idx := &vsCodeConflictIndex{edges: make(map[vsCodeConflictEdge]int32), conflict: []bool{false}}
+	steps := 0
+	for p, isConflict := range paths {
+		if !isConflict {
+			continue
+		}
+		node := int32(0)
+		start := 0
+		for i := 0; i <= len(p); i++ {
+			if i < len(p) && p[i] != '.' {
+				continue
+			}
+			steps++
+			if steps > maxVSCodeConfigWorkSteps {
+				return &vsCodeConflictIndex{saturated: true}
+			}
+			e := vsCodeConflictEdge{parent: node, seg: p[start:i]}
+			child, ok := idx.edges[e]
+			if !ok {
+				child = int32(len(idx.conflict))
+				idx.conflict = append(idx.conflict, false)
+				idx.edges[e] = child
+			}
+			node = child
+			start = i + 1
+		}
+		idx.conflict[node] = true
+	}
+	return idx
 }
 
 func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, isSettings bool, depth int, conflicts map[string]bool) error {
@@ -251,20 +277,31 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 
 // vsCodeKeyHitsConflict reports whether a ${config:<key>} lookup touches any recorded
 // non-security setting prefix/leaf conflict (exact key, an ancestor prefix, or a descendant)
-// in O(len(key)) time using precomputed proper dot-prefix markers.
-func vsCodeKeyHitsConflict(conflicts map[string]bool, key string) bool {
-	if len(conflicts) == 0 || key == "" {
+// in O(len(key)) time using the segment trie.
+func vsCodeKeyHitsConflict(idx *vsCodeConflictIndex, key string) bool {
+	if idx == nil || key == "" {
 		return false
 	}
-	if _, ok := conflicts[key]; ok {
+	if idx.saturated {
 		return true
 	}
-	for i := 0; i < len(key); i++ {
-		if key[i] == '.' && conflicts[key[:i]] {
+	node := int32(0)
+	start := 0
+	for i := 0; i <= len(key); i++ {
+		if i < len(key) && key[i] != '.' {
+			continue
+		}
+		child, ok := idx.edges[vsCodeConflictEdge{parent: node, seg: key[start:i]}]
+		if !ok {
+			return false
+		}
+		if idx.conflict[child] {
 			return true
 		}
+		node = child
+		start = i + 1
 	}
-	return false
+	return true
 }
 
 // lookupVSCodeSettingValue resolves a dotted VS Code setting key (e.g.
@@ -689,7 +726,7 @@ const maxVSCodeConfigWorkSteps = 500000
 type vsCodeSettingsCache struct {
 	tree       map[string]any
 	raw        map[string]any
-	conflicts  map[string]bool
+	conflicts  *vsCodeConflictIndex
 	entries    map[string]vsCodeSettingEntry
 	fullDigest string
 	computed   bool
@@ -707,7 +744,7 @@ func newVSCodeSettingsCacheWithConflicts(tree, raw map[string]any, conflicts map
 	return &vsCodeSettingsCache{
 		tree:      tree,
 		raw:       raw,
-		conflicts: conflicts,
+		conflicts: newVSCodeConflictIndex(conflicts),
 		entries:   make(map[string]vsCodeSettingEntry),
 	}
 }
@@ -1043,6 +1080,7 @@ func scanVSCodeStringVars(s string, seenCfg map[string]bool, hasOtherExecVar *bo
 	if !strings.Contains(s, "${") {
 		return
 	}
+	var ends []int32
 	for i := 0; i < len(s); {
 		idx := strings.Index(s[i:], "${")
 		if idx < 0 {
@@ -1050,7 +1088,7 @@ func scanVSCodeStringVars(s string, seenCfg map[string]bool, hasOtherExecVar *bo
 		}
 		start := i + idx
 		rest := s[start+2:]
-		end := vsCodeVarTokenEnd(rest)
+		end := vsCodeVarTokenEndAt(s, start, &ends)
 		if end < 0 {
 			// VS Code treats an unbalanced `${` as literal text and keeps scanning after it.
 			*hasOtherExecVar = true
@@ -1073,6 +1111,45 @@ func scanVSCodeStringVars(s string, seenCfg map[string]bool, hasOtherExecVar *bo
 		}
 		i = start + 2 + end + 1
 	}
+}
+
+// vsCodeVarTokenEndAt returns the token end relative to s[start+2:] for the "${" at start,
+// or -1 when unbalanced. Balanced tokens scan directly (total work stays linear because the
+// caller skips past them); after the first unbalanced "${" it builds a one-pass brace-match
+// table so repeated unbalanced openers never rescan the string.
+func vsCodeVarTokenEndAt(s string, start int, ends *[]int32) int {
+	if *ends == nil {
+		end := vsCodeVarTokenEnd(s[start+2:])
+		if end >= 0 {
+			return end
+		}
+		*ends = vsCodeBraceEnds(s)
+	}
+	e := (*ends)[start+1]
+	if e < 0 {
+		return -1
+	}
+	return int(e) - (start + 2)
+}
+
+// vsCodeBraceEnds maps every '{' in s to its matching '}' under VS Code's nested-brace
+// counting (-1 when unbalanced) in one O(len(s)) stack pass.
+func vsCodeBraceEnds(s string) []int32 {
+	ends := make([]int32, len(s))
+	stack := make([]int32, 0, 16)
+	for j := 0; j < len(s); j++ {
+		switch s[j] {
+		case '{':
+			ends[j] = -1
+			stack = append(stack, int32(j))
+		case '}':
+			if n := len(stack); n > 0 {
+				ends[stack[n-1]] = int32(j)
+				stack = stack[:n-1]
+			}
+		}
+	}
+	return ends
 }
 
 // vsCodeVarTokenEnd mirrors VS Code's variable token scan (configurationResolverExpression):

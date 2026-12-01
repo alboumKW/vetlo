@@ -39,7 +39,9 @@ func hasAmbiguousWindowsFolderSegment(rawPath string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			continue
 		}
-		if idx == 0 && len(seg) == 2 && seg[1] == ':' && ((seg[0] >= 'A' && seg[0] <= 'Z') || (seg[0] >= 'a' && seg[0] <= 'z')) {
+		// Skip only an absolute drive prefix ("C:/..." or "C:\..."). A bare "C:" is
+		// drive-relative and win32 path.resolve maps it to the workspace file's directory.
+		if idx == 0 && len(seg) == 2 && len(slashed) > 2 && seg[1] == ':' && ((seg[0] >= 'A' && seg[0] <= 'Z') || (seg[0] >= 'a' && seg[0] <= 'z')) {
 			continue
 		}
 		if strings.ContainsRune(seg, ':') {

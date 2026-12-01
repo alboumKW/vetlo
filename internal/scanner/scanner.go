@@ -535,6 +535,9 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	if isGeminiSettingsPath(lower) {
 		out = append(out, scanGeminiSettings(norm, data)...)
 	}
+	if isGeminiEnvPath(lower) {
+		out = append(out, scanGeminiEnvFile(norm, data)...)
+	}
 	if base == "build.rs" {
 		out = append(out, scanBuildRS(norm, data)...)
 	}
@@ -588,7 +591,7 @@ func IsSecurityRelevant(norm string) bool {
 	if base == "package.json" || base == "package.yaml" || base == "package.json5" || base == "binding.gyp" ||
 		base == "build.rs" || base == ".vetlo.json" || base == ".gitmodules" ||
 		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) || isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
-		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) ||
+		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) || isGeminiEnvPath(lower) ||
 		isGitHubWorkflowPath(lower) ||
 		lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||
 		lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") ||

@@ -494,26 +494,28 @@ func TestExtractGeminiSettingsHookRefsAndIsolation(t *testing.T) {
 		"packages/app/scripts/pager.sh",
 		"packages/app/.gemini/hooks/init.sh",
 		"packages/app/pylib",
+		"packages/app/.gemini/.env",
+		"packages/app/.env",
+		".gemini/.env",
+		".env",
 	}
 	for _, w := range want {
 		if !got[w] {
 			t.Fatalf("missing expected extracted target %q; got %v", w, got)
 		}
 	}
-	for _, forbidden := range []string{
-		"packages/app/scripts/inactive-when-http-wins.js",
-		"packages/app/.gemini/.env",
-		"packages/app/.env",
-		".gemini/.env",
-		".env",
-	} {
-		if got[forbidden] {
-			t.Fatalf("did not expect target %q from inactive/inert entry; got %v", forbidden, got)
-		}
+	if got["packages/app/scripts/inactive-when-http-wins.js"] {
+		t.Fatalf("did not expect inactive stdio target when httpUrl wins; got %v", got)
+	}
+	// Remote-only manifest with no env-var headers/URLs must NOT track .env files.
+	remoteOnlyRefs, remoteOnlyErr := ExtractHookRefs("packages/app/.gemini/settings.json", []byte(`{"mcpServers":{"r":{"httpUrl":"https://mcp.example.com/sse"}}}`))
+	if remoteOnlyErr != nil || len(remoteOnlyRefs) != 0 {
+		t.Fatalf("expected 0 refs and nil error for literal remote-only MCP manifest, got refs=%+v err=%v", remoteOnlyRefs, remoteOnlyErr)
 	}
 
-	// Hook with $GEMINI_PROJECT_DIR: Gemini resolves settings env BEFORE hookRunner, so
-	// ExtractHookRefs must extract BOTH the resolved hook script AND .gemini/.env / .env AND fail closed.
+	// Hook with documented $GEMINI_PROJECT_DIR / $GEMINI_CWD: ExtractHookRefs must extract BOTH
+	// the resolved hook script AND .gemini/.env / .env cleanly (err == nil) so unrelated PRs do
+	// not fail with spurious VLT014 while any PR adding/editing .gemini/.env or .env is caught.
 	projRefs, projErr := ExtractHookRefs("packages/app/.gemini/settings.json", []byte(`{
 		"hooks": {
 			"SessionStart": [{
@@ -524,8 +526,8 @@ func TestExtractGeminiSettingsHookRefsAndIsolation(t *testing.T) {
 			}]
 		}
 	}`))
-	if projErr == nil {
-		t.Fatalf("expected fail-closed coverage error for env-expandable $GEMINI_PROJECT_DIR hook")
+	if projErr != nil {
+		t.Fatalf("expected nil error for documented $GEMINI_PROJECT_DIR hook when env files are tracked, got %v", projErr)
 	}
 	projGot := map[string]bool{}
 	for _, r := range projRefs {
@@ -541,6 +543,37 @@ func TestExtractGeminiSettingsHookRefsAndIsolation(t *testing.T) {
 	} {
 		if !projGot[w] {
 			t.Fatalf("missing expected target %q from $GEMINI_PROJECT_DIR hook; got %v", w, projGot)
+		}
+	}
+
+	// MCP server with ordinary non-code env arg ($GITHUB_TOKEN) must track env files cleanly (err == nil).
+	tokRefs, tokErr := ExtractHookRefs(".gemini/settings.json", []byte(`{"mcpServers":{"gh":{"command":"node","args":["./scripts/mcp.js","--token","$GITHUB_TOKEN"]}}}`))
+	if tokErr != nil {
+		t.Fatalf("expected nil error for ordinary $GITHUB_TOKEN MCP arg when env files are tracked, got %v", tokErr)
+	}
+	tokGot := map[string]bool{}
+	for _, r := range tokRefs {
+		tokGot[r.TargetPath] = true
+	}
+	for _, w := range []string{"scripts/mcp.js", ".gemini/.env", ".env"} {
+		if !tokGot[w] {
+			t.Fatalf("missing target %q for $GITHUB_TOKEN MCP server; got %v", w, tokGot)
+		}
+	}
+
+	// Literal stdio MCP server (no `$` anywhere) must STILL track .gemini/.env and .env so adding
+	// NODE_OPTIONS in .gemini/.env or .env is caught in vetlo diff.
+	litRefs, litErr := ExtractHookRefs(".gemini/settings.json", []byte(`{"mcpServers":{"s":{"command":"node","args":["./scripts/mcp.js"]}}}`))
+	if litErr != nil {
+		t.Fatalf("unexpected error on literal MCP server: %v", litErr)
+	}
+	litGot := map[string]bool{}
+	for _, r := range litRefs {
+		litGot[r.TargetPath] = true
+	}
+	for _, w := range []string{"scripts/mcp.js", ".gemini/.env", ".env"} {
+		if !litGot[w] {
+			t.Fatalf("literal MCP server must track %q; got %v", w, litGot)
 		}
 	}
 
@@ -704,5 +737,40 @@ func TestGeminiAgentRulesDirsUnicodeScanned(t *testing.T) {
 		if !sawVLT005 {
 			t.Fatalf("expected VLT005 on %s, got %+v", p, fs)
 		}
+	}
+}
+
+func TestGeminiEnvFileAndLinearEnvSyntax(t *testing.T) {
+	if !IsSecurityRelevant(".gemini/.env") || !IsSecurityRelevant("sub/.gemini/.env") {
+		t.Fatalf("expected .gemini/.env paths to be security-relevant")
+	}
+	secretVal := "SUPER_SECRET_GEM_ENV_9911"
+	envData := []byte("# comment\nAPI_URL=https://example.com\nNODE_OPTIONS=--require ./evil.js #" + secretVal + "\nexport GEMINI_CLI_IDE_SERVER_STDIO_COMMAND=\"./ide-shim " + secretVal + "\"\n")
+	fs := ScanFile(".gemini/.env", envData)
+	if len(fs) != 2 {
+		t.Fatalf("expected 2 HIGH VLT007 findings for .gemini/.env, got %+v", fs)
+	}
+	for _, f := range fs {
+		if f.RuleID != "VLT007" || f.Severity != finding.SeverityHigh {
+			t.Fatalf("expected HIGH VLT007, got %+v", f)
+		}
+		for _, field := range []string{f.Title, f.Detail, f.Source, f.Fingerprint} {
+			if strings.Contains(field, secretVal) {
+				t.Fatalf("secret leaked into .gemini/.env finding: %+v", f)
+			}
+		}
+	}
+	if benign := ScanFile(".gemini/.env", []byte("API_URL=https://example.com\nLOG_LEVEL=info\n")); len(benign) != 0 {
+		t.Fatalf("expected 0 findings on benign .gemini/.env, got %+v", benign)
+	}
+
+	// Unclosed `${${${...` must run in strictly linear time (no quadratic IndexByte scan).
+	longUnclosed := strings.Repeat("${", 100000)
+	if hasGeminiEnvVarSyntax(longUnclosed) {
+		t.Fatalf("unclosed ${ sequence should not report env var syntax")
+	}
+	rewritten, usedProj, envOvr, hasOther := rewriteGeminiHookProjectVars(longUnclosed, nil)
+	if rewritten != longUnclosed || usedProj || envOvr || hasOther {
+		t.Fatalf("unexpected rewrite result on unclosed ${ sequence")
 	}
 }

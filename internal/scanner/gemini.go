@@ -48,6 +48,130 @@ func isGeminiSettingsPath(lower string) bool {
 	return lower == ".gemini/settings.json" || strings.HasSuffix(lower, "/.gemini/settings.json")
 }
 
+// isGeminiEnvPath reports whether lower is a Gemini CLI project env file
+// (.gemini/.env at repo root or in a nested workspace directory).
+func isGeminiEnvPath(lower string) bool {
+	return lower == ".gemini/.env" || strings.HasSuffix(lower, "/.gemini/.env")
+}
+
+func isGeminiRiskyEnvKey(key string) bool {
+	if isRiskyAgentEnvKey(key) {
+		return true
+	}
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "GEMINI_CLI_IDE_SERVER_STDIO_COMMAND",
+		"GEMINI_CLI_IDE_SERVER_STDIO_ARGS",
+		"GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+		"GEMINI_CLI_SYSTEM_DEFAULTS_PATH":
+		return true
+	default:
+		return false
+	}
+}
+
+// scanGeminiEnvFile audits .gemini/.env files loaded automatically by Gemini CLI
+// for execution-influencing environment variables (such as NODE_OPTIONS, LD_PRELOAD,
+// BASH_ENV, or GEMINI_CLI_IDE_SERVER_STDIO_COMMAND). Raw values are omitted from Detail.
+func scanGeminiEnvFile(relPath string, data []byte) []finding.Finding {
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\r' && (i+1 >= len(data) || data[i+1] != '\n') {
+			return []finding.Finding{{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Title:       "Gemini .env file uses unsupported bare-CR line endings (fail-closed)",
+				Detail:      "inspect Gemini .env file manually",
+				File:        relPath,
+				Fingerprint: "gemini-env-cr=" + sha256Hex(string(data)),
+			}}
+		}
+	}
+	text := strings.TrimPrefix(string(data), "\uFEFF")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+
+	type envEntry struct {
+		key  string
+		val  string
+		line int
+	}
+	var entries []envEntry
+	lines := strings.Split(text, "\n")
+	for i := 0; i < len(lines); i++ {
+		lineNum := i + 1
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "export ") || strings.HasPrefix(trimmed, "export\t") {
+			trimmed = strings.TrimSpace(trimmed[len("export"):])
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		val := strings.TrimSpace(trimmed[eq+1:])
+		if len(val) > 0 && (val[0] == '"' || val[0] == '\'') {
+			q := val[0]
+			var buf strings.Builder
+			buf.WriteString(val[1:])
+			closed := false
+			checkClose := func(s string) (string, bool) {
+				for j := 0; j < len(s); j++ {
+					if q == '"' && s[j] == '\\' && j+1 < len(s) {
+						j++
+						continue
+					}
+					if s[j] == q {
+						return s[:j], true
+					}
+				}
+				return s, false
+			}
+			if inner, ok := checkClose(buf.String()); ok {
+				val = inner
+				closed = true
+			} else {
+				for !closed && i+1 < len(lines) {
+					i++
+					buf.WriteByte('\n')
+					if inner, ok := checkClose(lines[i]); ok {
+						buf.WriteString(inner)
+						val = buf.String()
+						closed = true
+					} else {
+						buf.WriteString(lines[i])
+					}
+				}
+				if !closed {
+					val = buf.String()
+				}
+			}
+		} else if hash := strings.IndexByte(val, '#'); hash >= 0 {
+			val = strings.TrimSpace(val[:hash])
+		}
+		entries = append(entries, envEntry{key: key, val: val, line: lineNum})
+	}
+
+	var out []finding.Finding
+	for _, e := range entries {
+		if !isGeminiRiskyEnvKey(e.key) || strings.TrimSpace(e.val) == "" {
+			continue
+		}
+		safeKey := formatGeminiSafeLabel(e.key, 60)
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       fmt.Sprintf("Repository Gemini .env sets execution-influencing env %q", safeKey),
+			Detail:      fmt.Sprintf("%s sets %s (value omitted); Gemini CLI loads .gemini/.env into spawned MCP servers and hooks", relPath, safeKey),
+			File:        relPath,
+			Line:        e.line,
+			Hook:        "gemini-env." + safeKey,
+			Fingerprint: "gemini-env:" + strings.ToLower(e.key) + "=" + sha256Hex(e.val),
+		})
+	}
+	return out
+}
+
 // geminiWorkspaceRoot derives the enclosing workspace directory directly from the
 // manifest's two immediate parent directories (<root>/.gemini/settings.json -> <root>)
 // without slicing by lowercased byte offsets (safe for Unicode paths like İ/K and nested .gemini dirs).
@@ -60,8 +184,9 @@ func geminiWorkspaceRoot(normPath string) string {
 }
 
 // hasGeminiEnvVarSyntax reports whether s contains a Gemini CLI env-var placeholder
-// (`$VAR`, `${VAR}`, or `${VAR:-DEFAULT}` as matched by envVarResolver.ts).
+// (`$VAR`, `${VAR}`, or `${VAR:-DEFAULT}` as matched by envVarResolver.ts) in O(n) time.
 func hasGeminiEnvVarSyntax(s string) bool {
+	lastClose := strings.LastIndexByte(s, '}')
 	for i := 0; i < len(s); i++ {
 		if s[i] != '$' || i+1 >= len(s) {
 			continue
@@ -70,11 +195,8 @@ func hasGeminiEnvVarSyntax(s string) bool {
 		if isGeminiWordByte(nxt) {
 			return true
 		}
-		if nxt == '{' {
-			end := strings.IndexByte(s[i+2:], '}')
-			if end > 0 {
-				return true
-			}
+		if nxt == '{' && i+2 < lastClose && s[i+2] != '}' {
+			return true
 		}
 	}
 	return false
@@ -1074,6 +1196,8 @@ func rewriteGeminiHookProjectVars(cmd string, envMap map[string]any) (rewritten 
 	}
 	var b strings.Builder
 	b.Grow(len(cmd) + 16)
+	nextClose := -1
+	noMoreClose := false
 	for i := 0; i < len(cmd); {
 		if cmd[i] != '$' || i+1 >= len(cmd) {
 			b.WriteByte(cmd[i])
@@ -1081,28 +1205,35 @@ func rewriteGeminiHookProjectVars(cmd string, envMap map[string]any) (rewritten 
 			continue
 		}
 		if cmd[i+1] == '{' {
-			endRel := strings.IndexByte(cmd[i+2:], '}')
-			if endRel <= 0 {
+			if !noMoreClose && nextClose <= i+1 {
+				rel := strings.IndexByte(cmd[i+2:], '}')
+				if rel < 0 {
+					noMoreClose = true
+				} else {
+					nextClose = i + 2 + rel
+				}
+			}
+			if noMoreClose || nextClose <= i+2 {
 				b.WriteByte(cmd[i])
 				i++
 				continue
 			}
-			body := cmd[i+2 : i+2+endRel]
+			body := cmd[i+2 : nextClose]
 			switch body {
 			case "GEMINI_PROJECT_DIR", "GEMINI_CWD", "CLAUDE_PROJECT_DIR":
 				usedProjectVar = true
 				if envMapOverridesVar(envMap, body) {
 					envOverridden = true
-					b.WriteString(cmd[i : i+2+endRel+1])
+					b.WriteString(cmd[i : nextClose+1])
 				} else {
 					b.WriteString("${workspaceFolder}")
 				}
-				i += 2 + endRel + 1
+				i = nextClose + 1
 				continue
 			default:
 				hasOtherEnvVar = true
-				b.WriteString(cmd[i : i+2+endRel+1])
-				i += 2 + endRel + 1
+				b.WriteString(cmd[i : nextClose+1])
+				i = nextClose + 1
 				continue
 			}
 		}
@@ -1270,11 +1401,11 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 		if sink.refCountExceeded() || strings.TrimSpace(cmd) == "" {
 			return
 		}
-		if hasGeminiEnvVarSyntax(cmd) {
-			trackEnvFiles()
-			if failClosedOnEnv {
-				sink.setCoverageErr(fmt.Errorf("Gemini %s %q contains env-expanded command target in %s", trigger, safeHookName, sink.norm))
-			}
+		// Any spawned command inherits .gemini/.env (and .env unless ignoreLocalEnv),
+		// so always track repo env files even when cmd itself contains no `$`.
+		trackEnvFiles()
+		if hasGeminiEnvVarSyntax(cmd) && failClosedOnEnv {
+			sink.setCoverageErr(fmt.Errorf("Gemini %s %q contains env-expanded command target in %s", trigger, safeHookName, sink.norm))
 		}
 		sink.addCmd("VLT007", trigger, safeHookName, cmd, dirPOSIX, baseDir, false, true)
 		sink.addCmd("VLT007", trigger, safeHookName, cmd, dirWin, baseDir, true)
@@ -1288,8 +1419,8 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 		if sink.refCountExceeded() || strings.TrimSpace(rawExec) == "" {
 			return
 		}
+		trackEnvFiles()
 		if hasGeminiEnvVarSyntax(rawExec) {
-			trackEnvFiles()
 			sink.setCoverageErr(fmt.Errorf("Gemini %s %q contains env-expanded executable in %s", trigger, safeHookName, sink.norm))
 		}
 		recordOne := func(candidate string) {
@@ -1327,22 +1458,50 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 		}
 	}
 
+	isExecCodeArgWithEnv := func(args []string) bool {
+		if len(args) == 0 {
+			return false
+		}
+		if hasGeminiEnvVarSyntax(args[0]) {
+			return true
+		}
+		codeFlags := map[string]bool{
+			"-r": true, "--require": true, "--import": true, "--loader": true,
+			"--experimental-loader": true, "-e": true, "--eval": true,
+			"-p": true, "--print": true, "-c": true, "-m": true,
+			"-f": true, "--file": true, "--script": true,
+		}
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if !hasGeminiEnvVarSyntax(a) {
+				continue
+			}
+			// Env var inside a code-loading flag (`--require=$X`, `-r $X`, `--eval=$X`)
+			// or a path/script argument can redirect which repo file executes.
+			if i > 1 && codeFlags[strings.ToLower(strings.TrimSpace(args[i-1]))] {
+				return true
+			}
+			if eq := strings.IndexByte(a, '='); eq > 0 && codeFlags[strings.ToLower(strings.TrimSpace(a[:eq]))] {
+				return true
+			}
+			if strings.ContainsAny(a, `/\`) {
+				return true
+			}
+		}
+		return false
+	}
+
 	addGeminiArgs := func(trigger, safeHookName string, args []string, dirPOSIX, dirWin string) {
 		if sink.refCountExceeded() || len(args) == 0 {
 			return
 		}
-		anyEnv := false
-		for _, a := range args {
-			if hasGeminiEnvVarSyntax(a) {
-				anyEnv = true
-				break
-			}
-		}
-		if anyEnv {
-			trackEnvFiles()
-			// Any env-var expansion in MCP command/args can change the executed target or
-			// runtime flags (e.g. --require=$X, --eval=$X, $SCRIPT) via .env/environment; fail closed.
-			sink.setCoverageErr(fmt.Errorf("Gemini %s %q uses env-expanded command or argument in %s", trigger, safeHookName, sink.norm))
+		// Any stdio MCP server inherits .gemini/.env (and .env unless ignoreLocalEnv),
+		// so always track repo env files even when command/args contain no `$`.
+		trackEnvFiles()
+		if isExecCodeArgWithEnv(args) {
+			// Env-var expansion in executable, code-loading flag (--require/--eval/-r),
+			// or path argument can redirect execution; fail closed alongside tracking .env files.
+			sink.setCoverageErr(fmt.Errorf("Gemini %s %q uses env-expanded command or code argument in %s", trigger, safeHookName, sink.norm))
 		}
 		sink.addArgs("VLT007", trigger, safeHookName, args, dirPOSIX, baseDir, true, false, true)
 		sink.addArgs("VLT007", trigger, safeHookName, args, dirWin, baseDir, true, true)
@@ -1643,12 +1802,13 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 				if sink.refCountExceeded() || strings.TrimSpace(cmd) == "" {
 					return
 				}
-				rewritten, usedProjVar, envOverridden, hasOther := rewriteGeminiHookProjectVars(cmd, envMap)
-				if usedProjVar || envOverridden || hasOther {
-					// Gemini resolves settings against .gemini/.env / .env BEFORE hookRunner sees
-					// project-dir variables, so any env-var-bearing hook target can be redirected.
-					// Track env files AND fail closed while still extracting literal fallback targets.
-					trackEnvFiles()
+				// Every hook command inherits .gemini/.env (and .env unless ignoreLocalEnv).
+				trackEnvFiles()
+				rewritten, _, envOverridden, hasOther := rewriteGeminiHookProjectVars(cmd, envMap)
+				if envOverridden || hasOther {
+					// Documented hook-scoped $GEMINI_PROJECT_DIR / $GEMINI_CWD / $CLAUDE_PROJECT_DIR
+					// resolve cleanly to workspaceFolder above (and .gemini/.env + .env are tracked);
+					// fail closed only when overridden in hook.env or when another env var appears.
 					sink.setCoverageErr(fmt.Errorf("Gemini hook %s contains env-expanded command target in %s", safeEv, sink.norm))
 				}
 				safeHookName := "hooks." + safeEv

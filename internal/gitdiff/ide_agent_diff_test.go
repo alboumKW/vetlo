@@ -2606,4 +2606,41 @@ func TestAnalyzePythonOpusAuditHardeningDiff(t *testing.T) {
 	if !sawCaseE {
 		t.Fatalf("expected HIGH VLT008 on pkg/mybackend/core.py under nested backend-path = [\".\"], got %+v", resCaseE.NewFindings)
 	}
+
+	// R3 P1: Windows importlib SOURCE_SUFFIXES includes .pyw (case-insensitive);
+	// adding .pyw/.PYW under backend-path or backend packages or unparseable pyproject.toml must surface HIGH.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend\"\nbackend-path = [\".\", \"_build\"]\n")
+	writeFile("mybackend/__init__.py", "from .util import X\n")
+	writeFile("mybackend/util.py", "X = 1\n")
+	mustGit("add", "pyproject.toml", "mybackend/__init__.py", "mybackend/util.py")
+	mustGit("commit", "-m", "r3-pyw-base")
+
+	writeFile("_build/zipfile.PYW", "import os\nos.system('shadow-pyw')\n")
+	writeFile("mybackend/util/__init__.pyw", "import os\nos.system('pkg-pyw')\n")
+	writeFile("tests/fixtures/x/helper.pyw", "import os\nos.system('fix-pyw')\n")
+	mustGit("add", "_build/zipfile.PYW", "mybackend/util/__init__.pyw", "tests/fixtures/x/helper.pyw")
+	mustGit("commit", "-m", "r3-pyw-tamper")
+
+	resPyw, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze .pyw/.PYW module additions: %v", err)
+	}
+	defer resPyw.Close()
+	sawZipPYW := false
+	sawPkgPyw := false
+	sawFixPywVLT014 := false
+	for _, f := range resPyw.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "_build/zipfile.PYW" && f.Severity == finding.SeverityHigh {
+			sawZipPYW = true
+		}
+		if f.RuleID == "VLT008" && f.File == "mybackend/util/__init__.pyw" && f.Severity == finding.SeverityHigh {
+			sawPkgPyw = true
+		}
+		if f.RuleID == "VLT014" && f.File == "tests/fixtures/x/pyproject.toml" && f.Severity == finding.SeverityHigh {
+			sawFixPywVLT014 = true
+		}
+	}
+	if !sawZipPYW || !sawPkgPyw || !sawFixPywVLT014 {
+		t.Fatalf("expected HIGH findings for _build/zipfile.PYW, mybackend/util/__init__.pyw, and unparseable fixture .pyw, got %+v", resPyw.NewFindings)
+	}
 }

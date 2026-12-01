@@ -21,8 +21,8 @@ const (
 )
 
 // extractPythonArtifactStem extracts the CPython module stem from a filename basename if
-// fileName is a loadable Python module artifact: `<stem>.py`, `<stem>.pyc`, `<stem>.so`,
-// `<stem>.pyd`, or `<stem>.<abi>.(so|pyd)`. Returns ("", false) for non-module files.
+// fileName is a loadable Python module artifact: `<stem>.py`, `<stem>.pyw`, `<stem>.pyc`,
+// `<stem>.so`, `<stem>.pyd`, or `<stem>.<abi>.(so|pyd)`. Returns ("", false) for non-module files.
 // Always splits fileName before lowercasing the extension so Unicode byte-length changes
 // during strings.ToLower (e.g. U+212A Kelvin sign or U+0130 dotted I) never misalign offsets.
 func extractPythonArtifactStem(fileName string) (string, bool) {
@@ -33,6 +33,10 @@ func extractPythonArtifactStem(fileName string) (string, bool) {
 		return fileName[:len(fileName)-3], true
 	}
 	if len(fileName) > 4 && strings.EqualFold(fileName[len(fileName)-4:], ".pyc") {
+		return fileName[:len(fileName)-4], true
+	}
+	if len(fileName) > 4 && strings.EqualFold(fileName[len(fileName)-4:], ".pyw") {
+		// Windows importlib SOURCE_SUFFIXES = ['.py', '.pyw'].
 		return fileName[:len(fileName)-4], true
 	}
 	dot := strings.IndexByte(fileName, '.')

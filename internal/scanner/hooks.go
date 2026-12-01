@@ -39,9 +39,9 @@ type HookRef struct {
 	NodeSpec                    string // raw Node module specifier relative to NodeBaseDir
 	NodeFallback                bool
 	NodeDirManifest             bool
-	PythonModule                bool // TargetPath is a Python module stem (matching .py/.pyc/.so/.pyd, ABI-tagged .<abi>.(so|pyd), and /__init__.*)
-	PythonPackageOnly           bool // TargetPath is a Python parent package dir (matching /__init__.(py|pyc|so|pyd) and /__init__.<abi>.(so|pyd))
-	PythonSearchDir             bool // TargetPath is a Python sys.path search dir (matching any .py/.pyc/.so/.pyd module under it)
+	PythonModule                bool // TargetPath is a Python module stem (matching .py/.pyw/.pyc/.so/.pyd, ABI-tagged .<abi>.(so|pyd), and /__init__.*)
+	PythonPackageOnly           bool // TargetPath is a Python parent package dir (matching /__init__.(py|pyw|pyc|so|pyd) and /__init__.<abi>.(so|pyd))
+	PythonSearchDir             bool // TargetPath is a Python sys.path search dir (matching any .py/.pyw/.pyc/.so/.pyd module under it)
 	PythonArchiveRoot           bool // TargetPath is a Python sys.path root (e.g. PEP 517 backend-path) that may be a ZIP/wheel/egg archive or subpath inside one
 	DevcontainerContainerPath   string
 	DevcontainerBaseDir         string

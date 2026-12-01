@@ -677,6 +677,7 @@ var pythonHighDottedCalls = map[string]string{
 	"os.posix_spawn":                  "spawns external process via os.posix_spawn",
 	"os.posix_spawnp":                 "spawns external process via os.posix_spawnp",
 	"os.fork":                         "forks child process via os.fork",
+	"os.forkpty":                      "forks PTY process via os.forkpty",
 	"os.startfile":                    "launches file or command via os.startfile",
 	"nt.system":                       "executes shell command via nt.system",
 	"nt.popen":                        "executes shell command via nt.popen",
@@ -718,6 +719,7 @@ var pythonHighDottedCalls = map[string]string{
 	"posix.posix_spawn":               "spawns external process via posix.posix_spawn",
 	"posix.posix_spawnp":              "spawns external process via posix.posix_spawnp",
 	"posix.fork":                      "forks child process via posix.fork",
+	"posix.forkpty":                   "forks PTY process via posix.forkpty",
 	"_winapi.CreateProcess":           "spawns external process via _winapi.CreateProcess",
 	"distutils.spawn.spawn":           "spawns external process via distutils.spawn.spawn",
 	"subprocess.run":                  "executes subprocess via subprocess.run",
@@ -784,10 +786,17 @@ var pythonHighDottedCalls = map[string]string{
 	"importlib.import_module":                "dynamically imports module via importlib.import_module",
 	"importlib.__import__":                   "dynamically imports module via importlib.__import__",
 	"importlib.util.spec_from_file_location": "loads external Python module via importlib.util.spec_from_file_location",
+	"importlib.machinery.SourceFileLoader":   "loads external Python module via importlib.machinery.SourceFileLoader",
+	"site.addsitedir":                        "adds executable site-packages directory via site.addsitedir",
+	"zipimport.zipimporter":                  "loads Python module from archive via zipimport.zipimporter",
 	"runpy.run_path":                         "executes Python script via runpy.run_path",
 	"runpy.run_module":                       "executes Python module via runpy.run_module",
 	"timeit.timeit":                          "executes dynamic Python code via timeit.timeit",
 	"timeit.repeat":                          "executes dynamic Python code via timeit.repeat",
+	"timeit.Timer":                           "executes dynamic Python code via timeit.Timer",
+	"doctest.run_docstring_examples":         "executes dynamic Python code via doctest.run_docstring_examples",
+	"code.InteractiveInterpreter":            "executes dynamic Python code via code.InteractiveInterpreter",
+	"code.InteractiveConsole":                "executes dynamic Python code via code.InteractiveConsole",
 	"cProfile.run":                           "executes dynamic Python code via cProfile.run",
 	"cProfile.runctx":                        "executes dynamic Python code via cProfile.runctx",
 	"profile.run":                            "executes dynamic Python code via profile.run",
@@ -1559,7 +1568,7 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 						addHigh(fmt.Sprintf("uses dynamic %s attribute lookup", baseTarget), t.line)
 					}
 				}
-				for _, dictMeth := range []string{".__dict__.get", ".__dict__.pop", ".__dict__.setdefault", ".__dict__.values", ".__dict__.items", ".__dict__.__getitem__"} {
+				for _, dictMeth := range []string{".__dict__.get", ".__dict__.pop", ".__dict__.setdefault", ".__dict__.values", ".__dict__.items", ".__dict__.copy", ".__dict__.__getitem__"} {
 					if strings.HasSuffix(baseTarget, dictMeth) {
 						modPart := strings.TrimSuffix(baseTarget, dictMeth)
 						if pythonReflectionTargets[modPart] {
@@ -4958,12 +4967,17 @@ func extractPyProjectHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 		}
 		recordedRootPkg := false
 		for _, bp := range parsed.backendPath {
+			isWhitespaceOnly := bp != "" && strings.TrimSpace(bp) == ""
+			if bp == "" {
+				bp = "."
+			}
 			pPOSIX, okP, _ := resolvePythonRepoPath(bp, baseDir, false, true, true)
 			pWin, okW, _ := resolvePythonRepoPath(bp, baseDir, true, true, true)
 			isDedicatedSubdir := (okP && pPOSIX != "." && pPOSIX != normBase) || (okW && pWin != "." && pWin != normBase)
 			if isDedicatedSubdir {
 				recordPyTarget("PEP 517 build backend search path", "build-system.backend-path", bp, false, false, true, false, true, true)
-			} else if validFirstSeg && !recordedRootPkg && ((okP && (pPOSIX == "." || pPOSIX == normBase)) || (okW && (pWin == "." || pWin == normBase))) {
+			}
+			if validFirstSeg && !recordedRootPkg && (isWhitespaceOnly || (!isDedicatedSubdir && ((okP && (pPOSIX == "." || pPOSIX == normBase)) || (okW && (pWin == "." || pWin == normBase))))) {
 				recordedRootPkg = true
 				recordPyTarget("PEP 517 build backend package", "build-system.backend-path", firstSeg, false, false, true, false, true, true)
 			}

@@ -1528,6 +1528,20 @@ func TestPythonOpusAuditHardening(t *testing.T) {
 	if !sawBackendPkgDir {
 		t.Fatalf("expected PythonSearchDir for backend package dir under backend-path = [\".\"], got %+v", rootRefs)
 	}
+	// R3 P2: backend-path = [""] behaves like ["."] in pip and must also record the backend package dir.
+	emptyBPRefs, err := ExtractHookRefs("pyproject.toml", []byte("[build-system]\nbuild-backend = \"mybackend\"\nbackend-path = [\"\"]\n"))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(empty backend-path) error: %v", err)
+	}
+	sawEmptyBPPkg := false
+	for _, r := range emptyBPRefs {
+		if r.PythonSearchDir && r.TargetPath == "mybackend" {
+			sawEmptyBPPkg = true
+		}
+	}
+	if !sawEmptyBPPkg {
+		t.Fatalf("expected PythonSearchDir for mybackend under backend-path = [\"\"], got %+v", emptyBPRefs)
+	}
 	omittedBackendRefs, _ := ExtractHookRefs("pyproject.toml", []byte("[build-system]\nbackend-path = [\".\"]\n"))
 	sawSetuptoolsPkgDir := false
 	for _, r := range omittedBackendRefs {
@@ -1599,12 +1613,20 @@ func TestPythonOpusAuditHardening(t *testing.T) {
 		{"sys_modules_pop", "import sys\nsys.modules.pop('os')\n"},
 		{"sys_modules_setdefault", "import sys\nsys.modules.setdefault('os', None)\n"},
 		{"timeit_timeit", "import timeit\ntimeit.timeit('__import__(\"os\")', number=1)\n"},
+		{"timeit_timer", "import timeit\ntimeit.Timer('__import__(\"os\")').timeit(1)\n"},
+		{"doctest_run", "import doctest\ndoctest.run_docstring_examples('>>> 1', {})\n"},
+		{"os_forkpty", "import os\nos.forkpty()\n"},
+		{"site_addsitedir", "import site\nsite.addsitedir('.')\n"},
+		{"zipimporter", "import zipimport\nzipimport.zipimporter('a.zip')\n"},
+		{"code_interpreter", "import code\ncode.InteractiveInterpreter().runsource('1')\n"},
+		{"sourcefileloader", "from importlib.machinery import SourceFileLoader\nSourceFileLoader('m', 'm.py').load_module()\n"},
 		{"cprofile_run", "import cProfile\ncProfile.run('1+1')\n"},
 		{"pdb_run", "import pdb\npdb.run('1+1')\n"},
 		{"trace_trace", "import trace\ntrace.Trace().run('1+1')\n"},
 		{"object_getattribute_os", "import os\nobject.__getattribute__(os, 'system')('id')\n"},
 		{"type_getattribute_os", "import os\ntype.__getattribute__(os, 'system')('id')\n"},
 		{"os_dict_get", "import os\nos.__dict__.get('system')('id')\n"},
+		{"os_dict_copy", "import os\nos.__dict__.copy()['system']('id')\n"},
 		{"bashrc_write", "open('~/.bashrc', 'a').write('evil')\n"},
 		{"sitecustomize_write", "open('sitecustomize.py', 'w').write('evil')\n"},
 	}

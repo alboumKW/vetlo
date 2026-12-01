@@ -1274,12 +1274,14 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		normK := normalizeYarnRCV1Key(rawKey)
 		isV1Key := normK == "yarn-path" || normK == "yarnpath" ||
 			normK == "script-shell" || normK == "scriptshell" ||
+			normK == "use-yarnrc" || normK == "useyarnrc" ||
 			normK == "registry" || strings.HasSuffix(normK, ":registry") ||
 			normK == "proxy" || normK == "http-proxy" || normK == "https-proxy" ||
 			normK == "strict-ssl" || normK == "strictssl" ||
 			normK == "update-checksums" || normK == "updatechecksums" ||
 			normK == "cafile" || normK == "ca" ||
 			normK == "yarn-offline-mirror" || normK == "offline-cache-folder" || normK == "cache-folder" ||
+			normK == "preferred-cache-folder" || normK == "preferredcachefolder" ||
 			normK == "ignore-scripts"
 		if !isV1Key {
 			continue
@@ -1331,6 +1333,21 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 				Command:     approvalCmd,
 				Fingerprint: "yarnrc:v1-script-shell=" + sha256Hex(exactK+"\x00"+val),
 			})
+		case normK == "use-yarnrc" || normK == "useyarnrc":
+			approvalCmd := val
+			if hasYarnEnvVarSyntax(val) {
+				approvalCmd = ""
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityHigh,
+				Title:       ".yarnrc.yml loads external Yarn v1 config via --use-yarnrc",
+				Detail:      fmt.Sprintf("%s: %q (loads additional Yarn Classic rc settings from another file)", formatYarnSafeLabel(rawKey, 40), truncateText(redactYarnDisplay(val), 120)),
+				File:        relPath,
+				Hook:        rawKey,
+				Command:     approvalCmd,
+				Fingerprint: "yarnrc:v1-use-yarnrc=" + sha256Hex(exactK+"\x00"+val),
+			})
 		case normK == "registry" || strings.HasSuffix(normK, ":registry"):
 			emitRegistry(rawKey, val, normK == "registry")
 		case normK == "proxy" || normK == "http-proxy" || normK == "https-proxy":
@@ -1348,7 +1365,8 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 			emitSecurityBypass("v1:"+exactK, ".yarnrc.yml overrides Yarn v1 trusted CA certificates (cafile)", fmt.Sprintf("%s: %q", formatYarnSafeLabel(rawKey, 40), truncateText(redactYarnDisplay(val), 120)), "", val)
 		case normK == "ca":
 			emitSecurityBypass("v1:"+exactK, ".yarnrc.yml overrides Yarn v1 trusted CA certificates (ca)", "inline ca trust-root override configured (value omitted)", "", val)
-		case normK == "yarn-offline-mirror" || normK == "offline-cache-folder" || normK == "cache-folder":
+		case normK == "yarn-offline-mirror" || normK == "offline-cache-folder" || normK == "cache-folder" ||
+			normK == "preferred-cache-folder" || normK == "preferredcachefolder":
 			sev := finding.SeverityMedium
 			if hasYarnEnvVarSyntax(val) || strings.HasPrefix(tv, "/") || strings.HasPrefix(tv, "~") || strings.Contains(val, "..") {
 				sev = finding.SeverityHigh
@@ -1814,6 +1832,18 @@ func scanYarnRCV1(relPath string, data []byte) []finding.Finding {
 				Command:     v,
 				Fingerprint: "yarnrc-v1:script-shell=" + sha256Hex(e.exactKey+"\x00"+v),
 			})
+		case k == "use-yarnrc" || k == "useyarnrc":
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityHigh,
+				Title:       ".yarnrc loads external Yarn v1 config via --use-yarnrc",
+				Detail:      fmt.Sprintf("%s: %q (line %d; loads additional Yarn Classic rc settings from another file)", formatYarnSafeLabel(e.rawKey, 40), truncateText(redactYarnDisplay(v), 120), e.line),
+				File:        relPath,
+				Line:        e.line,
+				Hook:        e.rawKey,
+				Command:     v,
+				Fingerprint: "yarnrc-v1:use-yarnrc=" + sha256Hex(e.exactKey+"\x00"+v),
+			})
 		case k == "registry" || strings.HasSuffix(k, ":registry"):
 			allowStd := k == "registry"
 			if allowStd && IsStandardYarnRegistryURL(v) {
@@ -1905,7 +1935,8 @@ func scanYarnRCV1(relPath string, data []byte) []finding.Finding {
 				NoRegistryAllow: true,
 				Fingerprint:     "yarnrc-v1:ca=" + sha256Hex(e.exactKey+"\x00"+v),
 			})
-		case k == "yarn-offline-mirror" || k == "offline-cache-folder" || k == "cache-folder":
+		case k == "yarn-offline-mirror" || k == "offline-cache-folder" || k == "cache-folder" ||
+			k == "preferred-cache-folder" || k == "preferredcachefolder":
 			sev := finding.SeverityMedium
 			if strings.HasPrefix(tv, "/") || strings.HasPrefix(tv, "~") || strings.Contains(v, "..") {
 				sev = finding.SeverityHigh
@@ -2684,6 +2715,20 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 					sink.setCoverageErr(fmt.Errorf(".yarnrc.yml script-shell uses cwd-dependent relative path in %s", sink.norm))
 				}
 			}
+		case "use-yarnrc", "useyarnrc":
+			s, isNull, valid := yarnScalarString(fields[rawKey])
+			if !valid {
+				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+			} else if !isNull && strings.TrimSpace(s) != "" {
+				hasSecuritySetting = true
+				recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(rawKey, 40), s, baseDir, true, false)
+				if baseDir != "" && baseDir != "." {
+					recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(rawKey, 40), s, "", true, false)
+				}
+				if isRelativeYarnRCPath(s) {
+					sink.setCoverageErr(fmt.Errorf(".yarnrc.yml %s uses cwd-dependent relative path in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+				}
+			}
 		case "cafile":
 			s, isNull, valid := yarnScalarString(fields[rawKey])
 			if !valid {
@@ -2732,6 +2777,17 @@ func isRelativeScriptShellPath(raw string) bool {
 	return strings.Contains(raw, "/") || strings.Contains(raw, `\`) || raw == "." || raw == ".."
 }
 
+func isRelativeYarnRCPath(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.HasPrefix(t, "/") || strings.HasPrefix(t, `\`) || strings.HasPrefix(t, "~") {
+		return false
+	}
+	if len(t) >= 2 && t[1] == ':' {
+		return false
+	}
+	return true
+}
+
 func extractYarnRCV1HookRefs(sink *vsCodeHookSink, data []byte, baseDir string) error {
 	entries, err := parseYarnRCV1(data)
 	if err != nil {
@@ -2758,6 +2814,16 @@ func extractYarnRCV1HookRefs(sink *vsCodeHookSink, data []byte, baseDir string) 
 			recordYarnTarget(sink, "VLT008", "Yarn script-shell", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, false, false)
 			if isRelativeScriptShellPath(e.val) {
 				sink.setCoverageErr(fmt.Errorf(".yarnrc script-shell uses cwd-dependent relative path in %s", sink.norm))
+			}
+		case "use-yarnrc", "useyarnrc":
+			if strings.TrimSpace(e.val) != "" {
+				recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, true, false)
+				if baseDir != "" && baseDir != "." {
+					recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(e.rawKey, 40), e.val, "", true, false)
+				}
+				if isRelativeYarnRCPath(e.val) {
+					sink.setCoverageErr(fmt.Errorf(".yarnrc %s uses cwd-dependent relative path in %s", formatYarnSafeLabel(e.rawKey, 40), sink.norm))
+				}
 			}
 		case "cafile":
 			recordYarnTarget(sink, "VLT004", "Yarn CA bundle", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, true, false)

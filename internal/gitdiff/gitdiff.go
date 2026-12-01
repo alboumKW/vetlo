@@ -1691,17 +1691,30 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 						!(r.Trigger == "Yarn environment file" && !strings.EqualFold(path.Base(r.TargetPath), ".env.yarn")) {
 						continue
 					}
-					resolved, _, unsafe := resolveHookTargetInRepo(rx, effectiveBase, bIdx.symlinkSet, bIdx.symlinkByLower, bIdx.prefixesByLower, r.TargetPath, r.CaseInsensitive)
-					if unsafe != "" || resolved == "" || seenBaseEnv[resolved] || !bIdx.fileSet[resolved] {
+					ci := r.CaseInsensitive || !strings.Contains(r.TargetPath, `\`)
+					resolved, _, unsafe := resolveHookTargetInRepo(rx, effectiveBase, bIdx.symlinkSet, bIdx.symlinkByLower, bIdx.prefixesByLower, r.TargetPath, ci)
+					if unsafe != "" || resolved == "" {
 						continue
 					}
-					if baseDynCount >= maxDynamicYarnEnvFiles {
-						break
+					var baseMatches []string
+					if ci {
+						baseMatches = append(baseMatches, bIdx.filesByLower[strings.ToLower(resolved)]...)
+						sort.Strings(baseMatches)
+					} else if bIdx.fileSet[resolved] {
+						baseMatches = []string{resolved}
 					}
-					seenBaseEnv[resolved] = true
-					baseDynamicYarnEnv[resolved] = true
-					baseDynCount++
-					baseQueue = append(baseQueue, manifestQueueItem{path: resolved, isYarnDotEnv: true})
+					for _, actualBase := range baseMatches {
+						if seenBaseEnv[actualBase] {
+							continue
+						}
+						if baseDynCount >= maxDynamicYarnEnvFiles {
+							break
+						}
+						seenBaseEnv[actualBase] = true
+						baseDynamicYarnEnv[actualBase] = true
+						baseDynCount++
+						baseQueue = append(baseQueue, manifestQueueItem{path: actualBase, isYarnDotEnv: true})
+					}
 				}
 			}
 			return baseDynamicYarnEnv
@@ -1805,17 +1818,76 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			}
 			// Recursively enqueue custom Yarn injected env files (e.g. `.env.custom` configured
 			// by `injectEnvironmentFiles` or `YARN_INJECT_ENVIRONMENT_FILES`) so preloads and
-			// scripts referenced inside unchanged custom env files are also watched.
+			// scripts referenced inside unchanged custom env files are also watched. Resolve
+			// case-insensitively across NTFS/APFS/ext4 and fail closed on case collisions.
+			var extraConstraintsRefs []scanner.HookRef
+			seenConstraintsTarget := map[string]bool{}
 			for _, ref := range refs {
+				if ref.Trigger == "Yarn constraints config" || ref.Trigger == "Yarn env constraints config" {
+					seenConstraintsTarget[strings.ToLower(ref.TargetPath)] = true
+				}
+			}
+			constraintsExpanded := false
+			for _, ref := range refs {
+				if !constraintsExpanded && (ref.Trigger == "Yarn constraints config" || ref.Trigger == "Yarn env constraints config") {
+					constraintsExpanded = true
+					// Nested Yarn Berry projects (e.g. `apps/x/yarn.config.cjs`) inherit
+					// `enableConstraintsChecks: true` from ancestor `.yarnrc.yml` files.
+					manifestDir := path.Dir(manifestPath)
+					if manifestDir == "." {
+						manifestDir = ""
+					}
+					manifestDirLow := strings.ToLower(manifestDir)
+					var touchedConstraints []string
+					for tp := range touchedFiles {
+						if !strings.EqualFold(path.Base(tp), "yarn.config.cjs") {
+							continue
+						}
+						if manifestDirLow != "" && !strings.HasPrefix(strings.ToLower(tp), manifestDirLow+"/") {
+							continue
+						}
+						if seenConstraintsTarget[strings.ToLower(tp)] {
+							continue
+						}
+						touchedConstraints = append(touchedConstraints, tp)
+					}
+					sort.Strings(touchedConstraints)
+					for _, tp := range touchedConstraints {
+						seenConstraintsTarget[strings.ToLower(tp)] = true
+						extraConstraintsRefs = append(extraConstraintsRefs, scanner.HookRef{
+							RuleID:          "VLT008",
+							Trigger:         ref.Trigger,
+							HookName:        ref.HookName,
+							TargetPath:      tp,
+							NodeModule:      true,
+							CaseInsensitive: true,
+						})
+					}
+				}
 				if ref.Trigger != "Yarn injectEnvironmentFiles" &&
 					ref.Trigger != "Yarn env injectEnvironmentFiles" &&
 					!(ref.Trigger == "Yarn environment file" && !strings.EqualFold(path.Base(ref.TargetPath), ".env.yarn")) {
 					continue
 				}
-				if ref.CaseInsensitive {
-					ensureTrackedIndex()
+				ensureTrackedIndex()
+				if headFileIdx.loadErr != nil {
+					covKey := "yarn-env-index:" + manifestPath
+					if !reportedVLT014[covKey] {
+						reportedVLT014[covKey] = true
+						res.NewFindings = append(res.NewFindings, finding.Finding{
+							RuleID:      "VLT014",
+							Severity:    finding.SeverityHigh,
+							Category:    "coverage",
+							Title:       "Yarn injected environment files could not be indexed safely",
+							Detail:      lockfile.RedactErrorText(headFileIdx.loadErr.Error()),
+							File:        manifestPath,
+							Fingerprint: covKey,
+						})
+					}
+					continue
 				}
-				resolvedEnv, _, unsafeReason := resolveHookTargetInRepo(rx, rng.Head, symlinkSet, symlinkByLower, trackedPrefixesByLower, ref.TargetPath, ref.CaseInsensitive)
+				ci := ref.CaseInsensitive || !strings.Contains(ref.TargetPath, `\`)
+				resolvedEnv, _, unsafeReason := resolveHookTargetInRepo(rx, rng.Head, symlinkSet, symlinkByLower, trackedPrefixesByLower, ref.TargetPath, ci)
 				if unsafeReason != "" {
 					covKey := "yarn-env-resolve:" + manifestPath + "|" + ref.TargetPath
 					if !reportedVLT014[covKey] {
@@ -1832,59 +1904,108 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					}
 					continue
 				}
-				if resolvedEnv == "" || seenDynamicYarnEnv[resolvedEnv] {
+				if resolvedEnv == "" {
 					continue
 				}
-				ex, isSym, exErr := pathExistsAtHead(rx, rng.Head, resolvedEnv, symlinkSet)
-				if exErr != nil {
-					if !reportedVLT014[resolvedEnv] {
-						reportedVLT014[resolvedEnv] = true
-						res.NewFindings = append(res.NewFindings, finding.Finding{
-							RuleID:   "VLT014",
-							Severity: finding.SeverityHigh,
-							Category: "coverage",
-							Title:    "Yarn injected environment file could not be inspected",
-							Detail:   lockfile.RedactErrorText(exErr.Error()),
-							File:     resolvedEnv,
-						})
-					}
-					continue
-				}
-				if isSym {
-					if !reportedVLT014[resolvedEnv] {
-						reportedVLT014[resolvedEnv] = true
+				lowEnv := strings.ToLower(resolvedEnv)
+				if syms := headFileIdx.symlinkByLower[lowEnv]; len(syms) > 0 {
+					sortedSyms := append([]string(nil), syms...)
+					sort.Strings(sortedSyms)
+					if !reportedVLT014[sortedSyms[0]] {
+						reportedVLT014[sortedSyms[0]] = true
 						res.NewFindings = append(res.NewFindings, finding.Finding{
 							RuleID:   "VLT014",
 							Severity: finding.SeverityHigh,
 							Category: "coverage",
 							Title:    "Symlinked Yarn injected environment file could not be inspected",
 							Detail:   "vetlo does not follow symlinks; inspect injected environment file manually",
-							File:     resolvedEnv,
+							File:     sortedSyms[0],
 						})
 					}
-					continue
 				}
-				if !ex {
-					continue
-				}
-				if dynamicYarnEnvCount >= maxDynamicYarnEnvFiles {
-					if !dynamicYarnEnvOverflow {
-						dynamicYarnEnvOverflow = true
-						res.NewFindings = append(res.NewFindings, finding.Finding{
-							RuleID:      "VLT014",
-							Severity:    finding.SeverityHigh,
-							Category:    "coverage",
-							Title:       "Yarn injected environment file expansion exceeded safety limit",
-							Detail:      fmt.Sprintf("more than %d custom Yarn injected env files referenced; inspect remaining env files manually", maxDynamicYarnEnvFiles),
-							File:        manifestPath,
-							Fingerprint: "yarn-env-expansion-limit:" + manifestPath,
-						})
+				var actualPaths []string
+				if ci {
+					actualPaths = append(actualPaths, headFileIdx.filesByLower[lowEnv]...)
+					sort.Strings(actualPaths)
+					if len(actualPaths) > 1 {
+						colKey := "yarn-env-case-collision:" + manifestPath + "|" + lowEnv
+						if !reportedVLT014[colKey] {
+							reportedVLT014[colKey] = true
+							res.NewFindings = append(res.NewFindings, finding.Finding{
+								RuleID:      "VLT014",
+								Severity:    finding.SeverityHigh,
+								Category:    "coverage",
+								Title:       "Case-colliding Yarn injected environment files detected",
+								Detail:      fmt.Sprintf("referenced by %s: multiple tracked paths match %q case-insensitively (%s)", manifestPath, resolvedEnv, strings.Join(actualPaths, ", ")),
+								File:        manifestPath,
+								Fingerprint: colKey,
+							})
+						}
 					}
-					continue
+				} else if headFileIdx.fileSet[resolvedEnv] {
+					actualPaths = []string{resolvedEnv}
 				}
-				seenDynamicYarnEnv[resolvedEnv] = true
-				dynamicYarnEnvCount++
-				manifestQueue = append(manifestQueue, manifestQueueItem{path: resolvedEnv, isYarnDotEnv: true})
+				if len(actualPaths) == 0 && rng.Head == "" {
+					actualPaths = []string{resolvedEnv}
+				}
+				for _, actualPath := range actualPaths {
+					if seenDynamicYarnEnv[actualPath] {
+						continue
+					}
+					ex, isSym, exErr := pathExistsAtHead(rx, rng.Head, actualPath, symlinkSet)
+					if exErr != nil {
+						if !reportedVLT014[actualPath] {
+							reportedVLT014[actualPath] = true
+							res.NewFindings = append(res.NewFindings, finding.Finding{
+								RuleID:   "VLT014",
+								Severity: finding.SeverityHigh,
+								Category: "coverage",
+								Title:    "Yarn injected environment file could not be inspected",
+								Detail:   lockfile.RedactErrorText(exErr.Error()),
+								File:     actualPath,
+							})
+						}
+						continue
+					}
+					if isSym {
+						if !reportedVLT014[actualPath] {
+							reportedVLT014[actualPath] = true
+							res.NewFindings = append(res.NewFindings, finding.Finding{
+								RuleID:   "VLT014",
+								Severity: finding.SeverityHigh,
+								Category: "coverage",
+								Title:    "Symlinked Yarn injected environment file could not be inspected",
+								Detail:   "vetlo does not follow symlinks; inspect injected environment file manually",
+								File:     actualPath,
+							})
+						}
+						continue
+					}
+					if !ex {
+						continue
+					}
+					if dynamicYarnEnvCount >= maxDynamicYarnEnvFiles {
+						if !dynamicYarnEnvOverflow {
+							dynamicYarnEnvOverflow = true
+							res.NewFindings = append(res.NewFindings, finding.Finding{
+								RuleID:      "VLT014",
+								Severity:    finding.SeverityHigh,
+								Category:    "coverage",
+								Title:       "Yarn injected environment file expansion exceeded safety limit",
+								Detail:      fmt.Sprintf("more than %d custom Yarn injected env files referenced; inspect remaining env files manually", maxDynamicYarnEnvFiles),
+								File:        manifestPath,
+								Fingerprint: "yarn-env-expansion-limit:" + manifestPath,
+							})
+						}
+						continue
+					}
+					seenDynamicYarnEnv[actualPath] = true
+					dynamicYarnEnvCount++
+					manifestQueue = append(manifestQueue, manifestQueueItem{path: actualPath, isYarnDotEnv: true})
+				}
+			}
+			if len(extraConstraintsRefs) > 0 {
+				refs = append(refs, extraConstraintsRefs...)
 			}
 			// pnpm 11 stopped reading `pnpmfile=` from .npmrc: when a sibling package.json
 			// positively pins pnpm >= 11, drop inactive .npmrc pnpmfile hook refs so editing

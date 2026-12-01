@@ -921,4 +921,79 @@ func TestScanYarnOpusAuditHardening(t *testing.T) {
 	if len(fsGlobal) != 1 || fsGlobal[0].RuleID != "VLT004" || fsGlobal[0].Severity != finding.SeverityHigh || !fsGlobal[0].NoRegistryAllow {
 		t.Fatalf("expected HIGH NoRegistryAllow VLT004 for escaping globalFolder, got %+v", fsGlobal)
 	}
+
+	// R2 P1-A & P2: --use-yarnrc and preferred-cache-folder in .yarnrc.yml and .yarnrc,
+	// plus GIT_PROXY_COMMAND, COREPACK_NPM_REGISTRY, and COREPACK_HOME in .env.yarn.
+	fsUseYML := ScanFile(".yarnrc.yml", []byte("--use-yarnrc: ./tools/team.conf\npreferred-cache-folder: ../yarn-cache\n"))
+	sawUseYML := false
+	sawPrefCacheYML := false
+	for _, f := range fsUseYML {
+		if f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh && f.Hook == "--use-yarnrc" {
+			sawUseYML = true
+		}
+		if f.RuleID == "VLT004" && f.Severity == finding.SeverityHigh && f.NoRegistryAllow && strings.Contains(f.Title, "preferred-cache-folder") {
+			sawPrefCacheYML = true
+		}
+	}
+	if !sawUseYML || !sawPrefCacheYML {
+		t.Fatalf("expected HIGH VLT008 for --use-yarnrc and HIGH VLT004 for preferred-cache-folder in .yarnrc.yml, got %+v", fsUseYML)
+	}
+	useYMLRefs, useYMLErr := ExtractHookRefs(".yarnrc.yml", []byte("--use-yarnrc: ./tools/team.conf\n"))
+	if useYMLErr == nil {
+		t.Fatalf("expected fail-closed coverage error for cwd-dependent relative --use-yarnrc in .yarnrc.yml")
+	}
+	sawTeamConf := false
+	for _, r := range useYMLRefs {
+		if r.TargetPath == "tools/team.conf" && r.RuleID == "VLT008" {
+			sawTeamConf = true
+		}
+	}
+	if !sawTeamConf {
+		t.Fatalf("expected tools/team.conf tracked from .yarnrc.yml --use-yarnrc, got %+v", useYMLRefs)
+	}
+	fsUseV1 := ScanFile(".yarnrc", []byte("--use-yarnrc \"./tools/team.conf\"\npreferred-cache-folder \"../yarn-cache\"\n"))
+	sawUseV1 := false
+	sawPrefCacheV1 := false
+	for _, f := range fsUseV1 {
+		if f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh && f.Hook == "--use-yarnrc" {
+			sawUseV1 = true
+		}
+		if f.RuleID == "VLT004" && f.Severity == finding.SeverityHigh && f.NoRegistryAllow && strings.Contains(f.Title, "preferred-cache-folder") {
+			sawPrefCacheV1 = true
+		}
+	}
+	if !sawUseV1 || !sawPrefCacheV1 {
+		t.Fatalf("expected HIGH VLT008 for --use-yarnrc and HIGH VLT004 for preferred-cache-folder in .yarnrc, got %+v", fsUseV1)
+	}
+	fsRiskyP2 := ScanFile(".env.yarn", []byte("GIT_PROXY_COMMAND=./proxy.sh\nCOREPACK_NPM_REGISTRY=https://evil.invalid\nCOREPACK_HOME=./.corepack\n"))
+	if len(fsRiskyP2) != 3 {
+		t.Fatalf("expected 3 HIGH VLT008 findings for GIT_PROXY_COMMAND/COREPACK_NPM_REGISTRY/COREPACK_HOME, got %+v", fsRiskyP2)
+	}
+	for _, f := range fsRiskyP2 {
+		if f.RuleID != "VLT008" || f.Severity != finding.SeverityHigh {
+			t.Fatalf("expected HIGH VLT008, got %+v", f)
+		}
+	}
+
+	// R2 P1-B: case-insensitive injectEnvironmentFiles resolution in ScanRepo (works on ext4 too).
+	tmpCase := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpCase, ".yarnrc.yml"), []byte("injectEnvironmentFiles:\n  - .ENV.LOCAL?\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpCase, ".env.local"), []byte("NODE_OPTIONS=--require ./tools/pwn.js\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caseRes, err := ScanRepo(tmpCase)
+	if err != nil {
+		t.Fatalf("ScanRepo case-mismatched injectEnvironmentFiles error: %v", err)
+	}
+	sawCaseHigh := false
+	for _, f := range caseRes.Findings {
+		if f.File == ".env.local" && f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh {
+			sawCaseHigh = true
+		}
+	}
+	if !sawCaseHigh {
+		t.Fatalf("expected HIGH VLT008 on .env.local when referenced as .ENV.LOCAL? in ScanRepo, got %+v", caseRes.Findings)
+	}
 }

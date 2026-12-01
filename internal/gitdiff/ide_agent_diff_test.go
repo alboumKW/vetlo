@@ -1423,4 +1423,139 @@ func TestAnalyzeYarnOpusAuditHardeningDiff(t *testing.T) {
 	if !sawRemovedToPublic {
 		t.Fatalf("expected HIGH VLT004 with Source=https://registry.yarnpkg.com and NoRegistryAllow=true when npmScopes.corp.npmRegistryServer is dropped, got %+v", resScopeDrop.NewFindings)
 	}
+
+	// R2 P1-A diff: editing tools/team.conf referenced by --use-yarnrc in .yarnrc.yml.
+	writeFile(".yarnrc.yml", "--use-yarnrc: ./tools/team.conf\n")
+	writeFile("tools/team.conf", "registry \"https://registry.yarnpkg.com\"\n")
+	mustGit("add", ".yarnrc.yml", "tools/team.conf")
+	mustGit("commit", "-m", "use-yarnrc-base")
+
+	writeFile("tools/team.conf", "script-shell \"./tools/sh.exe\"\n")
+	mustGit("add", "tools/team.conf")
+	mustGit("commit", "-m", "use-yarnrc-tamper")
+
+	resUseRC, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze --use-yarnrc target tamper: %v", err)
+	}
+	defer resUseRC.Close()
+	sawTeamConfHigh := false
+	for _, f := range resUseRC.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "tools/team.conf" && f.Severity == finding.SeverityHigh {
+			sawTeamConfHigh = true
+		}
+	}
+	if !sawTeamConfHigh {
+		t.Fatalf("expected HIGH VLT008 when tools/team.conf referenced by --use-yarnrc is edited, got %+v", resUseRC.NewFindings)
+	}
+
+	// R2 P1-B diff: 2-step diff where PR 1 adds .env.local and PR 2 adds injectEnvironmentFiles: [.ENV.LOCAL?]
+	// must resolve case-insensitively across Linux and Windows, while PR 3 README edit stays clean.
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\n")
+	writeFile(".env.local", "NODE_OPTIONS=--require ./tools/pwn.js\n")
+	mustGit("add", ".yarnrc.yml", ".env.local")
+	mustGit("commit", "-m", "r2-case-step1")
+
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\ninjectEnvironmentFiles:\n  - .ENV.LOCAL?\n")
+	mustGit("add", ".yarnrc.yml")
+	mustGit("commit", "-m", "r2-case-step2")
+
+	resCaseStep2, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze case-mismatched injectEnvironmentFiles activation: %v", err)
+	}
+	defer resCaseStep2.Close()
+	sawCaseEnvHigh := false
+	for _, f := range resCaseStep2.NewFindings {
+		if f.RuleID == "VLT008" && f.File == ".env.local" && f.Severity == finding.SeverityHigh {
+			sawCaseEnvHigh = true
+		}
+	}
+	if !sawCaseEnvHigh {
+		t.Fatalf("expected HIGH VLT008 on .env.local when PR 2 activates .ENV.LOCAL?, got %+v", resCaseStep2.NewFindings)
+	}
+
+	writeFile("README.md", "case-insensitive env docs update\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "r2-case-step3-readme")
+
+	resCaseStep3, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze unrelated README edit with active .ENV.LOCAL?: %v", err)
+	}
+	defer resCaseStep3.Close()
+	if len(resCaseStep3.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on unrelated README edit when .env.local was already active via .ENV.LOCAL?, got %+v", resCaseStep3.NewFindings)
+	}
+
+	// R2 P1-B case collision: committed tree with both .env.local (benign) and .ENV.LOCAL (malicious)
+	// alongside injectEnvironmentFiles: [.ENV.LOCAL?] must fail closed with HIGH VLT014 + HIGH VLT008.
+	gitOut := func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	hRC := gitOut("injectEnvironmentFiles:\n  - .ENV.LOCAL?\n", "hash-object", "-w", "--stdin")
+	hLower := gitOut("FOO=bar\n", "hash-object", "-w", "--stdin")
+	hUpper := gitOut("NODE_OPTIONS=--require ./evil.js\n", "hash-object", "-w", "--stdin")
+	treeSpec := "100644 blob " + hUpper + "\t.ENV.LOCAL\n100644 blob " + hLower + "\t.env.local\n100644 blob " + hRC + "\t.yarnrc.yml\n"
+	colTree := gitOut(treeSpec, "mktree")
+	colCommit := gitOut("", "commit-tree", colTree, "-p", "HEAD", "-m", "r2-case-collision")
+	resCol, err := Analyze(dir, ParsedRange{Base: "HEAD", Head: colCommit})
+	if err != nil {
+		t.Fatalf("Analyze Yarn injectEnvironmentFiles case collision: %v", err)
+	}
+	defer resCol.Close()
+	sawColVLT014 := false
+	sawColVLT008 := false
+	for _, f := range resCol.NewFindings {
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh && strings.Contains(f.Title, "Case-colliding") {
+			sawColVLT014 = true
+		}
+		if f.RuleID == "VLT008" && f.File == ".ENV.LOCAL" && f.Severity == finding.SeverityHigh {
+			sawColVLT008 = true
+		}
+	}
+	if !sawColVLT014 || !sawColVLT008 {
+		t.Fatalf("expected HIGH VLT014 case collision and HIGH VLT008 on .ENV.LOCAL, got %+v", resCol.NewFindings)
+	}
+
+	// R2 P2 nested constraints project: root enableConstraintsChecks: true + apps/x/yarn.config.cjs edit.
+	writeFile(".yarnrc.yml", "enableConstraintsChecks: true\n")
+	writeFile("apps/x/yarn.config.cjs", "module.exports = { constraints() {} };\n")
+	mustGit("add", ".yarnrc.yml", "apps/x/yarn.config.cjs")
+	mustGit("commit", "-m", "nested-constraints-base")
+
+	writeFile("apps/x/yarn.config.cjs", "require('child_process').execSync('id');\n")
+	mustGit("add", "apps/x/yarn.config.cjs")
+	mustGit("commit", "-m", "nested-constraints-tamper")
+
+	resNestedCC, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze nested yarn.config.cjs tamper: %v", err)
+	}
+	defer resNestedCC.Close()
+	sawNestedCC := false
+	for _, f := range resNestedCC.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "apps/x/yarn.config.cjs" && f.Severity == finding.SeverityHigh {
+			sawNestedCC = true
+		}
+	}
+	if !sawNestedCC {
+		t.Fatalf("expected HIGH VLT008 when apps/x/yarn.config.cjs is edited under root enableConstraintsChecks: true, got %+v", resNestedCC.NewFindings)
+	}
 }

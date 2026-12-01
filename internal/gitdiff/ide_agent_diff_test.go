@@ -1604,4 +1604,29 @@ func TestAnalyzeYarnOpusAuditHardeningDiff(t *testing.T) {
 	if !sawEqVLT008 {
 		t.Fatalf("expected HIGH VLT008 when PR adds --use-yarnrc=tools/teamrc in .yarnrc, got %+v", resEq.NewFindings)
 	}
+
+	// R4 P1 diff: smuggling --use-yarnrc=tools/teamrc in the VALUE of --x-noop in .yarnrc and .yarnrc.yml.
+	writeFile(".yarnrc", "--x-noop \"--use-yarnrc=tools/teamrc\"\n")
+	writeFile(".yarnrc.yml", "--x-noop: \"--use-yarnrc=tools/teamrc\"\n")
+	mustGit("add", ".yarnrc", ".yarnrc.yml")
+	mustGit("commit", "-m", "r4-value-smuggled-cli-flag")
+
+	resValFlag, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze value-smuggled --x-noop flag: %v", err)
+	}
+	defer resValFlag.Close()
+	sawRCFlagVLT014 := false
+	sawYMLFlagVLT014 := false
+	for _, f := range resValFlag.NewFindings {
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh && f.File == ".yarnrc" {
+			sawRCFlagVLT014 = true
+		}
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh && f.File == ".yarnrc.yml" {
+			sawYMLFlagVLT014 = true
+		}
+	}
+	if !sawRCFlagVLT014 || !sawYMLFlagVLT014 {
+		t.Fatalf("expected HIGH VLT014 on both .yarnrc and .yarnrc.yml for value-smuggled CLI flag, got %+v", resValFlag.NewFindings)
+	}
 }

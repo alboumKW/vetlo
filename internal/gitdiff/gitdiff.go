@@ -1691,7 +1691,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 						!(r.Trigger == "Yarn environment file" && !strings.EqualFold(path.Base(r.TargetPath), ".env.yarn")) {
 						continue
 					}
-					if scanner.HasAmbiguousWindowsPathSegment(r.TargetPath) {
+					if scanner.HasAmbiguousYarnEnvPath(r.TargetPath) {
 						continue
 					}
 					ci := r.CaseInsensitive || !strings.Contains(r.TargetPath, `\`)
@@ -1872,7 +1872,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					!(ref.Trigger == "Yarn environment file" && !strings.EqualFold(path.Base(ref.TargetPath), ".env.yarn")) {
 					continue
 				}
-				if scanner.HasAmbiguousWindowsPathSegment(ref.TargetPath) {
+				if scanner.HasAmbiguousYarnEnvPath(ref.TargetPath) {
 					covKey := "yarn-env-win-alias:" + manifestPath + "|" + strings.ToLower(ref.TargetPath)
 					if !reportedVLT014[covKey] {
 						reportedVLT014[covKey] = true
@@ -1880,8 +1880,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 							RuleID:      "VLT014",
 							Severity:    finding.SeverityHigh,
 							Category:    "coverage",
-							Title:       "Yarn injected environment file uses ambiguous Windows path alias",
-							Detail:      fmt.Sprintf("referenced by %s: target uses a Windows 8.3 short name, NTFS stream, or trailing punctuation alias", manifestPath),
+							Title:       "Yarn injected environment file uses ambiguous path alias",
+							Detail:      fmt.Sprintf("referenced by %s: target uses a Windows path alias or non-ASCII filename", manifestPath),
 							File:        manifestPath,
 							Fingerprint: covKey,
 						})

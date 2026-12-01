@@ -819,13 +819,13 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 			continue
 		}
 		rawTarget := strings.TrimSuffix(trimmed, "?")
-		if hasAmbiguousWindowsFolderSegment(rawTarget) {
+		if HasAmbiguousYarnEnvPath(rawTarget) {
 			out = append(out, finding.Finding{
 				RuleID:      "VLT014",
 				Severity:    finding.SeverityHigh,
 				Category:    "coverage",
-				Title:       ".yarnrc.yml injectEnvironmentFiles uses ambiguous Windows path alias",
-				Detail:      fmt.Sprintf("injectEnvironmentFiles entry %q uses a Windows 8.3 short name, NTFS stream, or trailing punctuation that can alias another repo file", formatYarnSafeLabel(trimmed, 100)),
+				Title:       ".yarnrc.yml injectEnvironmentFiles uses ambiguous path alias",
+				Detail:      fmt.Sprintf("injectEnvironmentFiles entry %q uses a Windows 8.3/NTFS/trailing-punctuation alias or non-ASCII characters that can alias another repo file", formatYarnSafeLabel(trimmed, 100)),
 				File:        relPath,
 				Fingerprint: "yarnrc:injectEnv-win-alias=" + sha256Hex(fmt.Sprintf("%d\x00%s", idx, trimmed)),
 			})
@@ -1294,6 +1294,22 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 				Fingerprint: "yarnrc:v1-inline-eq=" + sha256Hex(strings.ToLower(strings.TrimSpace(rawKey))),
 			})
 		}
+		if strings.HasPrefix(strings.TrimSpace(rawKey), "--") {
+			rawVal, rawNull, rawValid := yarnScalarString(fields[rawKey])
+			if !rawValid {
+				addMalformed(fmt.Sprintf("Malformed Yarn v1 CLI flag %s in .yarnrc.yml", formatYarnSafeLabel(rawKey, 40)), "expected scalar value")
+			} else if !rawNull && isYarnV1FlagSmuggledValue(rawKey, rawVal) {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT014",
+					Severity:    finding.SeverityHigh,
+					Category:    "coverage",
+					Title:       ".yarnrc.yml passes CLI flag in value of Yarn v1 --* key",
+					Detail:      fmt.Sprintf("%s carries a value starting with '-' that Yarn Classic passes to commander as a CLI option", formatYarnSafeLabel(rawKey, 60)),
+					File:        relPath,
+					Fingerprint: "yarnrc:v1-flag-val=" + sha256Hex(strings.ToLower(strings.TrimSpace(rawKey))+"\x00"+rawVal),
+				})
+			}
+		}
 		isV1Key := normK == "yarn-path" || normK == "yarnpath" ||
 			normK == "script-shell" || normK == "scriptshell" ||
 			normK == "use-yarnrc" || normK == "useyarnrc" ||
@@ -1540,6 +1556,12 @@ func ExtractYarnRCYMLRegistries(data []byte) (regs map[string]string, presentSco
 		if hasInlineEq {
 			uncertain = true
 		}
+		if strings.HasPrefix(strings.TrimSpace(rawKey), "--") {
+			rawVal, rawNull, rawValid := yarnScalarString(fields[rawKey])
+			if !rawValid || (!rawNull && isYarnV1FlagSmuggledValue(rawKey, rawVal)) {
+				uncertain = true
+			}
+		}
 		if normK == "registry" || strings.HasSuffix(normK, ":registry") {
 			if hasInlineEq {
 				if strings.TrimSpace(inlineVal) != "" {
@@ -1571,7 +1593,7 @@ func ExtractYarnRCV1Registries(data []byte) (regs map[string]string, defaultReg 
 		return regs, defaultReg, true
 	}
 	for _, e := range entries {
-		if e.hasInlineEq {
+		if e.hasInlineEq || isYarnV1FlagSmuggledValue(e.rawKey, e.val) {
 			uncertain = true
 		}
 		v := strings.TrimSpace(e.effectiveVal())
@@ -1625,6 +1647,32 @@ func (e yarnRCV1Entry) effectiveVal() string {
 // alias another file or directory on Windows (8.3 short names, NTFS streams, trailing dots/spaces).
 func HasAmbiguousWindowsPathSegment(rawPath string) bool {
 	return hasAmbiguousWindowsFolderSegment(rawPath)
+}
+
+func hasNonASCIIByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAmbiguousYarnEnvPath reports whether a Yarn injectEnvironmentFiles target contains
+// a Windows path alias (8.3 short name, NTFS stream, trailing dot/space) or non-ASCII
+// characters that can alias across macOS APFS NFC/NFD normalization.
+func HasAmbiguousYarnEnvPath(rawPath string) bool {
+	return hasAmbiguousWindowsFolderSegment(rawPath) || hasNonASCIIByte(rawPath)
+}
+
+// isYarnV1FlagSmuggledValue reports whether a Yarn Classic `--*` rc key carries a value
+// starting with `-` (e.g. `--x-noop "--use-yarnrc=tools/teamrc"`), which Yarn 1's
+// buildRcArgs + commander parses as an injected CLI option.
+func isYarnV1FlagSmuggledValue(rawKey, val string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(rawKey), "--") {
+		return false
+	}
+	return strings.HasPrefix(val, "-") || strings.HasPrefix(strings.TrimSpace(val), "-")
 }
 
 func isYarnV1BareStart(c byte) bool {
@@ -1875,6 +1923,18 @@ func scanYarnRCV1(relPath string, data []byte) []finding.Finding {
 				File:        relPath,
 				Line:        e.line,
 				Fingerprint: "yarnrc-v1:inline-eq=" + sha256Hex(e.exactKey+"\x00"+e.val),
+			})
+		}
+		if isYarnV1FlagSmuggledValue(e.rawKey, e.val) {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       ".yarnrc passes CLI flag in value of --* key",
+				Detail:      fmt.Sprintf("%s carries a value starting with '-' that Yarn Classic passes to commander as a CLI option (line %d)", formatYarnSafeLabel(e.rawKey, 60), e.line),
+				File:        relPath,
+				Line:        e.line,
+				Fingerprint: "yarnrc-v1:flag-val=" + sha256Hex(e.exactKey+"\x00"+e.val),
 			})
 		}
 		k := e.normKey
@@ -2370,7 +2430,7 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 				hasWinAlias := false
 				forEachBoundedSplit(e.val, ',', 64, func(part string) {
 					p := strings.TrimSuffix(strings.TrimSpace(part), "?")
-					if p != "" && hasAmbiguousWindowsFolderSegment(p) {
+					if p != "" && HasAmbiguousYarnEnvPath(p) {
 						hasWinAlias = true
 					}
 				})
@@ -2379,8 +2439,8 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 						RuleID:      "VLT014",
 						Severity:    finding.SeverityHigh,
 						Category:    "coverage",
-						Title:       fmt.Sprintf("%s YARN_INJECT_ENVIRONMENT_FILES uses ambiguous Windows path alias", safeFileLabel),
-						Detail:      fmt.Sprintf("line %d references a Windows 8.3 short name, NTFS stream, or trailing punctuation path alias (value omitted)", e.line),
+						Title:       fmt.Sprintf("%s YARN_INJECT_ENVIRONMENT_FILES uses ambiguous path alias", safeFileLabel),
+						Detail:      fmt.Sprintf("line %d references a Windows 8.3/NTFS/trailing-punctuation alias or non-ASCII path (value omitted)", e.line),
 						File:        relPath,
 						Line:        e.line,
 						Fingerprint: "yarn-env:win-alias:" + sha256Hex(fpInput),
@@ -2614,8 +2674,8 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 				}
 				if strings.TrimSpace(s) != "" {
 					p := strings.TrimSuffix(strings.TrimSpace(s), "?")
-					if hasAmbiguousWindowsFolderSegment(p) {
-						sink.setCoverageErr(fmt.Errorf("injectEnvironmentFiles uses ambiguous Windows path alias in %s", sink.norm))
+					if HasAmbiguousYarnEnvPath(p) {
+						sink.setCoverageErr(fmt.Errorf("injectEnvironmentFiles uses ambiguous path alias in %s", sink.norm))
 					}
 					envFiles = append(envFiles, p)
 					if !isDefaultYarnEnvEntry(s) {
@@ -2799,6 +2859,12 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 		if hasInlineEq {
 			sink.setCoverageErr(fmt.Errorf(".yarnrc.yml uses unsupported inline --flag=value key %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
 		}
+		if strings.HasPrefix(strings.TrimSpace(rawKey), "--") {
+			rawVal, rawNull, rawValid := yarnScalarString(fields[rawKey])
+			if !rawValid || (!rawNull && isYarnV1FlagSmuggledValue(rawKey, rawVal)) {
+				sink.setCoverageErr(fmt.Errorf(".yarnrc.yml passes CLI flag or non-scalar value under %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+			}
+		}
 		readV1Val := func() (string, bool, bool) {
 			if hasInlineEq {
 				return inlineVal, false, true
@@ -2916,6 +2982,9 @@ func extractYarnRCV1HookRefs(sink *vsCodeHookSink, data []byte, baseDir string) 
 		}
 		if e.hasInlineEq {
 			sink.setCoverageErr(fmt.Errorf(".yarnrc uses unsupported inline --flag=value key %s in %s", formatYarnSafeLabel(e.rawKey, 40), sink.norm))
+		}
+		if isYarnV1FlagSmuggledValue(e.rawKey, e.val) {
+			sink.setCoverageErr(fmt.Errorf(".yarnrc passes CLI flag in value of %s in %s", formatYarnSafeLabel(e.rawKey, 40), sink.norm))
 		}
 		ev := e.effectiveVal()
 		switch e.normKey {
@@ -3038,8 +3107,8 @@ func extractYarnEnvFileHookRefs(sink *vsCodeHookSink, data []byte, baseDir strin
 			if forEachBoundedSplit(e.val, ',', 64, func(part string) {
 				p := strings.TrimSuffix(strings.TrimSpace(part), "?")
 				if p != "" {
-					if hasAmbiguousWindowsFolderSegment(p) {
-						sink.setCoverageErr(fmt.Errorf("YARN_INJECT_ENVIRONMENT_FILES uses ambiguous Windows path alias in %s", sink.norm))
+					if HasAmbiguousYarnEnvPath(p) {
+						sink.setCoverageErr(fmt.Errorf("YARN_INJECT_ENVIRONMENT_FILES uses ambiguous path alias in %s", sink.norm))
 					}
 					recordEnvPath("VLT008", "Yarn env injectEnvironmentFiles", "YARN_INJECT_ENVIRONMENT_FILES", p, false)
 				}

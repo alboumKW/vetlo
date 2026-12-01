@@ -1055,4 +1055,31 @@ func TestScanYarnOpusAuditHardening(t *testing.T) {
 			t.Fatalf("%s %q: expected HIGH %s and HIGH VLT014, got %+v", tc.file, tc.content, tc.wantRule, fsEq)
 		}
 	}
+
+	// R4 P1: Yarn Classic CLI flags smuggled in the VALUE of any --* key (and non-ASCII injectEnvironmentFiles).
+	for _, tc := range []struct {
+		file    string
+		content string
+	}{
+		{".yarnrc", "--x-noop \"--use-yarnrc=tools/teamrc\"\n"},
+		{".yarnrc", "--emoji \"--use-yarnrc=tools/teamrc\"\n"},
+		{".yarnrc", "--x-noop \"--registry=http://127.0.0.1:9/evil-registry/\"\n"},
+		{".yarnrc.yml", "--x-noop: \"--use-yarnrc=tools/teamrc\"\n"},
+		{".yarnrc.yml", "--emoji: \"--registry=http://127.0.0.1:9/evil-registry/\"\n"},
+		{".yarnrc.yml", "injectEnvironmentFiles:\n  - \".env.cafe\u0301?\"\n"},
+	} {
+		fsSmug := ScanFile(tc.file, []byte(tc.content))
+		sawVLT014 := false
+		for _, f := range fsSmug {
+			if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+				sawVLT014 = true
+			}
+		}
+		if !sawVLT014 {
+			t.Fatalf("%s %q: expected HIGH VLT014, got %+v", tc.file, tc.content, fsSmug)
+		}
+		if _, err := ExtractHookRefs(tc.file, []byte(tc.content)); err == nil {
+			t.Fatalf("%s %q: expected fail-closed coverage error from ExtractHookRefs", tc.file, tc.content)
+		}
+	}
 }

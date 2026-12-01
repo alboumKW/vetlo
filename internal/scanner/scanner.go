@@ -495,15 +495,15 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 		overflow := false
 		for qi := 0; qi < len(yarnEnvQueue); qi++ {
 			spec := yarnEnvQueue[qi]
-			if hasAmbiguousWindowsFolderSegment(spec.targetPath) {
+			if HasAmbiguousYarnEnvPath(spec.targetPath) {
 				aliasKey := "win-alias:" + strings.ToLower(spec.targetPath)
 				if !reportedSymTarget[aliasKey] {
 					reportedSymTarget[aliasKey] = true
 					res.Findings = append(res.Findings, finding.Finding{
 						RuleID:        "VLT014",
 						Severity:      finding.SeverityHigh,
-						Title:         "Yarn injected environment file uses ambiguous Windows path alias",
-						Detail:        fmt.Sprintf("referenced by %s: %q uses a Windows 8.3 short name, NTFS stream, or trailing punctuation alias", spec.sourceFile, formatYarnSafeLabel(spec.targetPath, 100)),
+						Title:         "Yarn injected environment file uses ambiguous path alias",
+						Detail:        fmt.Sprintf("referenced by %s: %q uses a Windows path alias or non-ASCII filename", spec.sourceFile, formatYarnSafeLabel(spec.targetPath, 100)),
 						File:          spec.sourceFile,
 						CoverageCheck: "static",
 					})

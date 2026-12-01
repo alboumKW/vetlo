@@ -59,6 +59,7 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 	}
 	tree := make(map[string]any, len(raw))
 	conflicts := map[string]bool{}
+	rec := &vsCodeConflictRecorder{paths: conflicts}
 	keys := make([]string, 0, len(raw))
 	for k := range raw {
 		keys = append(keys, k)
@@ -72,7 +73,9 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 			parts = []string{k}
 			if strings.Contains(k, ".") {
 				// VS Code's toValuesTree splits every key on '.', bracket keys included.
-				conflicts[k] = true
+				if err := rec.add([]string{k}); err != nil {
+					return nil, nil, err
+				}
 			}
 		} else if strings.Contains(k, ".") {
 			split := strings.Split(k, ".")
@@ -93,14 +96,16 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 				parts = []string{k}
 				// VS Code splits empty segments too (myapp..cmd -> myapp[""].cmd); any
 				// ${config:} lookup overlapping this key must fail closed.
-				conflicts[k] = true
+				if err := rec.add([]string{k}); err != nil {
+					return nil, nil, err
+				}
 			} else {
 				parts = split
 			}
 		} else {
 			parts = []string{k}
 		}
-		if err := insertVSCodeTreeValue(tree, nil, parts, val, true, 0, conflicts); err != nil {
+		if err := insertVSCodeTreeValue(tree, nil, parts, val, true, 0, rec); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -108,6 +113,32 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 		conflicts = nil
 	}
 	return tree, conflicts, nil
+}
+
+// maxVSCodeConflictPathBytes caps the total bytes of joined conflict paths. A merged
+// object under a long key records one full dotted path per conflicting child, so recorded
+// bytes can otherwise grow as len(prefix) * children (quadratic in file size).
+const maxVSCodeConflictPathBytes = 4 << 20
+
+type vsCodeConflictRecorder struct {
+	paths map[string]bool
+	bytes int
+}
+
+func (r *vsCodeConflictRecorder) add(path []string) error {
+	if len(path) == 0 {
+		return nil
+	}
+	n := len(path) - 1
+	for _, s := range path {
+		n += len(s)
+	}
+	r.bytes += n
+	if r.bytes > maxVSCodeConflictPathBytes {
+		return fmt.Errorf("%w: conflict paths exceeded safety limit", errVSCodeConfigConflict)
+	}
+	r.paths[strings.Join(path, ".")] = true
+	return nil
 }
 
 // vsCodeConflictIndex is a segment trie of recorded non-security conflict paths, split on
@@ -160,7 +191,7 @@ func newVSCodeConflictIndex(paths map[string]bool) *vsCodeConflictIndex {
 	return idx
 }
 
-func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, isSettings bool, depth int, conflicts map[string]bool) error {
+func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, isSettings bool, depth int, conflicts *vsCodeConflictRecorder) error {
 	if depth > maxJSONCDepth {
 		return errJSONCNestingExceeded
 	}
@@ -187,9 +218,13 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 			// to this key or its sub-keys still fails closed without causing FPs on
 			// unrelated extensions such as oxc.enable + oxc.enable.oxfmt.
 			if conflicts != nil {
-				conflicts[strings.Join(curPath, ".")] = true
+				if err := conflicts.add(curPath); err != nil {
+					return err
+				}
 				fullPath := append(append([]string(nil), curPath...), parts[1:]...)
-				conflicts[strings.Join(fullPath, ".")] = true
+				if err := conflicts.add(fullPath); err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -204,7 +239,7 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 				return errVSCodeConfigConflict
 			}
 			if conflicts != nil {
-				conflicts[strings.Join(curPath, ".")] = true
+				return conflicts.add(curPath)
 			}
 			return nil
 		}
@@ -237,7 +272,7 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 				return errVSCodeConfigConflict
 			}
 			if conflicts != nil {
-				conflicts[strings.Join(curPath, ".")] = true
+				return conflicts.add(curPath)
 			}
 			return nil
 		}

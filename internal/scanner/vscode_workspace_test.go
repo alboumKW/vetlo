@@ -1410,6 +1410,28 @@ func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
 		if fsUnbal := ScanFile(".vscode/tasks.json", tasksUnbal); len(fsUnbal) != 1 || fsUnbal[0].RuleID != "VLT006" {
 			t.Fatalf("expected single VLT006 on unbalanced ${ command, got %+v", fsUnbal)
 		}
+
+		// R5 P1: Quadratic conflict-path memory amplification ("L":{"a":{c0..cN}} + "L.a":{c0..cN})
+		// must fail closed with HIGH VLT014 instead of blowing up memory.
+		longPref := strings.Repeat("L", 50000)
+		var kids []string
+		for i := 0; i < 200; i++ {
+			kids = append(kids, fmt.Sprintf(`"c%d":1`, i))
+		}
+		kidObj := "{" + strings.Join(kids, ",") + "}"
+		ampSettings := []byte(`{"` + longPref + `":{"a":` + kidObj + `},"` + longPref + `.a":` + kidObj + `}`)
+		if fsAmp := ScanFile(".vscode/settings.json", ampSettings); !hasRule(fsAmp, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 when conflict path bytes exceed safety budget in settings.json, got %+v", fsAmp)
+		}
+		ampWorkspace := []byte(`{"folders":[{"path":"."}],"settings":` + string(ampSettings) + `}`)
+		if fsAmpWS := ScanFile("app.code-workspace", ampWorkspace); !hasRule(fsAmpWS, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 when conflict path bytes exceed safety budget in .code-workspace, got %+v", fsAmpWS)
+		}
+		// Negative control: small non-security merged conflict under budget without ${config:...} stays clean.
+		smallConflict := []byte(`{"myext":{"a":{"c0":1,"c1":2}},"myext.a":{"c0":3,"c1":4}}`)
+		if fsSmall := ScanFile(".vscode/settings.json", smallConflict); len(fsSmall) != 0 {
+			t.Fatalf("expected 0 findings on small under-budget non-security conflict, got %+v", fsSmall)
+		}
 	})
 }
 

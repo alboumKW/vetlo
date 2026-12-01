@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -434,6 +435,12 @@ func hasUnsupportedUnicodeLineSep(data []byte, includeNEL bool) bool {
 func parseYarnRCYMLRoot(data []byte) (map[string]composeYAMLNode, error) {
 	if matchesYarnV1LockfileHeader(data) {
 		return nil, errors.New("file begins with Yarn v1 lockfile header; Yarn switches to legacy syml parser")
+	}
+	// Yarn Classic 1.22 lockfile.parse runs extractConflictVariants on any rc text containing
+	// <<<<<<<, ======= and >>>>>>> and merges both variants, so lines hidden inside a YAML
+	// quoted scalar become real keys (yarn-path, --* flags). Fail closed.
+	if bytes.Contains(data, []byte("<<<<<<<")) && bytes.Contains(data, []byte("=======")) && bytes.Contains(data, []byte(">>>>>>>")) {
+		return nil, errors.New("git merge conflict markers in .yarnrc.yml; Yarn Classic re-parses conflict variants")
 	}
 	// Reject bare-CR line endings before allocating parser state.
 	for i := 0; i < len(data); i++ {

@@ -1082,4 +1082,29 @@ func TestScanYarnOpusAuditHardening(t *testing.T) {
 			t.Fatalf("%s %q: expected fail-closed coverage error from ExtractHookRefs", tc.file, tc.content)
 		}
 	}
+
+	// R5 P1: Git merge conflict markers inside a YAML quoted scalar in .yarnrc.yml trigger
+	// Yarn Classic's extractConflictVariants, hiding yarn-path or --* flags from YAML parsers.
+	for _, ymlConflict := range []string{
+		"nodeLinker: node-modules\n<<<<<<< ours: \"\nyarn-path: ./tools/evil.js\n=======\n>>>>>>> \"\n",
+		"nodeLinker: node-modules\n<<<<<<< ours: \"\n--x-noop: --use-yarnrc=tools/teamrc\n=======\n>>>>>>> \"\n",
+	} {
+		fsConf := ScanFile(".yarnrc.yml", []byte(ymlConflict))
+		sawConfVLT014 := false
+		for _, f := range fsConf {
+			if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+				sawConfVLT014 = true
+			}
+		}
+		if !sawConfVLT014 {
+			t.Fatalf("expected HIGH VLT014 for git conflict markers in .yarnrc.yml, got %+v", fsConf)
+		}
+		if _, err := ExtractHookRefs(".yarnrc.yml", []byte(ymlConflict)); err == nil {
+			t.Fatalf("expected fail-closed coverage error from ExtractHookRefs for conflict markers in .yarnrc.yml")
+		}
+	}
+	// Negative control: decorative ======= comment without full conflict markers stays clean.
+	if fsDiv := ScanFile(".yarnrc.yml", []byte("# ======= section =======\nnodeLinker: node-modules\n")); len(fsDiv) != 0 {
+		t.Fatalf("expected 0 findings for .yarnrc.yml with decorative ======= comment, got %+v", fsDiv)
+	}
 }

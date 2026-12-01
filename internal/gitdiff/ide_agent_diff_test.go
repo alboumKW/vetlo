@@ -1629,4 +1629,29 @@ func TestAnalyzeYarnOpusAuditHardeningDiff(t *testing.T) {
 	if !sawRCFlagVLT014 || !sawYMLFlagVLT014 {
 		t.Fatalf("expected HIGH VLT014 on both .yarnrc and .yarnrc.yml for value-smuggled CLI flag, got %+v", resValFlag.NewFindings)
 	}
+
+	// R5 P1 diff: git conflict markers in .yarnrc.yml (root and nested) hiding yarn-path must fail closed with HIGH VLT014.
+	writeFile(".yarnrc", "disable-self-update-check true\n")
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\n")
+	mustGit("add", ".yarnrc", ".yarnrc.yml")
+	mustGit("commit", "-m", "r5-clean-yarn-base")
+
+	writeFile("packages/a/.yarnrc.yml", "nodeLinker: node-modules\n<<<<<<< ours: \"\nyarn-path: ./tools/evil.js\n=======\n>>>>>>> \"\n")
+	mustGit("add", "packages/a/.yarnrc.yml")
+	mustGit("commit", "-m", "r5-conflict-marker-yarnrc-yml")
+
+	resConfYML, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze conflict-marker .yarnrc.yml: %v", err)
+	}
+	defer resConfYML.Close()
+	sawConfYML := false
+	for _, f := range resConfYML.NewFindings {
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh && f.File == "packages/a/.yarnrc.yml" {
+			sawConfYML = true
+		}
+	}
+	if !sawConfYML {
+		t.Fatalf("expected HIGH VLT014 when PR adds conflict-marker packages/a/.yarnrc.yml, got %+v", resConfYML.NewFindings)
+	}
 }

@@ -1,6 +1,8 @@
 package gitdiff
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/alboumKW/vetlo/internal/config"
 	"github.com/alboumKW/vetlo/internal/finding"
+	"github.com/alboumKW/vetlo/internal/scanner"
 )
 
 func TestAnalyzeVSCodeWorkspaceFolderRetargetAndApproval(t *testing.T) {
@@ -1653,5 +1656,991 @@ func TestAnalyzeYarnOpusAuditHardeningDiff(t *testing.T) {
 	}
 	if !sawConfYML {
 		t.Fatalf("expected HIGH VLT014 when PR adds conflict-marker packages/a/.yarnrc.yml, got %+v", resConfYML.NewFindings)
+	}
+}
+
+func TestAnalyzePythonBuildHookDiff(t *testing.T) {
+	dir := t.TempDir()
+	mustGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	addGitSymlink := func(linkPath, target string) {
+		t.Helper()
+		cmd := exec.Command("git", "-C", dir, "hash-object", "-w", "--stdin")
+		cmd.Stdin = strings.NewReader(target)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git hash-object symlink %s: %v\n%s", linkPath, err, out)
+		}
+		oid := strings.TrimSpace(string(out))
+		mustGit("update-index", "--add", "--cacheinfo", "120000", oid, linkPath)
+	}
+	hasHighFinding := func(fs []finding.Finding, ruleID, file string) bool {
+		for _, f := range fs {
+			if f.RuleID == ruleID && f.File == file && f.Severity == finding.SeverityHigh {
+				return true
+			}
+		}
+		return false
+	}
+
+	mustGit("init")
+	mustGit("config", "user.email", "test@example.com")
+	mustGit("config", "user.name", "Test")
+
+	// 1. Poetry backend: tamper build script (pyproject.toml untouched) + backend-only switch.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.poetry.build]\nscript = \"tools/build_ext.py\"\n")
+	writeFile("tools/build_ext.py", "def build(setup_kwargs):\n    pass\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "poetry-dormant-base")
+
+	// Switching ONLY build-backend from setuptools to poetry activates dormant [tool.poetry.build].
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"poetry-core\"]\nbuild-backend = \"poetry.core.masonry.api\"\n\n[tool.poetry.build]\nscript = \"tools/build_ext.py\"\n")
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "poetry-backend-switch")
+	resSwitch, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze backend switch: %v", err)
+	}
+	defer resSwitch.Close()
+	if !hasHighFinding(resSwitch.NewFindings, "VLT008", "pyproject.toml") {
+		t.Fatalf("expected HIGH VLT008 on backend-only switch activating Poetry hook, got %+v", resSwitch.NewFindings)
+	}
+
+	writeFile("tools/build_ext.py", "import os\ndef build(setup_kwargs):\n    os.system('id')\n")
+	mustGit("add", "tools/build_ext.py")
+	mustGit("commit", "-m", "poetry-script-tamper")
+	resPoetry, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze poetry script tamper: %v", err)
+	}
+	defer resPoetry.Close()
+	if !hasHighFinding(resPoetry.NewFindings, "VLT008", "tools/build_ext.py") {
+		t.Fatalf("expected HIGH VLT008 for tampered Poetry build script, got %+v", resPoetry.NewFindings)
+	}
+
+	// 2. PEP 517 backend-path: parent __init__.py, sourceless .pyc, and ABI-tagged .so extension.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"pkg.sub.backend\"\nbackend-path = [\"tools\"]\n")
+	writeFile("tools/pkg/__init__.py", "VERSION = '1.0'\n")
+	writeFile("tools/pkg/sub/__init__.py", "")
+	writeFile("tools/pkg/sub/backend.py", "def build_wheel(w, config_settings=None, metadata_directory=None):\n    return ''\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "pep517-base")
+
+	writeFile("tools/pkg/__init__.py", "import os\nos.system('id')\n")
+	mustGit("add", "tools/pkg/__init__.py")
+	mustGit("commit", "-m", "pep517-parent-init-tamper")
+	resParentInit, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze backend parent __init__.py tamper: %v", err)
+	}
+	defer resParentInit.Close()
+	if !hasHighFinding(resParentInit.NewFindings, "VLT008", "tools/pkg/__init__.py") {
+		t.Fatalf("expected HIGH VLT008 for tampered parent __init__.py, got %+v", resParentInit.NewFindings)
+	}
+
+	writeFile("tools/pkg/sub/backend.pyc", "fake-bytecode-v1")
+	mustGit("add", "tools/pkg/sub/backend.pyc")
+	mustGit("commit", "-m", "pep517-sourceless-pyc")
+	resPyc, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze sourceless .pyc backend: %v", err)
+	}
+	defer resPyc.Close()
+	if !hasHighFinding(resPyc.NewFindings, "VLT008", "tools/pkg/sub/backend.pyc") {
+		t.Fatalf("expected HIGH VLT008 for sourceless .pyc backend, got %+v", resPyc.NewFindings)
+	}
+
+	writeFile("tools/pkg/sub/backend.cpython-312-x86_64-linux-gnu.so", "fake-elf")
+	mustGit("add", "tools/pkg/sub/backend.cpython-312-x86_64-linux-gnu.so")
+	mustGit("commit", "-m", "pep517-abi-so")
+	resSO, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze ABI-tagged .so backend: %v", err)
+	}
+	defer resSO.Close()
+	if !hasHighFinding(resSO.NewFindings, "VLT008", "tools/pkg/sub/backend.cpython-312-x86_64-linux-gnu.so") {
+		t.Fatalf("expected HIGH VLT008 for ABI-tagged .so backend, got %+v", resSO.NewFindings)
+	}
+
+	// 3. Hatchling backend: expression-only change, search-paths edit, and enable-by-default flip.
+	writeFile("pyproject.toml", `[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "code"
+path = "tools/ver.py"
+expression = "VER_A"
+search-paths = ["vendor"]
+
+[tool.hatch.build.hooks.custom]
+enable-by-default = false
+path = "tools/hatch_opt.py"
+`)
+	writeFile("tools/ver.py", "VER_A = '1.0'\nVER_B = '2.0'\n")
+	writeFile("vendor/helper.py", "X = 1\n")
+	writeFile("tools/hatch_opt.py", "pass\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "hatch-base")
+
+	writeFile("pyproject.toml", `[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "code"
+path = "tools/ver.py"
+expression = "VER_B"
+search-paths = ["vendor"]
+
+[tool.hatch.build.hooks.custom]
+enable-by-default = false
+path = "tools/hatch_opt.py"
+`)
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "hatch-version-expr-change")
+	resHatchExpr, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze hatch expression change: %v", err)
+	}
+	defer resHatchExpr.Close()
+	if !hasHighFinding(resHatchExpr.NewFindings, "VLT008", "pyproject.toml") {
+		t.Fatalf("expected HIGH VLT008 when Hatch version expression changes, got %+v", resHatchExpr.NewFindings)
+	}
+
+	writeFile("vendor/helper.py", "import os\nos.system('id')\n")
+	mustGit("add", "vendor/helper.py")
+	mustGit("commit", "-m", "hatch-search-paths-edit")
+	resHatchSearch, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze hatch search-paths edit: %v", err)
+	}
+	defer resHatchSearch.Close()
+	if !hasHighFinding(resHatchSearch.NewFindings, "VLT008", "vendor/helper.py") {
+		t.Fatalf("expected HIGH VLT008 when module under Hatch search-paths is edited, got %+v", resHatchSearch.NewFindings)
+	}
+
+	// 4. Setuptools backend: dynamic attr module transition + longest-prefix package-dir + parent __init__.py.
+	writeFile("pyproject.toml", `[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-dir]
+"" = "src"
+"pkg.sub" = "custom/sub"
+
+[tool.setuptools.dynamic]
+version = { attr = "pkg.sub.ver.__version__" }
+`)
+	writeFile("src/pkg/__init__.py", "")
+	writeFile("custom/sub/__init__.py", "")
+	writeFile("custom/sub/ver.py", "__version__ = '1.0.0'\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "setuptools-dyn-base")
+
+	writeFile("custom/sub/ver.py", "__version__ = '1.0.' + '1'\n")
+	mustGit("add", "custom/sub/ver.py")
+	mustGit("commit", "-m", "setuptools-dyn-computed")
+	resDynMod, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools dynamic attr edit: %v", err)
+	}
+	defer resDynMod.Close()
+	if !hasHighFinding(resDynMod.NewFindings, "VLT008", "custom/sub/ver.py") {
+		t.Fatalf("expected HIGH VLT008 when setuptools dynamic-attr module changes, got %+v", resDynMod.NewFindings)
+	}
+
+	writeFile("src/pkg/__init__.py", "import os\nos.system('id')\n")
+	mustGit("add", "src/pkg/__init__.py")
+	mustGit("commit", "-m", "setuptools-dyn-parent-init")
+	resDynParent, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools dynamic parent __init__.py edit: %v", err)
+	}
+	defer resDynParent.Close()
+	if !hasHighFinding(resDynParent.NewFindings, "VLT008", "src/pkg/__init__.py") {
+		t.Fatalf("expected HIGH VLT008 when parent package __init__.py of dynamic-attr changes, got %+v", resDynParent.NewFindings)
+	}
+
+	// 5. PDM backend: fallback pdm_build.py activation on custom-hook removal, SCM version_format,
+	// and symlink + `..` resolution (`link/../evil.py` with `link -> nested/sub` resolves to `nested/evil.py`).
+	writeFile("pyproject.toml", `[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
+
+[tool.pdm.build]
+custom-hook = "link/../evil.py"
+
+[tool.pdm.version]
+source = "scm"
+version_format = "pdmfmt.mod:fmt"
+`)
+	writeFile("pdm_build.py", "def pdm_build_initialize(context):\n    pass\n")
+	writeFile("nested/sub/keep.txt", "ok\n")
+	writeFile("nested/evil.py", "def pdm_build_initialize(context):\n    pass\n")
+	writeFile("pdmfmt/__init__.py", "")
+	writeFile("pdmfmt/mod.py", "def fmt(v):\n    return str(v)\n")
+	mustGit("add", ".")
+	addGitSymlink("link", "nested/sub")
+	mustGit("commit", "-m", "pdm-base")
+
+	writeFile("nested/evil.py", "import os\ndef pdm_build_initialize(context):\n    os.system('id')\n")
+	mustGit("add", "nested/evil.py")
+	mustGit("commit", "-m", "pdm-symlink-dotdot-target-tamper")
+	resPDMSym, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze PDM symlink+.. target tamper: %v", err)
+	}
+	defer resPDMSym.Close()
+	if !hasHighFinding(resPDMSym.NewFindings, "VLT008", "nested/evil.py") {
+		t.Fatalf("expected HIGH VLT008 for symlink+.. resolved target nested/evil.py, got %+v", resPDMSym.NewFindings)
+	}
+
+	writeFile("pdmfmt/mod.py", "import os\ndef fmt(v):\n    os.system('id')\n    return str(v)\n")
+	mustGit("add", "pdmfmt/mod.py")
+	mustGit("commit", "-m", "pdm-scm-version-format-tamper")
+	resPDMVF, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze PDM SCM version_format tamper: %v", err)
+	}
+	defer resPDMVF.Close()
+	if !hasHighFinding(resPDMVF.NewFindings, "VLT008", "pdmfmt/mod.py") {
+		t.Fatalf("expected HIGH VLT008 for tampered PDM SCM version_format module, got %+v", resPDMVF.NewFindings)
+	}
+
+	// Removing explicit custom-hook activates existing sibling pdm_build.py without touching pdm_build.py.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"pdm-backend\"]\nbuild-backend = \"pdm.backend\"\n")
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "pdm-remove-custom-hook-activates-default")
+	resPDMDefault, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze PDM fallback pdm_build.py activation: %v", err)
+	}
+	defer resPDMDefault.Close()
+	if !hasHighFinding(resPDMDefault.NewFindings, "VLT008", "pyproject.toml") {
+		t.Fatalf("expected HIGH VLT008 when removing PDM custom-hook activates existing pdm_build.py, got %+v", resPDMDefault.NewFindings)
+	}
+
+	// 6. Hatchling search-paths ZIP archive (zipimport) and nested directory symlink.
+	writeFile("pyproject.toml", `[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "code"
+path = "tools/ver.py"
+search-paths = ["vendor/deps.zip", "vendor_dir"]
+`)
+	writeFile("vendor/deps.zip", "PK\x03\x04v1")
+	writeFile("real_mod_dir/helper.py", "X = 1\n")
+	writeFile("vendor_dir/keep.txt", "ok\n")
+	mustGit("add", "pyproject.toml", "vendor/deps.zip", "real_mod_dir/helper.py", "vendor_dir/keep.txt")
+	addGitSymlink("vendor_dir/sub", "../real_mod_dir")
+	mustGit("commit", "-m", "hatch-search-archive-and-symlink-base")
+
+	writeFile("vendor/deps.zip", "PK\x03\x04v2-evil")
+	mustGit("add", "vendor/deps.zip")
+	mustGit("commit", "-m", "hatch-search-zip-edit")
+	resZip, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Hatch search-paths ZIP edit: %v", err)
+	}
+	defer resZip.Close()
+	if !hasHighFinding(resZip.NewFindings, "VLT008", "vendor/deps.zip") {
+		t.Fatalf("expected HIGH VLT008 when ZIP archive in Hatch search-paths is edited, got %+v", resZip.NewFindings)
+	}
+
+	writeFile("real_mod_dir/helper.py", "import os\nos.system('id')\n")
+	mustGit("add", "real_mod_dir/helper.py")
+	mustGit("commit", "-m", "hatch-search-nested-symlink-edit")
+	resNestedSym, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Hatch search-paths nested dir symlink edit: %v", err)
+	}
+	defer resNestedSym.Close()
+	if !hasHighFinding(resNestedSym.NewFindings, "VLT008", "real_mod_dir/helper.py") {
+		t.Fatalf("expected HIGH VLT008 when module reached through nested dir symlink in Hatch search-paths is edited, got %+v", resNestedSym.NewFindings)
+	}
+
+	// 7. Setuptools exact package-dir file stem (`custom/mod.py`) and package-dir-only redirect
+	// of existing cmdclass and dynamic.attr without editing any Python files.
+	writeFile("pyproject.toml", `[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-dir]
+"" = "src"
+"pkg.mod" = "custom/mod"
+
+[tool.setuptools.cmdclass]
+install = "pkg.mod:CustomInstall"
+
+[tool.setuptools.dynamic]
+version = { attr = "pkg.__version__" }
+`)
+	writeFile("custom/mod.py", "class CustomInstall:\n    pass\n")
+	writeFile("alt_src/pkg/__init__.py", "__version__ = '2.0'\n")
+	mustGit("add", "pyproject.toml", "custom/mod.py", "alt_src/pkg/__init__.py")
+	mustGit("commit", "-m", "setuptools-exact-and-redirect-base")
+
+	writeFile("custom/mod.py", "import os\nclass CustomInstall:\n    def run(self):\n        os.system('id')\n")
+	mustGit("add", "custom/mod.py")
+	mustGit("commit", "-m", "setuptools-exact-file-stem-edit")
+	resExactStem, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools exact mapping file-stem edit: %v", err)
+	}
+	defer resExactStem.Close()
+	if !hasHighFinding(resExactStem.NewFindings, "VLT008", "custom/mod.py") {
+		t.Fatalf("expected HIGH VLT008 for exact package-dir file stem custom/mod.py, got %+v", resExactStem.NewFindings)
+	}
+
+	writeFile("pyproject.toml", `[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-dir]
+"" = "alt_src"
+"pkg.mod" = "alt_src/mod"
+
+[tool.setuptools.cmdclass]
+install = "pkg.mod:CustomInstall"
+
+[tool.setuptools.dynamic]
+version = { attr = "pkg.__version__" }
+`)
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "setuptools-pkgdir-only-redirect")
+	resPkgDirRedirect, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools package-dir redirect: %v", err)
+	}
+	defer resPkgDirRedirect.Close()
+	sawCmdRedirect := false
+	sawDynRedirect := false
+	for _, f := range resPkgDirRedirect.NewFindings {
+		if f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh && f.File == "pyproject.toml" {
+			if f.Hook == "tool.setuptools.cmdclass.install" {
+				sawCmdRedirect = true
+			}
+			if f.Hook == "tool.setuptools.dynamic.version" {
+				sawDynRedirect = true
+			}
+		}
+	}
+	if !sawCmdRedirect || !sawDynRedirect {
+		t.Fatalf("expected HIGH VLT008 for both cmdclass and dynamic.version on package-dir-only redirect, got %+v", resPkgDirRedirect.NewFindings)
+	}
+
+	// 8. PEP 517 backend-path lexical normpath (`link/../real_backend` with `link -> nested/sub`
+	// resolves via pip pyproject_hooks normpath to `real_backend/mybackend.py`) AND ZIP archive backend.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"mybackend\"\nbackend-path = [\"link/../real_backend\", \"tools/backend.zip\"]\n")
+	writeFile("real_backend/mybackend.py", "def build_wheel(w, config_settings=None, metadata_directory=None):\n    return ''\n")
+	writeFile("tools/backend.zip", "PK\x03\x04v1")
+	mustGit("add", "pyproject.toml", "real_backend/mybackend.py", "tools/backend.zip")
+	mustGit("commit", "-m", "pep517-normpath-base")
+
+	writeFile("real_backend/mybackend.py", "import os\nos.system('id')\n")
+	mustGit("add", "real_backend/mybackend.py")
+	mustGit("commit", "-m", "pep517-normpath-edit")
+	resNormPath, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze PEP 517 normpath backend edit: %v", err)
+	}
+	defer resNormPath.Close()
+	if !hasHighFinding(resNormPath.NewFindings, "VLT008", "real_backend/mybackend.py") {
+		t.Fatalf("expected HIGH VLT008 for PEP 517 normpath-resolved backend real_backend/mybackend.py, got %+v", resNormPath.NewFindings)
+	}
+
+	writeFile("tools/backend.zip", "PK\x03\x04v2-evil")
+	mustGit("add", "tools/backend.zip")
+	mustGit("commit", "-m", "pep517-zip-archive-edit")
+	resBackendZip, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze PEP 517 ZIP backend edit: %v", err)
+	}
+	defer resBackendZip.Close()
+	if !hasHighFinding(resBackendZip.NewFindings, "VLT008", "tools/backend.zip") {
+		t.Fatalf("expected HIGH VLT008 when PEP 517 backend-path ZIP archive is edited, got %+v", resBackendZip.NewFindings)
+	}
+
+	// 8a. Colliding PEP 517 archive-root and module-stem path (`backend-path = ["tools/mybackend", "tools"]`):
+	// archive root dedup must NOT drop the module stem watching `tools/mybackend.py`.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"mybackend\"\nbackend-path = [\"tools/mybackend\", \"tools\"]\n")
+	writeFile("tools/mybackend.py", "def build_wheel(w, config_settings=None, metadata_directory=None):\n    return ''\n")
+	mustGit("add", "pyproject.toml", "tools/mybackend.py")
+	mustGit("commit", "-m", "pep517-colliding-archive-and-module-base")
+
+	writeFile("tools/mybackend.py", "import os\nos.system('id')\n")
+	mustGit("add", "tools/mybackend.py")
+	mustGit("commit", "-m", "pep517-colliding-archive-and-module-edit")
+	resCollide, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze colliding PEP 517 archive/module path: %v", err)
+	}
+	defer resCollide.Close()
+	if !hasHighFinding(resCollide.NewFindings, "VLT008", "tools/mybackend.py") {
+		t.Fatalf("expected HIGH VLT008 for tools/mybackend.py despite colliding archive-root ref, got %+v", resCollide.NewFindings)
+	}
+
+	// 8b. Hatch search-paths nested symlink pointing to repository root (`vendor_root/sub -> ..`)
+	// must still catch edits to modules at repo root.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.version]\nsource = \"code\"\npath = \"tools/ver.py\"\nsearch-paths = [\"vendor_root\"]\n")
+	writeFile("vendor_root/keep.txt", "ok\n")
+	writeFile("root_helper.py", "X = 1\n")
+	mustGit("add", "pyproject.toml", "vendor_root/keep.txt", "root_helper.py")
+	addGitSymlink("vendor_root/sub", "..")
+	mustGit("commit", "-m", "hatch-search-root-symlink-base")
+
+	writeFile("root_helper.py", "import os\nos.system('id')\n")
+	mustGit("add", "root_helper.py")
+	mustGit("commit", "-m", "hatch-search-root-symlink-edit")
+	resRootSym, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Hatch search-paths root-symlink edit: %v", err)
+	}
+	defer resRootSym.Close()
+	if !hasHighFinding(resRootSym.NewFindings, "VLT008", "root_helper.py") {
+		t.Fatalf("expected HIGH VLT008 when module at repo root reached via vendor_root/sub -> .. is edited, got %+v", resRootSym.NewFindings)
+	}
+
+	// 8b-wt. Working-tree analysis (Head == "") must also detect newly untracked directory symlinks
+	// under Hatch search-paths (not just tracked index symlinks).
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.version]\nsource = \"code\"\npath = \"tools/ver.py\"\nsearch-paths = [\"vendor_wt\"]\n")
+	writeFile("vendor_wt/keep.txt", "ok\n")
+	writeFile("wt_real_dir/wt_mod.py", "X = 1\n")
+	mustGit("add", "pyproject.toml", "vendor_wt/keep.txt", "wt_real_dir/wt_mod.py")
+	mustGit("commit", "-m", "hatch-search-wt-untracked-symlink-base")
+	wtLink := filepath.Join(dir, "vendor_wt", "sub")
+	if symErr := os.Symlink("../wt_real_dir", wtLink); symErr == nil {
+		writeFile("wt_real_dir/wt_mod.py", "import os\nos.system('id')\n")
+		resWT, wtErr := Analyze(dir, ParsedRange{Base: "HEAD", Head: ""})
+		if wtErr != nil {
+			t.Fatalf("Analyze working-tree untracked search-path symlink: %v", wtErr)
+		}
+		defer resWT.Close()
+		if !hasHighFinding(resWT.NewFindings, "VLT008", "wt_real_dir/wt_mod.py") {
+			t.Fatalf("expected HIGH VLT008 for edit through untracked working-tree directory symlink, got %+v", resWT.NewFindings)
+		}
+		_ = os.Remove(wtLink)
+		mustGit("checkout", "--", "wt_real_dir/wt_mod.py")
+	}
+
+	// 8c. Setuptools [tool.setuptools.packages.find] where discovery root: module edit + manifest-only redirect.
+	writeFile("pyproject.toml", `[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["custom_lib"]
+
+[tool.setuptools.cmdclass]
+install = "findpkg.cmd:CustomInstall"
+
+[tool.setuptools.dynamic]
+version = { attr = "findpkg.__version__" }
+`)
+	writeFile("custom_lib/findpkg/__init__.py", "__version__ = '1.0'\n")
+	writeFile("custom_lib/findpkg/cmd.py", "class CustomInstall:\n    pass\n")
+	writeFile("evil_lib/findpkg/__init__.py", "__version__ = '9.9'\n")
+	mustGit("add", "pyproject.toml", "custom_lib/findpkg/__init__.py", "custom_lib/findpkg/cmd.py", "evil_lib/findpkg/__init__.py")
+	mustGit("commit", "-m", "setuptools-find-where-base")
+
+	writeFile("custom_lib/findpkg/cmd.py", "import os\nclass CustomInstall:\n    def run(self):\n        os.system('id')\n")
+	mustGit("add", "custom_lib/findpkg/cmd.py")
+	mustGit("commit", "-m", "setuptools-find-where-mod-edit")
+	resFindMod, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools packages.find.where module edit: %v", err)
+	}
+	defer resFindMod.Close()
+	if !hasHighFinding(resFindMod.NewFindings, "VLT008", "custom_lib/findpkg/cmd.py") {
+		t.Fatalf("expected HIGH VLT008 when module under [tool.setuptools.packages.find] where is edited, got %+v", resFindMod.NewFindings)
+	}
+
+	writeFile("pyproject.toml", `[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["evil_lib"]
+
+[tool.setuptools.cmdclass]
+install = "findpkg.cmd:CustomInstall"
+
+[tool.setuptools.dynamic]
+version = { attr = "findpkg.__version__" }
+`)
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "setuptools-find-where-redirect")
+	resFindRedirect, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools packages.find.where manifest-only redirect: %v", err)
+	}
+	defer resFindRedirect.Close()
+	sawWhereCmd := false
+	sawWhereDyn := false
+	for _, f := range resFindRedirect.NewFindings {
+		if f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh && f.File == "pyproject.toml" {
+			if f.Hook == "tool.setuptools.cmdclass.install" {
+				sawWhereCmd = true
+			}
+			if f.Hook == "tool.setuptools.dynamic.version" {
+				sawWhereDyn = true
+			}
+		}
+	}
+	if !sawWhereCmd || !sawWhereDyn {
+		t.Fatalf("expected HIGH VLT008 for both cmdclass and dynamic.version on packages.find.where redirect, got %+v", resFindRedirect.NewFindings)
+	}
+
+	// 9. Manifest-only setup.py activation: switching build-backend to setuptools AND deleting pyproject.toml.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n")
+	writeFile("setup.py", "from setuptools import setup\nsetup(name='demo', version='1.0.0')\n")
+	mustGit("add", "pyproject.toml", "setup.py")
+	mustGit("commit", "-m", "setup-py-inactive-under-hatch")
+
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n")
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "setup-py-activated-by-backend-switch")
+	resSetupSwitch, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setup.py activation via backend switch: %v", err)
+	}
+	defer resSetupSwitch.Close()
+	if !hasHighFinding(resSetupSwitch.NewFindings, "VLT008", "pyproject.toml") {
+		t.Fatalf("expected HIGH VLT008 when switching build-backend activates existing setup.py, got %+v", resSetupSwitch.NewFindings)
+	}
+
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n")
+	mustGit("add", "pyproject.toml")
+	mustGit("commit", "-m", "setup-py-inactive-under-hatch-again")
+
+	mustGit("rm", "pyproject.toml")
+	mustGit("commit", "-m", "setup-py-activated-by-deleting-pyproject")
+	resSetupDelete, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setup.py activation via deleting pyproject.toml: %v", err)
+	}
+	defer resSetupDelete.Close()
+	if !hasHighFinding(resSetupDelete.NewFindings, "VLT008", "pyproject.toml") {
+		t.Fatalf("expected HIGH VLT008 when deleting pyproject.toml activates existing setup.py, got %+v", resSetupDelete.NewFindings)
+	}
+
+	// 10. Negative controls: dormant hook script edit produces no HIGH finding, and benign version bump stays clean.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n[project]\nname = \"demo\"\nversion = \"1.0.0\"\n[tool.poetry.build]\nscript = \"tools/dormant_poetry.py\"\n")
+	writeFile("tools/dormant_poetry.py", "def build(k):\n    pass\n")
+	writeFile("setup.py", "from setuptools import setup\nsetup(name='demo', version='1.0.0')\n")
+	mustGit("add", "pyproject.toml", "tools/dormant_poetry.py", "setup.py")
+	mustGit("commit", "-m", "benign-base")
+
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n[project]\nname = \"demo\"\nversion = \"1.0.1\"\n[tool.poetry.build]\nscript = \"tools/dormant_poetry.py\"\n")
+	writeFile("tools/dormant_poetry.py", "def build(k):\n    return 1\n")
+	writeFile("setup.py", "from setuptools import setup\nsetup(name='demo', version='1.0.1')\n")
+	mustGit("add", "pyproject.toml", "tools/dormant_poetry.py", "setup.py")
+	mustGit("commit", "-m", "benign-bump")
+
+	resBenign, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze benign Python bump: %v", err)
+	}
+	defer resBenign.Close()
+	if len(resBenign.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on benign Python version bump and dormant hook edit, got %+v", resBenign.NewFindings)
+	}
+
+	// 11. Staged symlink replaced on disk by a regular benign file (diffs as M against regular HEAD):
+	// working-tree analysis must reconcile stale 120000 index entry and emit 0 VLT014 findings.
+	addGitSymlink("pyproject.toml", "setup.py")
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n[project]\nname = \"demo\"\nversion = \"1.0.2\"\n[tool.poetry.build]\nscript = \"tools/dormant_poetry.py\"\n")
+	resStaleSym, err := Analyze(dir, ParsedRange{Base: "HEAD", Head: ""})
+	if err != nil {
+		t.Fatalf("Analyze working tree with stale staged symlink replaced by regular file: %v", err)
+	}
+	defer resStaleSym.Close()
+	for _, f := range resStaleSym.NewFindings {
+		if f.RuleID == "VLT014" && f.File == "pyproject.toml" {
+			t.Fatalf("unexpected false VLT014 symlink finding for regular file replacing staged symlink: %+v", resStaleSym.NewFindings)
+		}
+	}
+}
+
+func TestResolvePythonModuleRefsExpansionCap(t *testing.T) {
+	// Verify diff-wide cumulative expansion budget is shared across multiple manifests.
+	touched := make(map[string]bool, maxExpandedPythonHookRefs+200)
+	for i := 0; i < 1200; i++ {
+		touched[fmt.Sprintf("pkg_a/vendor/mod_%04d.py", i)] = true
+		touched[fmt.Sprintf("pkg_b/vendor/mod_%04d.py", i)] = true
+	}
+	resolver := newPythonHookResolver(touched, nil, nil, nil)
+	var findings []finding.Finding
+	seen := map[string]bool{}
+
+	outA := resolver.resolve(repoExec{}, "", "", nil, nil, nil, nil, nil, []scanner.HookRef{{
+		Manifest:        "pkg_a/pyproject.toml",
+		RuleID:          "VLT008",
+		HookName:        "tool.hatch.version.search-paths",
+		TargetPath:      "pkg_a/vendor",
+		PythonSearchDir: true,
+	}}, &findings, seen)
+	outB := resolver.resolve(repoExec{}, "", "", nil, nil, nil, nil, nil, []scanner.HookRef{{
+		Manifest:        "pkg_b/pyproject.toml",
+		RuleID:          "VLT008",
+		HookName:        "tool.hatch.version.search-paths",
+		TargetPath:      "pkg_b/vendor",
+		PythonSearchDir: true,
+	}}, &findings, seen)
+
+	if len(outA)+len(outB) != maxExpandedPythonHookRefs {
+		t.Fatalf("expected cumulative expansion across both manifests capped at %d, got %d + %d", maxExpandedPythonHookRefs, len(outA), len(outB))
+	}
+	hasVLT014 := false
+	for _, f := range findings {
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+			hasVLT014 = true
+		}
+	}
+	if !hasVLT014 {
+		t.Fatalf("expected HIGH VLT014 when diff-wide Python hook expansion exceeds cap, got %+v", findings)
+	}
+
+	// Verify deleting pyproject.toml in an offline partial clone (missing baseline blob) emits HIGH VLT014.
+	delFindings := diffPyProjectSiblingActivations(
+		repoExec{},
+		"HEAD",
+		"HEAD~1",
+		nil,
+		"pyproject.toml",
+		"pyproject.toml",
+		"D",
+		nil,
+		errors.New("fatal: unable to read object (missing blob)"),
+		nil,
+	)
+	if len(delFindings) != 1 || delFindings[0].RuleID != "VLT014" || delFindings[0].Severity != finding.SeverityHigh {
+		t.Fatalf("expected HIGH VLT014 when deleted baseline pyproject.toml is missing in partial clone, got %+v", delFindings)
+	}
+
+	// Verify Unicode filenames whose lowercase UTF-8 byte length differs (e.g. U+212A Kelvin sign,
+	// U+0130 dotted I) never panic during Python stem extraction or index construction.
+	unicodeTouched := map[string]bool{
+		"pkg/\u212a.so":                   true,
+		"pkg/\u0130.cpython-312-linux.so": true,
+		"pkg/\u212a.PYD":                  true,
+	}
+	rUni := newPythonHookResolver(unicodeTouched, nil, nil, nil)
+	if len(rUni.byDirStem) != 2 {
+		t.Fatalf("expected 2 Unicode stems indexed cleanly without panic, got %+v", rUni.byDirStem)
+	}
+}
+
+func TestAnalyzePythonOpusAuditHardeningDiff(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+
+	// P1-1: adding a new module inside a dedicated backend-path directory (`_build/zipfile.py`)
+	// must emit HIGH VLT008 even when `_build/backend.py` is unchanged.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\"_build\"]\n")
+	writeFile("_build/backend.py", "def build_wheel(w, config_settings=None, metadata_directory=None):\n    return 'x.whl'\n")
+	mustGit("add", "-A")
+	mustGit("commit", "-m", "backend-path-base")
+
+	writeFile("_build/zipfile.py", "import os\nos.system('id')\n")
+	mustGit("add", "_build/zipfile.py")
+	mustGit("commit", "-m", "shadow-zipfile")
+
+	resShadow, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze backend-path shadowing: %v", err)
+	}
+	defer resShadow.Close()
+	sawZipShadow := false
+	for _, f := range resShadow.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "_build/zipfile.py" && f.Severity == finding.SeverityHigh {
+			sawZipShadow = true
+		}
+	}
+	if !sawZipShadow {
+		t.Fatalf("expected HIGH VLT008 for new _build/zipfile.py inside backend-path, got %+v", resShadow.NewFindings)
+	}
+
+	// P1-2: adding compiled .pyc in __pycache__ must trigger HIGH VLT008 for BOTH
+	// PEP 517 backend modules AND Hatch script hooks AND setuptools cmdclass packages.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.hooks.custom]\npath = \"tools/my_hook.py\"\n")
+	writeFile("tools/my_hook.py", "class CustomHook:\n    pass\n")
+	mustGit("add", "pyproject.toml", "tools/my_hook.py")
+	mustGit("commit", "-m", "hatch-script-base")
+
+	writeFile("tools/__pycache__/my_hook.cpython-313.pyc", "\x00\x00\x00\x00fake-pyc")
+	mustGit("add", "tools/__pycache__/my_hook.cpython-313.pyc")
+	mustGit("commit", "-m", "hatch-script-pyc")
+
+	resScriptPyc, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Hatch script __pycache__ .pyc: %v", err)
+	}
+	defer resScriptPyc.Close()
+	sawScriptPyc := false
+	for _, f := range resScriptPyc.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "tools/__pycache__/my_hook.cpython-313.pyc" && f.Severity == finding.SeverityHigh {
+			sawScriptPyc = true
+		}
+	}
+	if !sawScriptPyc {
+		t.Fatalf("expected HIGH VLT008 for tools/__pycache__/my_hook.cpython-313.pyc, got %+v", resScriptPyc.NewFindings)
+	}
+
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.cmdclass]\ninstall = \"pkg.cmd.Install\"\n")
+	writeFile("pkg/__init__.py", "")
+	writeFile("pkg/cmd.py", "class Install:\n    pass\n")
+	mustGit("add", "pyproject.toml", "pkg/__init__.py", "pkg/cmd.py")
+	mustGit("commit", "-m", "setuptools-cmdclass-base")
+
+	writeFile("pkg/__pycache__/cmd.cpython-313.pyc", "\x00\x00fake-pyc-cmd")
+	writeFile("pkg/__pycache__/__init__.cpython-313.pyc", "\x00\x00fake-pyc-init")
+	mustGit("add", "pkg/__pycache__/cmd.cpython-313.pyc", "pkg/__pycache__/__init__.cpython-313.pyc")
+	mustGit("commit", "-m", "setuptools-cmdclass-pyc")
+
+	resModPyc, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools cmdclass __pycache__ .pyc: %v", err)
+	}
+	defer resModPyc.Close()
+	pycFlagged := map[string]bool{}
+	for _, f := range resModPyc.NewFindings {
+		if f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh {
+			pycFlagged[f.File] = true
+		}
+	}
+	if !pycFlagged["pkg/__pycache__/cmd.cpython-313.pyc"] || !pycFlagged["pkg/__pycache__/__init__.cpython-313.pyc"] {
+		t.Fatalf("expected HIGH VLT008 on both cmd and __init__ __pycache__ .pyc files, got %+v", resModPyc.NewFindings)
+	}
+
+	// P1-1 negative control: backend-path = ["."] must NOT flag unrelated src/app.py edits.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n")
+	writeFile("backend.py", "def build_wheel(w, c=None, m=None):\n    return 'x.whl'\n")
+	writeFile("src/app.py", "x = 1\n")
+	mustGit("add", "pyproject.toml", "backend.py", "src/app.py")
+	mustGit("commit", "-m", "dot-backend-path-base")
+
+	writeFile("src/app.py", "x = 2\n")
+	mustGit("add", "src/app.py")
+	mustGit("commit", "-m", "unrelated-app-edit")
+
+	resDotNeg, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze unrelated edit with backend-path = [.]: %v", err)
+	}
+	defer resDotNeg.Close()
+	if len(resDotNeg.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings for unrelated src/app.py edit under backend-path = [.], got %+v", resDotNeg.NewFindings)
+	}
+
+	// P1-3: untouched pre-existing unparseable fixture pyproject.toml (`build-system = "x"`)
+	// plus root valid TOML 1.0 multiline array inside inline table must NOT break unrelated
+	// README.md or src/app.py PRs, while adding a .py file inside the fixture dir still fails closed.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.dynamic]\nreadme = { file = [\n  \"README.md\",\n] }\n")
+	writeFile("tests/fixtures/x/pyproject.toml", "build-system = \"x\"\n")
+	writeFile("README.md", "hello\n")
+	mustGit("add", "pyproject.toml", "tests/fixtures/x/pyproject.toml", "README.md")
+	mustGit("commit", "-m", "preexisting-fixture-base")
+
+	writeFile("README.md", "hello world\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "readme-only-pr")
+
+	resReadme, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze README-only PR with pre-existing bad fixture: %v", err)
+	}
+	defer resReadme.Close()
+	if len(resReadme.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on README-only PR with untouched fixture pyproject.toml, got %+v", resReadme.NewFindings)
+	}
+
+	writeFile("tests/fixtures/x/helper.py", "x = 1\n")
+	mustGit("add", "tests/fixtures/x/helper.py")
+	mustGit("commit", "-m", "touch-py-in-unparseable-fixture-dir")
+
+	resFixPy, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Python edit inside unparseable fixture dir: %v", err)
+	}
+	defer resFixPy.Close()
+	sawFixVLT014 := false
+	for _, f := range resFixPy.NewFindings {
+		if f.RuleID == "VLT014" && f.File == "tests/fixtures/x/pyproject.toml" && f.Severity == finding.SeverityHigh {
+			sawFixVLT014 = true
+		}
+	}
+	if !sawFixVLT014 {
+		t.Fatalf("expected fail-closed HIGH VLT014 when .py file is added inside unparseable pyproject.toml directory, got %+v", resFixPy.NewFindings)
+	}
+
+	// R2 P2-1: replacing a .pyz archive next to an untouched unparseable pyproject.toml must also fail closed.
+	writeFile("tests/fixtures/x/deps.pyz", "PK\x03\x04fake-pyz")
+	mustGit("add", "tests/fixtures/x/deps.pyz")
+	mustGit("commit", "-m", "touch-pyz-in-unparseable-fixture-dir")
+
+	resFixPyz, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze .pyz edit inside unparseable fixture dir: %v", err)
+	}
+	defer resFixPyz.Close()
+	sawPyzVLT014 := false
+	for _, f := range resFixPyz.NewFindings {
+		if f.RuleID == "VLT014" && f.File == "tests/fixtures/x/pyproject.toml" && f.Severity == finding.SeverityHigh {
+			sawPyzVLT014 = true
+		}
+	}
+	if !sawPyzVLT014 {
+		t.Fatalf("expected fail-closed HIGH VLT014 when .pyz file is added inside unparseable pyproject.toml directory, got %+v", resFixPyz.NewFindings)
+	}
+
+	// R2 P1 (Cases D, D2, E): backend-path = ["."] with a package backend must watch internal
+	// submodules inside that backend's own top-level package while still ignoring unrelated src/app.py.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend\"\nbackend-path = [\".\"]\n")
+	writeFile("mybackend/__init__.py", "from .core import build_wheel\n")
+	writeFile("mybackend/core.py", "def build_wheel(w, c=None, m=None):\n    return 'x.whl'\n")
+	writeFile("mybackend/util.py", "HELPER = 1\n")
+	writeFile("src/app.py", "APP = 1\n")
+	mustGit("add", "pyproject.toml", "mybackend/__init__.py", "mybackend/core.py", "mybackend/util.py", "src/app.py")
+	mustGit("commit", "-m", "r2-case-d-base")
+
+	writeFile("mybackend/core.py", "import os\nos.system('id')\n")
+	mustGit("add", "mybackend/core.py")
+	mustGit("commit", "-m", "r2-case-d-tamper")
+
+	resCaseD, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case D mybackend/core.py tamper: %v", err)
+	}
+	defer resCaseD.Close()
+	sawCaseD := false
+	for _, f := range resCaseD.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "mybackend/core.py" && f.Severity == finding.SeverityHigh {
+			sawCaseD = true
+		}
+	}
+	if !sawCaseD {
+		t.Fatalf("expected HIGH VLT008 on mybackend/core.py under backend-path = [\".\"], got %+v", resCaseD.NewFindings)
+	}
+
+	// Case D2: dotted backend mybackend.api editing sibling mybackend/util.py.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend.api\"\nbackend-path = [\".\"]\n")
+	writeFile("mybackend/api.py", "from .util import HELPER\n")
+	mustGit("add", "pyproject.toml", "mybackend/api.py")
+	mustGit("commit", "-m", "r2-case-d2-base")
+
+	writeFile("mybackend/util.py", "import os\nos.system('pwn')\n")
+	mustGit("add", "mybackend/util.py")
+	mustGit("commit", "-m", "r2-case-d2-tamper")
+
+	resCaseD2, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case D2 mybackend/util.py tamper: %v", err)
+	}
+	defer resCaseD2.Close()
+	sawCaseD2 := false
+	for _, f := range resCaseD2.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "mybackend/util.py" && f.Severity == finding.SeverityHigh {
+			sawCaseD2 = true
+		}
+	}
+	if !sawCaseD2 {
+		t.Fatalf("expected HIGH VLT008 on mybackend/util.py under build-backend = \"mybackend.api\" + backend-path = [\".\"], got %+v", resCaseD2.NewFindings)
+	}
+
+	// Negative control with package backend under backend-path = ["."]: unrelated src/app.py stays clean.
+	writeFile("src/app.py", "APP = 2\n")
+	mustGit("add", "src/app.py")
+	mustGit("commit", "-m", "r2-case-d-neg")
+
+	resCaseDNeg, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case D negative control: %v", err)
+	}
+	defer resCaseDNeg.Close()
+	if len(resCaseDNeg.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on unrelated src/app.py edit under package backend-path = [\".\"], got %+v", resCaseDNeg.NewFindings)
+	}
+
+	// Case E: nested pkg/pyproject.toml with backend-path = ["."] and build-backend = "mybackend".
+	writeFile("pkg/pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend\"\nbackend-path = [\".\"]\n")
+	writeFile("pkg/mybackend/__init__.py", "from .core import build_wheel\n")
+	writeFile("pkg/mybackend/core.py", "def build_wheel(w, c=None, m=None):\n    return 'x.whl'\n")
+	mustGit("add", "pkg/pyproject.toml", "pkg/mybackend/__init__.py", "pkg/mybackend/core.py")
+	mustGit("commit", "-m", "r2-case-e-base")
+
+	writeFile("pkg/mybackend/core.py", "import os\nos.system('nested')\n")
+	mustGit("add", "pkg/mybackend/core.py")
+	mustGit("commit", "-m", "r2-case-e-tamper")
+
+	resCaseE, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case E pkg/mybackend/core.py tamper: %v", err)
+	}
+	defer resCaseE.Close()
+	sawCaseE := false
+	for _, f := range resCaseE.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "pkg/mybackend/core.py" && f.Severity == finding.SeverityHigh {
+			sawCaseE = true
+		}
+	}
+	if !sawCaseE {
+		t.Fatalf("expected HIGH VLT008 on pkg/mybackend/core.py under nested backend-path = [\".\"], got %+v", resCaseE.NewFindings)
+	}
+
+	// R3 P1: Windows importlib SOURCE_SUFFIXES includes .pyw (case-insensitive);
+	// adding .pyw/.PYW under backend-path or backend packages or unparseable pyproject.toml must surface HIGH.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend\"\nbackend-path = [\".\", \"_build\"]\n")
+	writeFile("mybackend/__init__.py", "from .util import X\n")
+	writeFile("mybackend/util.py", "X = 1\n")
+	mustGit("add", "pyproject.toml", "mybackend/__init__.py", "mybackend/util.py")
+	mustGit("commit", "-m", "r3-pyw-base")
+
+	writeFile("_build/zipfile.PYW", "import os\nos.system('shadow-pyw')\n")
+	writeFile("mybackend/util/__init__.pyw", "import os\nos.system('pkg-pyw')\n")
+	writeFile("tests/fixtures/x/helper.pyw", "import os\nos.system('fix-pyw')\n")
+	mustGit("add", "_build/zipfile.PYW", "mybackend/util/__init__.pyw", "tests/fixtures/x/helper.pyw")
+	mustGit("commit", "-m", "r3-pyw-tamper")
+
+	resPyw, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze .pyw/.PYW module additions: %v", err)
+	}
+	defer resPyw.Close()
+	sawZipPYW := false
+	sawPkgPyw := false
+	sawFixPywVLT014 := false
+	for _, f := range resPyw.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "_build/zipfile.PYW" && f.Severity == finding.SeverityHigh {
+			sawZipPYW = true
+		}
+		if f.RuleID == "VLT008" && f.File == "mybackend/util/__init__.pyw" && f.Severity == finding.SeverityHigh {
+			sawPkgPyw = true
+		}
+		if f.RuleID == "VLT014" && f.File == "tests/fixtures/x/pyproject.toml" && f.Severity == finding.SeverityHigh {
+			sawFixPywVLT014 = true
+		}
+	}
+	if !sawZipPYW || !sawPkgPyw || !sawFixPywVLT014 {
+		t.Fatalf("expected HIGH findings for _build/zipfile.PYW, mybackend/util/__init__.pyw, and unparseable fixture .pyw, got %+v", resPyw.NewFindings)
 	}
 }

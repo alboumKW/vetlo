@@ -108,3 +108,13 @@ func TestOpenSubdirNoFollowWrapsENOTDIRAndOpenFileRejectsDir(t *testing.T) {
 		t.Fatalf("expected OpenFileReadOnly on directory to fail")
 	}
 }
+
+func TestNilDirSafeMethods(t *testing.T) {
+	var d *Dir
+	if d.IsSymlink("pkg_a") {
+		t.Fatalf("expected nil Dir.IsSymlink to return false")
+	}
+	if _, err := d.Readlink("pkg_a"); err == nil {
+		t.Fatalf("expected nil Dir.Readlink to return error")
+	}
+}

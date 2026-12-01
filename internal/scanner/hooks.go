@@ -39,6 +39,10 @@ type HookRef struct {
 	NodeSpec                    string // raw Node module specifier relative to NodeBaseDir
 	NodeFallback                bool
 	NodeDirManifest             bool
+	PythonModule                bool // TargetPath is a Python module stem (matching .py/.pyw/.pyc/.so/.pyd, ABI-tagged .<abi>.(so|pyd), and /__init__.*)
+	PythonPackageOnly           bool // TargetPath is a Python parent package dir (matching /__init__.(py|pyw|pyc|so|pyd) and /__init__.<abi>.(so|pyd))
+	PythonSearchDir             bool // TargetPath is a Python sys.path search dir (matching any .py/.pyw/.pyc/.so/.pyd module under it)
+	PythonArchiveRoot           bool // TargetPath is a Python sys.path root (e.g. PEP 517 backend-path) that may be a ZIP/wheel/egg archive or subpath inside one
 	DevcontainerContainerPath   string
 	DevcontainerBaseDir         string
 	DevcontainerWorkspaceTarget string
@@ -61,6 +65,10 @@ type extractedTarget struct {
 	nodeSpec                    string
 	nodeFallback                bool
 	nodeDirManifest             bool
+	pythonModule                bool
+	pythonPackageOnly           bool
+	pythonSearchDir             bool
+	pythonArchiveRoot           bool
 	devcontainerContainerPath   string
 	devcontainerBaseDir         string
 	devcontainerWorkspaceTarget string
@@ -293,6 +301,7 @@ func IsHookManifest(relPath string) bool {
 		isYarnRCYMLPath(base) ||
 		isYarnRCV1Path(base) ||
 		isYarnEnvFilePath(base) ||
+		isPyProjectTOMLPath(base) ||
 		isPNPMWorkspacePath(base) ||
 		isCargoConfigPath(lower)
 }
@@ -350,6 +359,10 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				NodeSpec:                    target.nodeSpec,
 				NodeFallback:                target.nodeFallback,
 				NodeDirManifest:             target.nodeDirManifest,
+				PythonModule:                target.pythonModule,
+				PythonPackageOnly:           target.pythonPackageOnly,
+				PythonSearchDir:             target.pythonSearchDir,
+				PythonArchiveRoot:           target.pythonArchiveRoot,
 				DevcontainerContainerPath:   target.devcontainerContainerPath,
 				DevcontainerBaseDir:         target.devcontainerBaseDir,
 				DevcontainerWorkspaceTarget: target.devcontainerWorkspaceTarget,
@@ -601,6 +614,34 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 		}
 		if yarnErr != nil {
 			return nil, yarnErr
+		}
+
+	case isPyProjectTOMLPath(base):
+		baseDir := path.Dir(norm)
+		sink := &vsCodeHookSink{
+			norm: norm,
+			opts: opts,
+			addDirectTarget: func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
+			},
+			addPythonTarget: func(ruleID, trigger, hookName, targetPath string, isModule, isPackageOnly, isSearchDir, isArchiveRoot, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{
+					path:              targetPath,
+					pythonModule:      isModule,
+					pythonPackageOnly: isPackageOnly,
+					pythonSearchDir:   isSearchDir,
+					pythonArchiveRoot: isArchiveRoot,
+				}}, nil, caseInsensitive)
+			},
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
+				}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
+		}
+		if pyErr := extractPyProjectHookRefs(sink, data, baseDir); pyErr != nil {
+			return nil, pyErr
 		}
 
 	case base == "package.json":
@@ -2490,6 +2531,27 @@ func dedupHookRefs(in []HookRef) []HookRef {
 				k += "\x00bd:" + r.NodeBaseDir
 			}
 		}
+		// Preserve Python reference kinds (module stem vs package-only vs search-dir vs archive root)
+		// and POSIX vs Windows sensitivity so an archive root never suppresses a module stem at the same path.
+		if r.PythonModule || r.PythonPackageOnly || r.PythonSearchDir || r.PythonArchiveRoot {
+			if r.PythonModule {
+				k += "\x00pymod"
+			}
+			if r.PythonPackageOnly {
+				k += "\x00pypkg"
+			}
+			if r.PythonSearchDir {
+				k += "\x00pysearch"
+			}
+			if r.PythonArchiveRoot {
+				k += "\x00pyarch"
+			}
+			if r.CaseInsensitive {
+				k += "\x00win"
+			} else {
+				k += "\x00posix"
+			}
+		}
 		if prevIdx, exists := idxByKey[k]; exists {
 			if r.CaseInsensitive {
 				out[prevIdx].CaseInsensitive = true
@@ -4274,6 +4336,10 @@ func ResolveDelegatedPackageScript(ref HookRef, pkgPath string, pkgData []byte, 
 				NodeSpec:                    target.nodeSpec,
 				NodeFallback:                target.nodeFallback,
 				NodeDirManifest:             target.nodeDirManifest,
+				PythonModule:                target.pythonModule,
+				PythonPackageOnly:           target.pythonPackageOnly,
+				PythonSearchDir:             target.pythonSearchDir,
+				PythonArchiveRoot:           target.pythonArchiveRoot,
 				DevcontainerContainerPath:   target.devcontainerContainerPath,
 				DevcontainerBaseDir:         target.devcontainerBaseDir,
 				DevcontainerWorkspaceTarget: target.devcontainerWorkspaceTarget,

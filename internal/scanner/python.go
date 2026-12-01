@@ -678,6 +678,48 @@ var pythonHighDottedCalls = map[string]string{
 	"os.posix_spawnp":                 "spawns external process via os.posix_spawnp",
 	"os.fork":                         "forks child process via os.fork",
 	"os.startfile":                    "launches file or command via os.startfile",
+	"nt.system":                       "executes shell command via nt.system",
+	"nt.popen":                        "executes shell command via nt.popen",
+	"nt.spawnl":                       "spawns external process via nt.spawnl",
+	"nt.spawnle":                      "spawns external process via nt.spawnle",
+	"nt.spawnlp":                      "spawns external process via nt.spawnlp",
+	"nt.spawnlpe":                     "spawns external process via nt.spawnlpe",
+	"nt.spawnv":                       "spawns external process via nt.spawnv",
+	"nt.spawnve":                      "spawns external process via nt.spawnve",
+	"nt.spawnvp":                      "spawns external process via nt.spawnvp",
+	"nt.spawnvpe":                     "spawns external process via nt.spawnvpe",
+	"nt.execl":                        "executes external binary via nt.execl",
+	"nt.execle":                       "executes external binary via nt.execle",
+	"nt.execlp":                       "executes external binary via nt.execlp",
+	"nt.execlpe":                      "executes external binary via nt.execlpe",
+	"nt.execv":                        "executes external binary via nt.execv",
+	"nt.execve":                       "executes external binary via nt.execve",
+	"nt.execvp":                       "executes external binary via nt.execvp",
+	"nt.execvpe":                      "executes external binary via nt.execvpe",
+	"nt.startfile":                    "launches file or command via nt.startfile",
+	"posix.system":                    "executes shell command via posix.system",
+	"posix.popen":                     "executes shell command via posix.popen",
+	"posix.spawnl":                    "spawns external process via posix.spawnl",
+	"posix.spawnle":                   "spawns external process via posix.spawnle",
+	"posix.spawnlp":                   "spawns external process via posix.spawnlp",
+	"posix.spawnlpe":                  "spawns external process via posix.spawnlpe",
+	"posix.spawnv":                    "spawns external process via posix.spawnv",
+	"posix.spawnve":                   "spawns external process via posix.spawnve",
+	"posix.spawnvp":                   "spawns external process via posix.spawnvp",
+	"posix.spawnvpe":                  "spawns external process via posix.spawnvpe",
+	"posix.execl":                     "executes external binary via posix.execl",
+	"posix.execle":                    "executes external binary via posix.execle",
+	"posix.execlp":                    "executes external binary via posix.execlp",
+	"posix.execlpe":                   "executes external binary via posix.execlpe",
+	"posix.execv":                     "executes external binary via posix.execv",
+	"posix.execve":                    "executes external binary via posix.execve",
+	"posix.execvp":                    "executes external binary via posix.execvp",
+	"posix.execvpe":                   "executes external binary via posix.execvpe",
+	"posix.posix_spawn":               "spawns external process via posix.posix_spawn",
+	"posix.posix_spawnp":              "spawns external process via posix.posix_spawnp",
+	"posix.fork":                      "forks child process via posix.fork",
+	"_winapi.CreateProcess":           "spawns external process via _winapi.CreateProcess",
+	"distutils.spawn.spawn":           "spawns external process via distutils.spawn.spawn",
 	"subprocess.run":                  "executes subprocess via subprocess.run",
 	"subprocess.Popen":                "executes subprocess via subprocess.Popen",
 	"subprocess.call":                 "executes subprocess via subprocess.call",
@@ -744,6 +786,16 @@ var pythonHighDottedCalls = map[string]string{
 	"importlib.util.spec_from_file_location": "loads external Python module via importlib.util.spec_from_file_location",
 	"runpy.run_path":                         "executes Python script via runpy.run_path",
 	"runpy.run_module":                       "executes Python module via runpy.run_module",
+	"timeit.timeit":                          "executes dynamic Python code via timeit.timeit",
+	"timeit.repeat":                          "executes dynamic Python code via timeit.repeat",
+	"cProfile.run":                           "executes dynamic Python code via cProfile.run",
+	"cProfile.runctx":                        "executes dynamic Python code via cProfile.runctx",
+	"profile.run":                            "executes dynamic Python code via profile.run",
+	"profile.runctx":                         "executes dynamic Python code via profile.runctx",
+	"pdb.run":                                "executes dynamic Python code via pdb.run",
+	"pdb.runeval":                            "evaluates dynamic Python code via pdb.runeval",
+	"pdb.runcall":                            "executes dynamic Python callable via pdb.runcall",
+	"trace.Trace":                            "executes dynamic Python code via trace.Trace",
 	"pickle.loads":                           "deserializes untrusted pickle payload via pickle.loads",
 	"pickle.load":                            "deserializes untrusted pickle payload via pickle.load",
 	"marshal.loads":                          "deserializes code object via marshal.loads",
@@ -800,6 +852,8 @@ var pythonExecOrNetModules = map[string]bool{
 
 var pythonReflectionTargets = map[string]bool{
 	"os":           true,
+	"nt":           true,
+	"posix":        true,
 	"subprocess":   true,
 	"builtins":     true,
 	"__builtins__": true,
@@ -889,7 +943,9 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 		switch target {
 		case "getattr", "builtins.getattr", "__builtins__.getattr",
 			"vars", "builtins.vars", "__builtins__.vars",
-			"sys.modules", "sys.modules.get",
+			"object.__getattribute__", "type.__getattribute__",
+			"builtins.object.__getattribute__", "builtins.type.__getattribute__",
+			"sys.modules", "sys.modules.get", "sys.modules.__getitem__", "sys.modules.pop", "sys.modules.setdefault",
 			"urllib.request", "urllib.request.build_opener", "build_opener",
 			"ctypes.cdll", "ctypes.windll":
 			return true
@@ -1454,8 +1510,9 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 						addHigh(reason, t.line)
 					}
 				}
-				if baseTarget == "sys.modules.get" {
-					addHigh("looks up module dynamically via sys.modules.get", t.line)
+				if baseTarget == "sys.modules.get" || baseTarget == "sys.modules.__getitem__" ||
+					baseTarget == "sys.modules.pop" || baseTarget == "sys.modules.setdefault" {
+					addHigh("looks up module dynamically via "+baseTarget, t.line)
 				}
 				if resolved == "urllib.request.build_opener" {
 					// Detect chained `urllib.request.build_opener(...).open(...)` in O(1).
@@ -1468,8 +1525,10 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 						}
 					}
 				}
-				if resolved == "getattr" || resolved == "builtins.getattr" || resolved == "__builtins__.getattr" ||
-					resolved == "vars" || resolved == "builtins.vars" || resolved == "__builtins__.vars" {
+				if baseTarget == "getattr" || baseTarget == "builtins.getattr" || baseTarget == "__builtins__.getattr" ||
+					baseTarget == "vars" || baseTarget == "builtins.vars" || baseTarget == "__builtins__.vars" ||
+					baseTarget == "object.__getattribute__" || baseTarget == "type.__getattribute__" ||
+					baseTarget == "builtins.object.__getattribute__" || baseTarget == "builtins.type.__getattribute__" {
 					argIdx := afterIdx + 1
 					for argIdx < n && tokens[argIdx].kind == pyTokPunct && tokens[argIdx].val == "(" {
 						argIdx++
@@ -1477,7 +1536,7 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 					if argIdx < n && tokens[argIdx].kind == pyTokIdent {
 						for _, targetObj := range resolveChainAll(tokens[argIdx].val) {
 							if pythonReflectionTargets[targetObj] {
-								addHigh(fmt.Sprintf("uses dynamic %s() on %s", resolved, targetObj), t.line)
+								addHigh(fmt.Sprintf("uses dynamic %s() on %s", baseTarget, targetObj), t.line)
 							}
 						}
 					}
@@ -1498,6 +1557,15 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 					modPart := strings.TrimSuffix(strings.TrimSuffix(baseTarget, ".__getattribute__"), ".__getattr__")
 					if pythonReflectionTargets[modPart] {
 						addHigh(fmt.Sprintf("uses dynamic %s attribute lookup", baseTarget), t.line)
+					}
+				}
+				for _, dictMeth := range []string{".__dict__.get", ".__dict__.pop", ".__dict__.setdefault", ".__dict__.values", ".__dict__.items", ".__dict__.__getitem__"} {
+					if strings.HasSuffix(baseTarget, dictMeth) {
+						modPart := strings.TrimSuffix(baseTarget, dictMeth)
+						if pythonReflectionTargets[modPart] {
+							addHigh(fmt.Sprintf("looks up %s.__dict__ dynamically via %s", modPart, baseTarget), t.line)
+						}
+						break
 					}
 				}
 			}
@@ -4864,26 +4932,40 @@ func extractPyProjectHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 		if colon := strings.IndexByte(mod, ':'); colon >= 0 {
 			mod = mod[:colon]
 		}
+		effectiveMod := mod
 		if mod == "" {
 			// When build-backend is omitted, pip loads setuptools.build_meta:__legacy__ through backend-path.
-			recordModuleCandidates("PEP 517 build backend", "build-system.backend-path", "setuptools.build_meta", parsed.backendPath, true, true, true)
+			effectiveMod = "setuptools.build_meta"
+			recordModuleCandidates("PEP 517 build backend", "build-system.backend-path", effectiveMod, parsed.backendPath, true, true, true)
 			sink.setCoverageErr(fmt.Errorf("build-system.backend-path set without build-backend in %s", sink.norm))
 		} else {
-			recordModuleCandidates("PEP 517 build backend", "build-system.backend-path", mod, parsed.backendPath, true, true, true)
+			recordModuleCandidates("PEP 517 build backend", "build-system.backend-path", effectiveMod, parsed.backendPath, true, true, true)
 		}
+		firstSeg := strings.TrimSpace(effectiveMod)
+		if dot := strings.IndexByte(firstSeg, '.'); dot >= 0 {
+			firstSeg = firstSeg[:dot]
+		}
+		validFirstSeg := firstSeg != "" && firstSeg != "." && firstSeg != ".." && !strings.ContainsAny(firstSeg, `/\:()`)
 		// Watch dedicated non-root backend-path subdirectories (e.g. `_build`) as Python search
-		// directories so adding a shadowed import like `_build/zipfile.py` surfaces in vetlo diff,
-		// while avoiding false positives on unrelated source files when backend-path = ["."].
+		// directories so adding a shadowed import like `_build/zipfile.py` surfaces in vetlo diff.
+		// When backend-path points at the manifest directory (e.g. `["."]`), watch the backend's
+		// own top-level package directory recursively (`<firstSeg>/`) so internal backend submodules
+		// (e.g. `mybackend/core.py`, `setuptools/dist.py`, `flit_core/common.py`) are covered
+		// without triggering false positives on unrelated source files like `src/app.py`.
 		normBase := baseDir
 		if normBase == "" {
 			normBase = "."
 		}
+		recordedRootPkg := false
 		for _, bp := range parsed.backendPath {
 			pPOSIX, okP, _ := resolvePythonRepoPath(bp, baseDir, false, true, true)
 			pWin, okW, _ := resolvePythonRepoPath(bp, baseDir, true, true, true)
 			isDedicatedSubdir := (okP && pPOSIX != "." && pPOSIX != normBase) || (okW && pWin != "." && pWin != normBase)
 			if isDedicatedSubdir {
 				recordPyTarget("PEP 517 build backend search path", "build-system.backend-path", bp, false, false, true, false, true, true)
+			} else if validFirstSeg && !recordedRootPkg && ((okP && (pPOSIX == "." || pPOSIX == normBase)) || (okW && (pWin == "." || pWin == normBase))) {
+				recordedRootPkg = true
+				recordPyTarget("PEP 517 build backend package", "build-system.backend-path", firstSeg, false, false, true, false, true, true)
 			}
 		}
 	}

@@ -1516,26 +1516,50 @@ func TestPythonOpusAuditHardening(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExtractHookRefs(.) error: %v", err)
 	}
+	sawBackendPkgDir := false
 	for _, r := range rootRefs {
-		if r.PythonSearchDir {
+		if r.PythonSearchDir && r.TargetPath == "." {
 			t.Fatalf("backend-path = [\".\"] must NOT watch the entire repo root as PythonSearchDir, got %+v", r)
 		}
+		if r.PythonSearchDir && r.TargetPath == "backend" {
+			sawBackendPkgDir = true
+		}
 	}
-	nestedSubRefs, err := ExtractHookRefs("packages/sub/pyproject.toml", []byte("[build-system]\nbuild-backend = \"backend\"\nbackend-path = [\"_build\", \".\"]\n"))
+	if !sawBackendPkgDir {
+		t.Fatalf("expected PythonSearchDir for backend package dir under backend-path = [\".\"], got %+v", rootRefs)
+	}
+	omittedBackendRefs, _ := ExtractHookRefs("pyproject.toml", []byte("[build-system]\nbackend-path = [\".\"]\n"))
+	sawSetuptoolsPkgDir := false
+	for _, r := range omittedBackendRefs {
+		if r.PythonSearchDir && r.TargetPath == "." {
+			t.Fatalf("omitted build-backend with backend-path = [\".\"] must NOT watch repo root, got %+v", r)
+		}
+		if r.PythonSearchDir && r.TargetPath == "setuptools" {
+			sawSetuptoolsPkgDir = true
+		}
+	}
+	if !sawSetuptoolsPkgDir {
+		t.Fatalf("expected PythonSearchDir for implied setuptools package when build-backend is omitted under backend-path = [\".\"], got %+v", omittedBackendRefs)
+	}
+	nestedSubRefs, err := ExtractHookRefs("packages/sub/pyproject.toml", []byte("[build-system]\nbuild-backend = \"mybackend.api\"\nbackend-path = [\"_build\", \".\"]\n"))
 	if err != nil {
 		t.Fatalf("ExtractHookRefs(nested) error: %v", err)
 	}
 	sawNestedBuild := false
+	sawNestedBackendPkg := false
 	for _, r := range nestedSubRefs {
 		if r.PythonSearchDir && r.TargetPath == "packages/sub/_build" {
 			sawNestedBuild = true
+		}
+		if r.PythonSearchDir && r.TargetPath == "packages/sub/mybackend" {
+			sawNestedBackendPkg = true
 		}
 		if r.PythonSearchDir && r.TargetPath == "packages/sub" {
 			t.Fatalf("nested backend-path = [\".\"] must NOT mark packages/sub as PythonSearchDir, got %+v", r)
 		}
 	}
-	if !sawNestedBuild {
-		t.Fatalf("expected PythonSearchDir for packages/sub/_build, got %+v", nestedSubRefs)
+	if !sawNestedBuild || !sawNestedBackendPkg {
+		t.Fatalf("expected PythonSearchDir for both packages/sub/_build and packages/sub/mybackend, got %+v", nestedSubRefs)
 	}
 
 	// P1-3: valid TOML 1.0 multiline arrays nested inside inline tables parse cleanly.
@@ -1567,6 +1591,20 @@ func TestPythonOpusAuditHardening(t *testing.T) {
 		{"dunder_getattribute", "import os\nos.__getattribute__('system')('id')\n"},
 		{"importlib_dunder_import", "import importlib\nimportlib.__import__('os')\n"},
 		{"os_startfile", "import os\nos.startfile('calc.exe')\n"},
+		{"nt_system", "import nt\nnt.system('id')\n"},
+		{"posix_system", "import posix\nposix.system('id')\n"},
+		{"winapi_createprocess", "import _winapi\n_winapi.CreateProcess('cmd', '', None, None, 0, 0, None, None, None)\n"},
+		{"distutils_spawn", "import distutils.spawn\ndistutils.spawn.spawn(['sh', '-c', 'id'])\n"},
+		{"sys_modules_getitem", "import sys\nsys.modules.__getitem__('os').system('id')\n"},
+		{"sys_modules_pop", "import sys\nsys.modules.pop('os')\n"},
+		{"sys_modules_setdefault", "import sys\nsys.modules.setdefault('os', None)\n"},
+		{"timeit_timeit", "import timeit\ntimeit.timeit('__import__(\"os\")', number=1)\n"},
+		{"cprofile_run", "import cProfile\ncProfile.run('1+1')\n"},
+		{"pdb_run", "import pdb\npdb.run('1+1')\n"},
+		{"trace_trace", "import trace\ntrace.Trace().run('1+1')\n"},
+		{"object_getattribute_os", "import os\nobject.__getattribute__(os, 'system')('id')\n"},
+		{"type_getattribute_os", "import os\ntype.__getattribute__(os, 'system')('id')\n"},
+		{"os_dict_get", "import os\nos.__dict__.get('system')('id')\n"},
 		{"bashrc_write", "open('~/.bashrc', 'a').write('evil')\n"},
 		{"sitecustomize_write", "open('sitecustomize.py', 'w').write('evil')\n"},
 	}

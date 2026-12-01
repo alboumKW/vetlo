@@ -102,7 +102,7 @@ func isPythonExecCandidatePath(p string) bool {
 		return true
 	}
 	lower := strings.ToLower(base)
-	return strings.HasSuffix(lower, ".zip") || strings.HasSuffix(lower, ".whl") || strings.HasSuffix(lower, ".egg")
+	return strings.HasSuffix(lower, ".zip") || strings.HasSuffix(lower, ".pyz") || strings.HasSuffix(lower, ".pyzw") || strings.HasSuffix(lower, ".whl") || strings.HasSuffix(lower, ".egg")
 }
 
 // hasPythonExecCandidateUnderDir reports whether any touched, deleted, or symlinked path

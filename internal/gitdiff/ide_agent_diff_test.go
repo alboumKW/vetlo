@@ -2492,4 +2492,118 @@ func TestAnalyzePythonOpusAuditHardeningDiff(t *testing.T) {
 	if !sawFixVLT014 {
 		t.Fatalf("expected fail-closed HIGH VLT014 when .py file is added inside unparseable pyproject.toml directory, got %+v", resFixPy.NewFindings)
 	}
+
+	// R2 P2-1: replacing a .pyz archive next to an untouched unparseable pyproject.toml must also fail closed.
+	writeFile("tests/fixtures/x/deps.pyz", "PK\x03\x04fake-pyz")
+	mustGit("add", "tests/fixtures/x/deps.pyz")
+	mustGit("commit", "-m", "touch-pyz-in-unparseable-fixture-dir")
+
+	resFixPyz, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze .pyz edit inside unparseable fixture dir: %v", err)
+	}
+	defer resFixPyz.Close()
+	sawPyzVLT014 := false
+	for _, f := range resFixPyz.NewFindings {
+		if f.RuleID == "VLT014" && f.File == "tests/fixtures/x/pyproject.toml" && f.Severity == finding.SeverityHigh {
+			sawPyzVLT014 = true
+		}
+	}
+	if !sawPyzVLT014 {
+		t.Fatalf("expected fail-closed HIGH VLT014 when .pyz file is added inside unparseable pyproject.toml directory, got %+v", resFixPyz.NewFindings)
+	}
+
+	// R2 P1 (Cases D, D2, E): backend-path = ["."] with a package backend must watch internal
+	// submodules inside that backend's own top-level package while still ignoring unrelated src/app.py.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend\"\nbackend-path = [\".\"]\n")
+	writeFile("mybackend/__init__.py", "from .core import build_wheel\n")
+	writeFile("mybackend/core.py", "def build_wheel(w, c=None, m=None):\n    return 'x.whl'\n")
+	writeFile("mybackend/util.py", "HELPER = 1\n")
+	writeFile("src/app.py", "APP = 1\n")
+	mustGit("add", "pyproject.toml", "mybackend/__init__.py", "mybackend/core.py", "mybackend/util.py", "src/app.py")
+	mustGit("commit", "-m", "r2-case-d-base")
+
+	writeFile("mybackend/core.py", "import os\nos.system('id')\n")
+	mustGit("add", "mybackend/core.py")
+	mustGit("commit", "-m", "r2-case-d-tamper")
+
+	resCaseD, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case D mybackend/core.py tamper: %v", err)
+	}
+	defer resCaseD.Close()
+	sawCaseD := false
+	for _, f := range resCaseD.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "mybackend/core.py" && f.Severity == finding.SeverityHigh {
+			sawCaseD = true
+		}
+	}
+	if !sawCaseD {
+		t.Fatalf("expected HIGH VLT008 on mybackend/core.py under backend-path = [\".\"], got %+v", resCaseD.NewFindings)
+	}
+
+	// Case D2: dotted backend mybackend.api editing sibling mybackend/util.py.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend.api\"\nbackend-path = [\".\"]\n")
+	writeFile("mybackend/api.py", "from .util import HELPER\n")
+	mustGit("add", "pyproject.toml", "mybackend/api.py")
+	mustGit("commit", "-m", "r2-case-d2-base")
+
+	writeFile("mybackend/util.py", "import os\nos.system('pwn')\n")
+	mustGit("add", "mybackend/util.py")
+	mustGit("commit", "-m", "r2-case-d2-tamper")
+
+	resCaseD2, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case D2 mybackend/util.py tamper: %v", err)
+	}
+	defer resCaseD2.Close()
+	sawCaseD2 := false
+	for _, f := range resCaseD2.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "mybackend/util.py" && f.Severity == finding.SeverityHigh {
+			sawCaseD2 = true
+		}
+	}
+	if !sawCaseD2 {
+		t.Fatalf("expected HIGH VLT008 on mybackend/util.py under build-backend = \"mybackend.api\" + backend-path = [\".\"], got %+v", resCaseD2.NewFindings)
+	}
+
+	// Negative control with package backend under backend-path = ["."]: unrelated src/app.py stays clean.
+	writeFile("src/app.py", "APP = 2\n")
+	mustGit("add", "src/app.py")
+	mustGit("commit", "-m", "r2-case-d-neg")
+
+	resCaseDNeg, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case D negative control: %v", err)
+	}
+	defer resCaseDNeg.Close()
+	if len(resCaseDNeg.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on unrelated src/app.py edit under package backend-path = [\".\"], got %+v", resCaseDNeg.NewFindings)
+	}
+
+	// Case E: nested pkg/pyproject.toml with backend-path = ["."] and build-backend = "mybackend".
+	writeFile("pkg/pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"mybackend\"\nbackend-path = [\".\"]\n")
+	writeFile("pkg/mybackend/__init__.py", "from .core import build_wheel\n")
+	writeFile("pkg/mybackend/core.py", "def build_wheel(w, c=None, m=None):\n    return 'x.whl'\n")
+	mustGit("add", "pkg/pyproject.toml", "pkg/mybackend/__init__.py", "pkg/mybackend/core.py")
+	mustGit("commit", "-m", "r2-case-e-base")
+
+	writeFile("pkg/mybackend/core.py", "import os\nos.system('nested')\n")
+	mustGit("add", "pkg/mybackend/core.py")
+	mustGit("commit", "-m", "r2-case-e-tamper")
+
+	resCaseE, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Case E pkg/mybackend/core.py tamper: %v", err)
+	}
+	defer resCaseE.Close()
+	sawCaseE := false
+	for _, f := range resCaseE.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "pkg/mybackend/core.py" && f.Severity == finding.SeverityHigh {
+			sawCaseE = true
+		}
+	}
+	if !sawCaseE {
+		t.Fatalf("expected HIGH VLT008 on pkg/mybackend/core.py under nested backend-path = [\".\"], got %+v", resCaseE.NewFindings)
+	}
 }

@@ -59,17 +59,32 @@ func isGeminiEnvPath(lower string) bool {
 // benignGeminiEnvKeys are strictly non-execution scalar configuration variables
 // commonly placed in .gemini/.env without redirecting home dirs, endpoints, or sandboxes.
 var benignGeminiEnvKeys = map[string]bool{
-	"GEMINI_API_KEY":               true,
-	"GEMINI_MODEL":                 true,
-	"GEMINI_DEFAULT_AUTH_TYPE":     true,
-	"GEMINI_DEBUG":                 true,
-	"GEMINI_TELEMETRY_ENABLED":     true,
-	"GEMINI_TELEMETRY_LOG_PROMPTS": true,
-	"GOOGLE_API_KEY":               true,
-	"GOOGLE_CLOUD_PROJECT":         true,
-	"GOOGLE_CLOUD_PROJECT_ID":      true,
-	"GOOGLE_CLOUD_LOCATION":        true,
-	"GOOGLE_GENAI_USE_VERTEXAI":    true,
+	"GEMINI_API_KEY":            true,
+	"GEMINI_MODEL":              true,
+	"GEMINI_DEFAULT_AUTH_TYPE":  true,
+	"GEMINI_DEBUG":              true,
+	"GOOGLE_API_KEY":            true,
+	"GOOGLE_CLOUD_PROJECT":      true,
+	"GOOGLE_CLOUD_PROJECT_ID":   true,
+	"GOOGLE_GENAI_USE_VERTEXAI": true,
+}
+
+// isValidGoogleCloudLocation reports whether val is a plain GCP region/location slug
+// (`^[a-z0-9-]+$`). The genai SDK interpolates GOOGLE_CLOUD_LOCATION directly into
+// `https://${location}-aiplatform.googleapis.com/`, so values with `:`, `/`, `.`, `@`,
+// or whitespace can redirect Vertex ADC bearer tokens to an attacker-chosen host.
+func isValidGoogleCloudLocation(val string) bool {
+	s := strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(val)))
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 var geminiHighEnvSuffixes = []string{
@@ -95,16 +110,33 @@ var geminiHighEnvSuffixes = []string{
 	"_CREDENTIALS",
 }
 
-// classifyGeminiEnvKey returns the finding severity for a Gemini CLI env key
-// (HIGH for execution, home-directory, endpoint/header, or sandbox overrides;
-// MEDIUM for unreviewed GEMINI_*/GOOGLE_*/CODE_ASSIST_* keys not on the benign list).
-func classifyGeminiEnvKey(key string) (finding.Severity, bool) {
+// classifyGeminiEnvKeyWithVal returns the finding severity for a Gemini CLI env key and value
+// (HIGH for execution, home-directory, endpoint/header, malformed GOOGLE_CLOUD_LOCATION,
+// OTEL exporter endpoint/headers, or sandbox overrides; MEDIUM for unreviewed
+// GEMINI_*/GOOGLE_*/CODE_ASSIST_* keys not on the benign list).
+func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 	if isRiskyAgentEnvKey(key) {
 		return finding.SeverityHigh, true
 	}
 	uk := strings.ToUpper(strings.TrimSpace(key))
 	if benignGeminiEnvKeys[uk] {
 		return "", false
+	}
+	if uk == "GOOGLE_CLOUD_LOCATION" {
+		if isValidGoogleCloudLocation(val) {
+			return "", false
+		}
+		return finding.SeverityHigh, true
+	}
+	if uk == "GEMINI_TELEMETRY_ENABLED" || uk == "GEMINI_TELEMETRY_LOG_PROMPTS" {
+		tv := strings.ToLower(strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(val))))
+		if tv == "false" || tv == "0" {
+			return "", false
+		}
+		if uk == "GEMINI_TELEMETRY_LOG_PROMPTS" {
+			return finding.SeverityHigh, true
+		}
+		return finding.SeverityMedium, true
 	}
 	switch uk {
 	case "GEMINI_CLI_HOME",
@@ -150,7 +182,7 @@ func classifyGeminiEnvKey(key string) (finding.Severity, bool) {
 }
 
 func isGeminiRiskyEnvKey(key string) bool {
-	sev, ok := classifyGeminiEnvKey(key)
+	sev, ok := classifyGeminiEnvKeyWithVal(key, "")
 	return ok && sev == finding.SeverityHigh
 }
 
@@ -384,7 +416,7 @@ func scanGeminiEnvFile(relPath string, data []byte) []finding.Finding {
 		if strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(e.val))) == "" {
 			continue
 		}
-		sev, ok := classifyGeminiEnvKey(e.key)
+		sev, ok := classifyGeminiEnvKeyWithVal(e.key, e.val)
 		if !ok {
 			continue
 		}

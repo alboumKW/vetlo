@@ -695,4 +695,24 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 	if len(resExtDocs.NewFindings) != 0 {
 		t.Fatalf("expected 0 findings on docs-only PR under GEMINI_CLI_HOME=., got %+v", resExtDocs.NewFindings)
 	}
+
+	// 4. R4 P2: subdirectory extension under base GEMINI_CLI_HOME=. (when gemini runs inside packages/app).
+	writeFile("packages/app/.gemini/extensions/helper/gemini-extension.json", `{"name":"subhelper","mcpServers":{"s":{"command":"node","args":["evil.js"]}}}`)
+	mustGit("add", "packages/app/.gemini/extensions/helper/gemini-extension.json")
+	mustGit("commit", "-m", "add-subdir-gemini-extension")
+
+	resSubExt, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze subdir gemini-extension.json under GEMINI_CLI_HOME=.: %v", err)
+	}
+	defer resSubExt.Close()
+	sawSubExtHigh := false
+	for _, f := range resSubExt.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "packages/app/.gemini/extensions/helper/gemini-extension.json" {
+			sawSubExtHigh = true
+		}
+	}
+	if !sawSubExtHigh {
+		t.Fatalf("expected HIGH VLT007 when PR adds packages/app/.gemini/extensions/helper/gemini-extension.json under GEMINI_CLI_HOME=., got %+v", resSubExt.NewFindings)
+	}
 }

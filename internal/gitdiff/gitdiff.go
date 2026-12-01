@@ -5683,13 +5683,33 @@ func expandGeminiHomeExtensionRefs(refs []scanner.HookRef, touchedFiles map[stri
 			}
 			sort.Strings(sortedTouched)
 		}
+		// Gemini CLI resolves relative GEMINI_CLI_HOME against the working directory where
+		// gemini is invoked, so match <home>/.gemini/ both directly and at any subdirectory depth
+		// under the .gemini/.env workspace root.
+		envRoot := path.Dir(path.Dir(ref.Manifest))
+		if envRoot == "." || envRoot == "/" {
+			envRoot = ""
+		}
+		envRootPrefix := ""
+		if envRoot != "" {
+			envRootPrefix = strings.ToLower(envRoot) + "/"
+		}
 		home := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(ref.TargetPath), "/"), "./")
-		prefix := ".gemini/"
-		if home != "" && home != "." {
-			prefix = strings.ToLower(home) + "/.gemini/"
+		homeLow := strings.ToLower(home)
+		directPrefix := ".gemini/"
+		nestedNeedle := "/.gemini/"
+		if homeLow != "" && homeLow != "." {
+			directPrefix = homeLow + "/.gemini/"
+			nestedNeedle = "/" + homeLow + "/.gemini/"
 		}
 		for _, tp := range sortedTouched {
-			if tp == ref.Manifest || !strings.HasPrefix(strings.ToLower(tp), prefix) {
+			if tp == ref.Manifest {
+				continue
+			}
+			tpLow := strings.ToLower(tp)
+			directMatch := strings.HasPrefix(tpLow, directPrefix)
+			nestedMatch := (envRootPrefix == "" || strings.HasPrefix(tpLow, envRootPrefix)) && strings.Contains(tpLow, nestedNeedle)
+			if !directMatch && !nestedMatch {
 				continue
 			}
 			key := ref.Manifest + "|" + ref.HookName + "|" + tp

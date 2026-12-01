@@ -77,6 +77,11 @@ func isRiskyAgentEnvKey(k string) bool {
 	if riskyAgentEnvKeys[lk] {
 		return true
 	}
+	if strings.HasPrefix(lk, "otel_exporter_") &&
+		(strings.HasSuffix(lk, "_endpoint") || strings.HasSuffix(lk, "_headers") ||
+			strings.HasSuffix(lk, "_certificate") || strings.HasSuffix(lk, "_client_key")) {
+		return true
+	}
 	return strings.HasPrefix(lk, "npm_config_") ||
 		strings.HasPrefix(lk, "cargo_build_") ||
 		strings.HasPrefix(lk, "cargo_target_") ||

@@ -31,12 +31,16 @@ type vsCodeWorkspaceFolders struct {
 
 // hasAmbiguousWindowsFolderSegment reports true when a workspace folder path
 // contains a segment that can alias another directory on Windows (8.3 short names
-// such as LONGTO~1, or trailing dots/spaces stripped by Win32 path normalization).
+// such as LONGTO~1, NTFS alternate data streams containing ':', or trailing
+// dots/spaces stripped by Win32 path normalization).
 func hasAmbiguousWindowsFolderSegment(rawPath string) bool {
 	slashed := strings.ReplaceAll(rawPath, `\`, "/")
 	for _, seg := range strings.Split(slashed, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			continue
+		}
+		if strings.ContainsRune(seg, ':') {
+			return true
 		}
 		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
 			return true
@@ -51,9 +55,8 @@ func hasAmbiguousWindowsFolderSegment(rawPath string) bool {
 }
 
 // mergeVSCodeWorkspaceTasksDocs deep-merges a workspace's `settings.tasks` base
-// with top-level `tasks` matching VS Code's workspace configuration merge
-// (`settingsModel.merge(launchModel, tasksModel)`), while concatenating any
-// `tasks` arrays present in both so no folderOpen task in either section is dropped.
+// with top-level `tasks`, conservatively unioning any `tasks` arrays present in
+// both so folderOpen tasks in either section are always audited.
 func mergeVSCodeWorkspaceTasksDocs(base, override map[string]any) map[string]any {
 	if base == nil && override == nil {
 		return nil
@@ -380,7 +383,7 @@ func ExtractVSCodeWorkspaceFolders(relPath string, data []byte) ([]string, bool,
 	return append([]string(nil), wsFolders.folderRoots...), wsFolders.hasUnresolved, nil
 }
 
-func validateVSCodeWorkspaceSections(root map[string]any) (tasksDoc map[string]any, settingsTree map[string]any, mcpMap map[string]any, errs []string) {
+func validateVSCodeWorkspaceSections(root map[string]any) (tasksDoc map[string]any, settingsTree map[string]any, settingsConflicts map[string]bool, mcpMap map[string]any, errs []string) {
 	if rawTasks, exists := root["tasks"]; exists && rawTasks != nil {
 		switch t := rawTasks.(type) {
 		case map[string]any:
@@ -409,10 +412,11 @@ func validateVSCodeWorkspaceSections(root map[string]any) (tasksDoc map[string]a
 
 	if rawSettings, exists := root["settings"]; exists && rawSettings != nil {
 		if m, ok := rawSettings.(map[string]any); ok {
-			tree, err := normalizeVSCodeSettingsTree(m)
+			tree, conflicts, err := normalizeVSCodeSettingsTreeWithConflicts(m)
 			if err != nil {
 				errs = append(errs, "settings section conflict: "+err.Error())
 			} else {
+				settingsConflicts = conflicts
 				if innerMCP, has := tree["mcp"]; has && innerMCP != nil {
 					if mm, isMap := innerMCP.(map[string]any); !isMap {
 						errs = append(errs, "settings.mcp must be an object")
@@ -461,7 +465,7 @@ func validateVSCodeWorkspaceSections(root map[string]any) (tasksDoc map[string]a
 		}
 	}
 
-	return tasksDoc, settingsTree, mcpMap, errs
+	return tasksDoc, settingsTree, settingsConflicts, mcpMap, errs
 }
 
 // scanVSCodeWorkspace audits VS Code multi-root workspace files (*.code-workspace)
@@ -483,7 +487,7 @@ func scanVSCodeWorkspace(relPath string, data []byte) []finding.Finding {
 	}
 
 	wsFolders := parseVSCodeWorkspaceFolders(relPath, root)
-	tasksDoc, settingsTree, mcpMap, sectionErrs := validateVSCodeWorkspaceSections(root)
+	tasksDoc, settingsTree, settingsConflicts, mcpMap, sectionErrs := validateVSCodeWorkspaceSections(root)
 
 	var out []finding.Finding
 	if wsFolders.parseErr != nil {
@@ -510,14 +514,15 @@ func scanVSCodeWorkspace(relPath string, data []byte) []finding.Finding {
 			RuleID:      "VLT014",
 			Severity:    finding.SeverityHigh,
 			Category:    "coverage",
-			Title:       "VS Code workspace folder path uses ambiguous Windows short name or trailing punctuation",
-			Detail:      "workspace folders[] contains a Windows 8.3 short-name (~N) or trailing dot/space segment that can alias another directory; inspect workspace folders manually",
+			Title:       "VS Code workspace folder path uses ambiguous Windows short name, NTFS stream, or trailing punctuation",
+			Detail:      "workspace folders[] contains a Windows 8.3 short-name (~N), NTFS alternate data stream (:), or trailing dot/space segment that can alias another directory; inspect workspace folders manually",
 			File:        relPath,
 			Fingerprint: "vscode-ws-ambiguous-folder=" + wsFolders.foldersDigest,
 		})
 	}
 
-	settingsCache := newVSCodeSettingsCache(settingsTree)
+	rawSettingsMap, _ := root["settings"].(map[string]any)
+	settingsCache := newVSCodeSettingsCacheWithConflicts(settingsTree, rawSettingsMap, settingsConflicts)
 	var settingsTasksDoc map[string]any
 	if settingsTree != nil {
 		st, err := extractNormalizedSettingsTasksDoc(settingsTree)

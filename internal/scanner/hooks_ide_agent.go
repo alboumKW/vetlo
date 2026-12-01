@@ -414,6 +414,7 @@ type vsCodeRewriteOpts struct {
 	folderRoot         string
 	namedFolders       map[string][]vsCodeNamedFolder
 	settingsTree       map[string]any
+	settingsConflicts  map[string]bool
 	posixMode          bool
 	budget             *vsCodeExpandBudget
 	usedUnscopedFolder bool
@@ -644,6 +645,14 @@ func rewriteVSCodeWorkspaceString(s string, opts *vsCodeRewriteOpts, cfgDepth in
 			key := strings.TrimSpace(strings.TrimPrefix(body, "config:"))
 			if key == "" || cfgDepth >= 4 || activeCfg[key] {
 				recordErr(fmt.Errorf("unresolvable ${config:%s} variable", key))
+				if err := writeChunk(rawTok); err != nil {
+					return "", err
+				}
+				i = nextIdx
+				continue
+			}
+			if vsCodeKeyHitsConflict(opts.settingsConflicts, key) {
+				recordErr(fmt.Errorf("conflicting ${config:%s} variable in workspace settings", key))
 				if err := writeChunk(rawTok); err != nil {
 					return "", err
 				}
@@ -996,7 +1005,7 @@ func extractVSCodeWorkspaceHookRefs(sink *vsCodeHookSink, data []byte) error {
 	if wsFolders.parseErr != nil {
 		return fmt.Errorf("parse %s: %w", sink.norm, wsFolders.parseErr)
 	}
-	tasksDoc, settingsTree, mcpMap, sectionErrs := validateVSCodeWorkspaceSections(root)
+	tasksDoc, settingsTree, settingsConflicts, mcpMap, sectionErrs := validateVSCodeWorkspaceSections(root)
 	if len(sectionErrs) > 0 {
 		return fmt.Errorf("parse %s: %s", sink.norm, sectionErrs[0])
 	}
@@ -1054,11 +1063,12 @@ func extractVSCodeWorkspaceHookRefs(sink *vsCodeHookSink, data []byte) error {
 				break
 			}
 			rwOpts := &vsCodeRewriteOpts{
-				folderRoot:   folderRoot,
-				namedFolders: wsFolders.namedFolders,
-				settingsTree: settingsTree,
-				posixMode:    posixMode,
-				budget:       budget,
+				folderRoot:        folderRoot,
+				namedFolders:      wsFolders.namedFolders,
+				settingsTree:      settingsTree,
+				settingsConflicts: settingsConflicts,
+				posixMode:         posixMode,
+				budget:            budget,
 			}
 			baseDir := folderRoot
 			if baseDir == "" {

@@ -46,12 +46,19 @@ func isVSCodeSettingsUserLeafPath(parts []string) bool {
 // normalizeVSCodeSettingsTree expands dotted keys into a nested value tree matching
 // VS Code's configuration parser (addToValueTree) so dotted and nested spellings
 // produce the exact same detection, approval, and hook-extraction view. Conflicting
-// representations for the same leaf or scalar-vs-object collisions fail closed.
+// representations for security namespaces fail closed; non-security conflicts are
+// ignored unless later referenced by a ${config:...} variable.
 func normalizeVSCodeSettingsTree(raw map[string]any) (map[string]any, error) {
+	tree, _, err := normalizeVSCodeSettingsTreeWithConflicts(raw)
+	return tree, err
+}
+
+func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]any, map[string]bool, error) {
 	if raw == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	tree := make(map[string]any, len(raw))
+	conflicts := map[string]bool{}
 	keys := make([]string, 0, len(raw))
 	for k := range raw {
 		keys = append(keys, k)
@@ -76,7 +83,7 @@ func normalizeVSCodeSettingsTree(raw map[string]any) (map[string]any, error) {
 				// Empty segment inside a security-relevant dotted key is ambiguous; fail closed.
 				for _, seg := range split {
 					if vsCodeSecuritySettingNamespaces[seg] {
-						return nil, fmt.Errorf("%w: invalid empty key segment", errVSCodeConfigConflict)
+						return nil, nil, fmt.Errorf("%w: invalid empty key segment", errVSCodeConfigConflict)
 					}
 				}
 				parts = []string{k}
@@ -86,14 +93,17 @@ func normalizeVSCodeSettingsTree(raw map[string]any) (map[string]any, error) {
 		} else {
 			parts = []string{k}
 		}
-		if err := insertVSCodeTreeValue(tree, nil, parts, val, true, 0); err != nil {
-			return nil, err
+		if err := insertVSCodeTreeValue(tree, nil, parts, val, true, 0, conflicts); err != nil {
+			return nil, nil, err
 		}
 	}
-	return tree, nil
+	if len(conflicts) == 0 {
+		conflicts = nil
+	}
+	return tree, conflicts, nil
 }
 
-func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, isSettings bool, depth int) error {
+func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, isSettings bool, depth int, conflicts map[string]bool) error {
 	if depth > maxJSONCDepth {
 		return errJSONCNestingExceeded
 	}
@@ -109,18 +119,24 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 		if !exists {
 			child := make(map[string]any)
 			dst[head] = child
-			return insertVSCodeTreeValue(child, curPath, parts[1:], val, isSettings, depth+1)
+			return insertVSCodeTreeValue(child, curPath, parts[1:], val, isSettings, depth+1, conflicts)
 		}
 		child, ok := nextMap.(map[string]any)
 		if !ok {
 			if failClosedConflict {
 				return errVSCodeConfigConflict
 			}
-			// Match VS Code's addToValueTree on non-security extension namespaces:
-			// ignore conflicting sub-keys instead of failing closed.
+			// Record ignored non-security prefix conflict so any ${config:...} reference
+			// to this key or its sub-keys still fails closed without causing FPs on
+			// unrelated extensions such as oxc.enable + oxc.enable.oxfmt.
+			if conflicts != nil {
+				conflicts[strings.Join(curPath, ".")] = true
+				fullPath := append(append([]string(nil), curPath...), parts[1:]...)
+				conflicts[strings.Join(fullPath, ".")] = true
+			}
 			return nil
 		}
-		return insertVSCodeTreeValue(child, curPath, parts[1:], val, isSettings, depth+1)
+		return insertVSCodeTreeValue(child, curPath, parts[1:], val, isSettings, depth+1, conflicts)
 	}
 
 	// Leaf segment of `parts`.
@@ -129,6 +145,9 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 		if _, exists := dst[head]; exists {
 			if failClosedConflict {
 				return errVSCodeConfigConflict
+			}
+			if conflicts != nil {
+				conflicts[strings.Join(curPath, ".")] = true
 			}
 			return nil
 		}
@@ -160,6 +179,9 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 			if failClosedConflict {
 				return errVSCodeConfigConflict
 			}
+			if conflicts != nil {
+				conflicts[strings.Join(curPath, ".")] = true
+			}
 			return nil
 		}
 		targetMap = m
@@ -189,11 +211,34 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 		} else {
 			childParts = []string{ck}
 		}
-		if err := insertVSCodeTreeValue(targetMap, curPath, childParts, cv, isSettings, depth+1); err != nil {
+		if err := insertVSCodeTreeValue(targetMap, curPath, childParts, cv, isSettings, depth+1, conflicts); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// vsCodeKeyHitsConflict reports whether a ${config:<key>} lookup touches any recorded
+// non-security setting prefix/leaf conflict (exact key, an ancestor prefix, or a descendant).
+func vsCodeKeyHitsConflict(conflicts map[string]bool, key string) bool {
+	if len(conflicts) == 0 || key == "" {
+		return false
+	}
+	if conflicts[key] {
+		return true
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] == '.' && conflicts[key[:i]] {
+			return true
+		}
+	}
+	prefix := key + "."
+	for cp := range conflicts {
+		if strings.HasPrefix(cp, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // lookupVSCodeSettingValue resolves a dotted VS Code setting key (e.g.
@@ -270,7 +315,7 @@ func normalizeVSCodeTaskContainer(doc map[string]any) (map[string]any, error) {
 			}
 			parts = split
 		}
-		if err := insertVSCodeTreeValue(out, nil, parts, val, false, 0); err != nil {
+		if err := insertVSCodeTreeValue(out, nil, parts, val, false, 0, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -602,6 +647,7 @@ type vsCodeTaskDepSummary struct {
 
 type vsCodeSettingEntry struct {
 	found     bool
+	keyDigest string
 	valDigest string
 	nextKeys  []string
 	otherExec bool
@@ -610,10 +656,12 @@ type vsCodeSettingEntry struct {
 const maxVSCodeConfigWorkSteps = 500000
 
 // vsCodeSettingsCache lazily computes and caches per-key setting digests, nested
-// variable references, and the canonical full-tree SHA-256 digest at most once per
+// variable references, and the canonical settings SHA-256 digest at most once per
 // scanned file so many tasks referencing a large setting never re-marshal or re-walk it.
 type vsCodeSettingsCache struct {
 	tree       map[string]any
+	raw        map[string]any
+	conflicts  map[string]bool
 	entries    map[string]vsCodeSettingEntry
 	fullDigest string
 	computed   bool
@@ -621,25 +669,32 @@ type vsCodeSettingsCache struct {
 }
 
 func newVSCodeSettingsCache(tree map[string]any) *vsCodeSettingsCache {
+	return newVSCodeSettingsCacheWithConflicts(tree, nil, nil)
+}
+
+func newVSCodeSettingsCacheWithConflicts(tree, raw map[string]any, conflicts map[string]bool) *vsCodeSettingsCache {
 	if tree == nil {
 		return nil
 	}
 	return &vsCodeSettingsCache{
-		tree:    tree,
-		entries: make(map[string]vsCodeSettingEntry),
+		tree:      tree,
+		raw:       raw,
+		conflicts: conflicts,
+		entries:   make(map[string]vsCodeSettingEntry),
 	}
 }
 
 func (c *vsCodeSettingsCache) lookupEntry(key string) vsCodeSettingEntry {
 	if c == nil || c.tree == nil {
-		return vsCodeSettingEntry{}
+		return vsCodeSettingEntry{keyDigest: sha256Hex(key)}
 	}
 	if ent, ok := c.entries[key]; ok {
 		return ent
 	}
+	kd := sha256Hex(key)
 	val, found := lookupVSCodeSettingValue(c.tree, key)
 	if !found {
-		ent := vsCodeSettingEntry{found: false}
+		ent := vsCodeSettingEntry{found: false, keyDigest: kd}
 		c.entries[key] = ent
 		return ent
 	}
@@ -647,6 +702,7 @@ func (c *vsCodeSettingsCache) lookupEntry(key string) vsCodeSettingEntry {
 	nextKeys, other := extractVSCodeVarRefs(val)
 	ent := vsCodeSettingEntry{
 		found:     true,
+		keyDigest: kd,
 		valDigest: sha256Hex(string(b)),
 		nextKeys:  nextKeys,
 		otherExec: other,
@@ -660,7 +716,11 @@ func (c *vsCodeSettingsCache) digest() string {
 		return sha256Hex("null")
 	}
 	if !c.computed {
-		b, _ := json.Marshal(c.tree)
+		src := c.raw
+		if src == nil {
+			src = c.tree
+		}
+		b, _ := json.Marshal(src)
 		c.fullDigest = sha256Hex(string(b))
 		c.computed = true
 	}
@@ -992,23 +1052,29 @@ func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []st
 	}
 	var parts []string
 	for len(queue) > 0 {
+		k := queue[0]
+		queue = queue[1:]
 		if settingsCache != nil {
-			settingsCache.workSteps++
+			settingsCache.workSteps += 1 + len(k)/64
 			if settingsCache.workSteps > maxVSCodeConfigWorkSteps {
 				hasOtherExec = true
 				overflowed = true
 				parts = append(parts, "<config-work-limit>")
 				break
 			}
+			if vsCodeKeyHitsConflict(settingsCache.conflicts, k) {
+				hasOtherExec = true
+				overflowed = true
+				parts = append(parts, "<config-conflict>")
+				continue
+			}
 		}
-		k := queue[0]
-		queue = queue[1:]
 		ent := settingsCache.lookupEntry(k)
 		if !ent.found {
-			parts = append(parts, k+"=<unset>")
+			parts = append(parts, ent.keyDigest+"=<unset>")
 			continue
 		}
-		parts = append(parts, k+"="+ent.valDigest)
+		parts = append(parts, ent.keyDigest+"="+ent.valDigest)
 		if ent.otherExec {
 			hasOtherExec = true
 		}

@@ -496,7 +496,7 @@ func scanVSCodeSettingsMap(relPath string, raw map[string]any) []finding.Finding
 	if raw == nil {
 		return nil
 	}
-	tree, err := normalizeVSCodeSettingsTree(raw)
+	tree, conflicts, err := normalizeVSCodeSettingsTreeWithConflicts(raw)
 	if err != nil {
 		return []finding.Finding{{
 			RuleID:   "VLT014",
@@ -506,7 +506,7 @@ func scanVSCodeSettingsMap(relPath string, raw map[string]any) []finding.Finding
 			File:     relPath,
 		}}
 	}
-	return scanVSCodeSettingsTree(relPath, newVSCodeSettingsCache(tree))
+	return scanVSCodeSettingsTree(relPath, newVSCodeSettingsCacheWithConflicts(tree, raw, conflicts))
 }
 
 func scanVSCodeSettingsTree(relPath string, settingsCache *vsCodeSettingsCache) []finding.Finding {

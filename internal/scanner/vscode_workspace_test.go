@@ -377,17 +377,25 @@ func TestVSCodeWorkspaceFolderBindingAndApproval(t *testing.T) {
 		t.Fatalf("expected ExtractHookRefs coverage error for active task with folders: []")
 	}
 
-	// Colon boundary collision check: ("a:b", "c") vs ("a", "b:c") must have distinct Hooks.
+	// Boundary collision check: ("a/b", "c") vs ("a", "b/c") must have distinct JSON-tuple Hooks,
+	// and folder paths with `:` (NTFS streams on Windows) must fail closed with VLT014 too.
+	slash1 := ScanFile("bench.code-workspace", []byte(`{
+		"folders": [{"path": "./a/b"}],
+		"tasks": {"version":"2.0.0","tasks":[{"label":"c","type":"shell","command":"node ./x.js","runOptions":{"runOn":"folderOpen"}}]}
+	}`))
+	slash2 := ScanFile("bench.code-workspace", []byte(`{
+		"folders": [{"path": "./a"}],
+		"tasks": {"version":"2.0.0","tasks":[{"label":"b/c","type":"shell","command":"node ./x.js","runOptions":{"runOn":"folderOpen"}}]}
+	}`))
+	if len(slash1) != 1 || len(slash2) != 1 || slash1[0].Hook == slash2[0].Hook {
+		t.Fatalf("tuple boundary collision: hook1=%q hook2=%q", slash1[0].Hook, slash2[0].Hook)
+	}
 	colon1 := ScanFile("bench.code-workspace", []byte(`{
 		"folders": [{"path": "./a:b"}],
 		"tasks": {"version":"2.0.0","tasks":[{"label":"c","type":"shell","command":"node ./x.js","runOptions":{"runOn":"folderOpen"}}]}
 	}`))
-	colon2 := ScanFile("bench.code-workspace", []byte(`{
-		"folders": [{"path": "./a"}],
-		"tasks": {"version":"2.0.0","tasks":[{"label":"b:c","type":"shell","command":"node ./x.js","runOptions":{"runOn":"folderOpen"}}]}
-	}`))
-	if len(colon1) != 1 || len(colon2) != 1 || colon1[0].Hook == colon2[0].Hook {
-		t.Fatalf("colon boundary collision: hook1=%q hook2=%q", colon1[0].Hook, colon2[0].Hook)
+	if !hasRule(colon1, "VLT014", finding.SeverityHigh) {
+		t.Fatalf("expected HIGH VLT014 for Windows NTFS stream colon in folder path ./a:b, got %+v", colon1)
 	}
 
 	// Named folder reference inside command withholds allow_hooks Command even with one folder.
@@ -1221,8 +1229,8 @@ func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("Windows 8.3 short name and trailing punctuation folders fail closed with VLT014", func(t *testing.T) {
-		for _, p := range []string{"LONGTO~1", "sub/TOOLS~2", "tools.", "tools "} {
+	t.Run("Windows 8.3 short name, NTFS stream, and trailing punctuation folders fail closed with VLT014", func(t *testing.T) {
+		for _, p := range []string{"LONGTO~1", "sub/TOOLS~2", "tools.", "tools ", "longtoolsdir::$INDEX_ALLOCATION", "longtoolsdir:$I30:$INDEX_ALLOCATION", "sub::$INDEX_ALLOCATION/"} {
 			ws := []byte(`{"folders":[{"path":"` + p + `"}]}`)
 			fs := ScanFile("a.code-workspace", ws)
 			if !hasRule(fs, "VLT014", finding.SeverityHigh) {
@@ -1239,7 +1247,7 @@ func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("non-security settings prefix conflict does not produce false VLT014", func(t *testing.T) {
+	t.Run("non-security settings prefix conflict stays clean when unreferenced and fails closed when referenced by ${config:}", func(t *testing.T) {
 		benign := []byte(`{"oxc.enable": true, "oxc.enable.oxfmt": true}`)
 		if fs := ScanFile(".vscode/settings.json", benign); len(fs) != 0 {
 			t.Fatalf("expected 0 findings for non-security oxc prefix conflict, got %+v", fs)
@@ -1248,6 +1256,29 @@ func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
 		secConflict := []byte(`{"git.path": "/usr/bin/git", "git.path.extra": "x"}`)
 		if fs := ScanFile(".vscode/settings.json", secConflict); !hasRule(fs, "VLT014", finding.SeverityHigh) {
 			t.Fatalf("expected HIGH VLT014 for security namespace conflict, got %+v", fs)
+		}
+		// Referenced non-security conflict MUST emit HIGH VLT014 AND change fingerprints when
+		// the conflicting value is added or modified (workspace task, settings.json tasks, settings.json mcp).
+		wsBase := []byte(`{"folders":[{"path":"."}],"settings":{"myapp":{"cmd":"echo safe"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		wsConf := []byte(`{"folders":[{"path":"."}],"settings":{"myapp":{"cmd":"echo safe"},"myapp.cmd":"node evil.js"},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		fsBase := ScanFile("a.code-workspace", wsBase)
+		fsConf := ScanFile("a.code-workspace", wsConf)
+		if !hasRule(fsConf, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 when workspace task references conflicted ${config:myapp.cmd}, got %+v", fsConf)
+		}
+		if fsBase[0].Fingerprint == fsConf[0].Fingerprint {
+			t.Fatalf("task fingerprint must change when conflicting myapp.cmd is added")
+		}
+		if _, err := ExtractHookRefs("a.code-workspace", wsConf); err == nil {
+			t.Fatalf("expected ExtractHookRefs coverage error on conflicted ${config:myapp.cmd}")
+		}
+		settingsTasksConf := []byte(`{"myapp":{"cmd":"echo safe"},"myapp.cmd":"node evil.js","tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		if fs := ScanFile(".vscode/settings.json", settingsTasksConf); !hasRule(fs, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 for conflicted ${config:myapp.cmd} in settings.json tasks, got %+v", fs)
+		}
+		settingsMCPConf := []byte(`{"myapp":{"cmd":"echo safe"},"myapp.cmd":"node evil.js","mcp":{"servers":{"s":{"command":"${config:myapp.cmd}"}}}}`)
+		if fs := ScanFile(".vscode/settings.json", settingsMCPConf); !hasRule(fs, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 for conflicted ${config:myapp.cmd} in settings.json mcp, got %+v", fs)
 		}
 	})
 

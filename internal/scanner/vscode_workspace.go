@@ -35,8 +35,11 @@ type vsCodeWorkspaceFolders struct {
 // dots/spaces stripped by Win32 path normalization).
 func hasAmbiguousWindowsFolderSegment(rawPath string) bool {
 	slashed := strings.ReplaceAll(rawPath, `\`, "/")
-	for _, seg := range strings.Split(slashed, "/") {
+	for idx, seg := range strings.Split(slashed, "/") {
 		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if idx == 0 && len(seg) == 2 && seg[1] == ':' && ((seg[0] >= 'A' && seg[0] <= 'Z') || (seg[0] >= 'a' && seg[0] <= 'z')) {
 			continue
 		}
 		if strings.ContainsRune(seg, ':') {

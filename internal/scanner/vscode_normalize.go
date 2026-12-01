@@ -70,6 +70,10 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 		var parts []string
 		if strings.HasPrefix(k, "[") && strings.HasSuffix(k, "]") {
 			parts = []string{k}
+			if strings.Contains(k, ".") {
+				// VS Code's toValuesTree splits every key on '.', bracket keys included.
+				conflicts[k] = true
+			}
 		} else if strings.Contains(k, ".") {
 			split := strings.Split(k, ".")
 			hasEmpty := false
@@ -87,6 +91,9 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 					}
 				}
 				parts = []string{k}
+				// VS Code splits empty segments too (myapp..cmd -> myapp[""].cmd); any
+				// ${config:} lookup overlapping this key must fail closed.
+				conflicts[k] = true
 			} else {
 				parts = split
 			}
@@ -99,6 +106,30 @@ func normalizeVSCodeSettingsTreeWithConflicts(raw map[string]any) (map[string]an
 	}
 	if len(conflicts) == 0 {
 		conflicts = nil
+	} else {
+		origConflicts := make([]string, 0, len(conflicts))
+		for cp, isConflict := range conflicts {
+			if isConflict {
+				origConflicts = append(origConflicts, cp)
+			}
+		}
+		prefixSteps := 0
+		for _, cp := range origConflicts {
+			for i := 0; i < len(cp); i++ {
+				if cp[i] == '.' {
+					prefixSteps++
+					if prefixSteps > maxVSCodeConfigWorkSteps {
+						return nil, nil, fmt.Errorf("%w: conflict index exceeded safety limit", errVSCodeConfigConflict)
+					}
+					p := cp[:i]
+					if _, ok := conflicts[p]; !ok {
+						// false marks a proper dot-prefix of a recorded conflict path
+						// so vsCodeKeyHitsConflict runs in O(len(key)) instead of O(|conflicts|).
+						conflicts[p] = false
+					}
+				}
+			}
+		}
 	}
 	return tree, conflicts, nil
 }
@@ -219,22 +250,17 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 }
 
 // vsCodeKeyHitsConflict reports whether a ${config:<key>} lookup touches any recorded
-// non-security setting prefix/leaf conflict (exact key, an ancestor prefix, or a descendant).
+// non-security setting prefix/leaf conflict (exact key, an ancestor prefix, or a descendant)
+// in O(len(key)) time using precomputed proper dot-prefix markers.
 func vsCodeKeyHitsConflict(conflicts map[string]bool, key string) bool {
 	if len(conflicts) == 0 || key == "" {
 		return false
 	}
-	if conflicts[key] {
+	if _, ok := conflicts[key]; ok {
 		return true
 	}
 	for i := 0; i < len(key); i++ {
 		if key[i] == '.' && conflicts[key[:i]] {
-			return true
-		}
-	}
-	prefix := key + "."
-	for cp := range conflicts {
-		if strings.HasPrefix(cp, prefix) {
 			return true
 		}
 	}
@@ -638,11 +664,13 @@ type vsCodeTaskDepSummary struct {
 	ownHasCfgKeys     map[int]bool
 	ownHasExecVar     map[int]bool
 	ownCfgOverflow    map[int]bool
+	ownCfgConflict    map[int]bool
 	depDigest         map[int]string
 	depConfigDigest   map[int]string
 	hasUnresolved     map[int]bool
 	hasExecVar        map[int]bool
 	hasConfigOverflow map[int]bool
+	hasConfigConflict map[int]bool
 }
 
 type vsCodeSettingEntry struct {
@@ -738,11 +766,13 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		ownHasCfgKeys:     make(map[int]bool, len(seedIndices)),
 		ownHasExecVar:     make(map[int]bool, len(seedIndices)),
 		ownCfgOverflow:    make(map[int]bool),
+		ownCfgConflict:    make(map[int]bool),
 		depDigest:         make(map[int]string, len(seedIndices)),
 		depConfigDigest:   make(map[int]string, len(seedIndices)),
 		hasUnresolved:     make(map[int]bool),
 		hasExecVar:        make(map[int]bool),
 		hasConfigOverflow: make(map[int]bool),
+		hasConfigConflict: make(map[int]bool),
 	}
 	if idx == nil || len(seedIndices) == 0 {
 		return res
@@ -752,6 +782,7 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 	ownCfgDigest := res.ownCfgDigest
 	ownHasExecVar := res.ownHasExecVar
 	ownCfgOverflow := res.ownCfgOverflow
+	ownCfgConflict := res.ownCfgConflict
 	adjIdx := make(map[int][]int)
 	adjUnres := make(map[int][]vsCodeDepRef)
 
@@ -762,11 +793,12 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		b, _ := json.Marshal(idx.tasks[v])
 		ownDigest[v] = sha256Hex(string(b))
 		cfgKeys, otherExec := extractVSCodeVarRefs(idx.tasks[v])
-		cfgDig, cfgOtherExec, cfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
+		cfgDig, cfgOtherExec, cfgOverflow, cfgConflict := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
 		ownCfgDigest[v] = cfgDig
 		res.ownHasCfgKeys[v] = len(cfgKeys) > 0
 		ownHasExecVar[v] = len(cfgKeys) > 0 || otherExec || cfgOtherExec
 		ownCfgOverflow[v] = cfgOverflow
+		ownCfgConflict[v] = cfgConflict
 
 		seenIdx := map[int]bool{}
 		for _, ref := range extractTaskDependsOnRefs(idx.tasks[v]) {
@@ -842,6 +874,7 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 	sccHasUnres := make(map[int]bool, len(ownDigest))
 	sccHasExec := make(map[int]bool, len(ownDigest))
 	sccCfgOverflow := make(map[int]bool, len(ownDigest))
+	sccCfgConflict := make(map[int]bool, len(ownDigest))
 
 	for _, comp := range sccs {
 		inComp := make(map[int]bool, len(comp))
@@ -855,6 +888,7 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		unresFlag := false
 		execFlag := false
 		overflowFlag := false
+		conflictFlag := false
 
 		for _, m := range comp {
 			memberParts = append(memberParts, fmt.Sprintf("%d=%s", m, ownDigest[m]))
@@ -866,6 +900,9 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 			}
 			if ownCfgOverflow[m] {
 				overflowFlag = true
+			}
+			if ownCfgConflict[m] {
+				conflictFlag = true
 			}
 			if len(adjUnres[m]) > 0 {
 				unresFlag = true
@@ -888,6 +925,9 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 				if sccCfgOverflow[dep] {
 					overflowFlag = true
 				}
+				if sccCfgConflict[dep] {
+					conflictFlag = true
+				}
 			}
 			for _, ur := range adjUnres[m] {
 				outParts = append(outParts, "unresolved="+ur.rawJSON)
@@ -906,6 +946,7 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 			sccHasUnres[m] = unresFlag
 			sccHasExec[m] = execFlag
 			sccCfgOverflow[m] = overflowFlag
+			sccCfgConflict[m] = conflictFlag
 		}
 	}
 
@@ -915,6 +956,7 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		unresFlag := len(adjUnres[seed]) > 0
 		execFlag := false
 		overflowFlag := false
+		conflictFlag := false
 		for _, w := range adjIdx[seed] {
 			parts = append(parts, fmt.Sprintf("%d=%s", w, sccDigest[w]))
 			if sccCfgDigest[w] != "" {
@@ -928,6 +970,9 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 			}
 			if sccCfgOverflow[w] {
 				overflowFlag = true
+			}
+			if sccCfgConflict[w] {
+				conflictFlag = true
 			}
 		}
 		for _, ur := range adjUnres[seed] {
@@ -949,6 +994,9 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		}
 		if overflowFlag {
 			res.hasConfigOverflow[seed] = true
+		}
+		if conflictFlag {
+			res.hasConfigConflict[seed] = true
 		}
 	}
 	return res
@@ -1002,15 +1050,17 @@ func scanVSCodeStringVars(s string, seenCfg map[string]bool, hasOtherExecVar *bo
 		}
 		start := i + idx
 		rest := s[start+2:]
-		end := strings.IndexByte(rest, '}')
+		end := vsCodeVarTokenEnd(rest)
 		if end < 0 {
+			// VS Code treats an unbalanced `${` as literal text and keeps scanning after it.
 			*hasOtherExecVar = true
-			return
+			i = start + 2
+			continue
 		}
 		body := rest[:end]
 		switch {
 		case strings.HasPrefix(body, "config:"):
-			key := strings.TrimSpace(strings.TrimPrefix(body, "config:"))
+			key := strings.TrimPrefix(body, "config:")
 			if key != "" {
 				seenCfg[key] = true
 			} else {
@@ -1025,16 +1075,34 @@ func scanVSCodeStringVars(s string, seenCfg map[string]bool, hasOtherExecVar *bo
 	}
 }
 
+// vsCodeVarTokenEnd mirrors VS Code's variable token scan (configurationResolverExpression):
+// braces nest, so `${config:a{b}.c}` is one token. rest starts right after "${".
+func vsCodeVarTokenEnd(rest string) int {
+	depth := 1
+	for j := 0; j < len(rest); j++ {
+		switch rest[j] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}
+
 const maxVSCodeConfigClosureKeys = 64
 
 // computeVSCodeConfigRefsDigest resolves `${config:<key>}` references transitively
 // through settingsTree (matching recursive `${config:...}` expansion in extraction)
 // and returns a fixed-size digest of all reached setting values, whether any reached
-// value contains an additional execution-affecting variable, and whether the closure
-// cap was exceeded (in which case callers must emit a VLT014 coverage finding).
-func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []string) (digest string, hasOtherExec bool, overflowed bool) {
+// value contains an additional execution-affecting variable, whether the closure
+// cap was exceeded, and whether a referenced key hit a setting conflict.
+func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []string) (digest string, hasOtherExec bool, overflowed bool, conflicted bool) {
 	if len(keys) == 0 {
-		return "", false, false
+		return "", false, false, false
 	}
 	visited := map[string]bool{}
 	queue := make([]string, 0, len(keys))
@@ -1064,7 +1132,7 @@ func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []st
 			}
 			if vsCodeKeyHitsConflict(settingsCache.conflicts, k) {
 				hasOtherExec = true
-				overflowed = true
+				conflicted = true
 				parts = append(parts, "<config-conflict>")
 				continue
 			}
@@ -1092,11 +1160,11 @@ func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []st
 			queue = append(queue, nk)
 		}
 	}
-	if overflowed {
-		// Reuse the lazily cached full-tree digest so many tasks sharing an
-		// overflowing config never re-serialize settingsTree per task.
+	if overflowed || conflicted {
+		// Reuse the lazily cached full-tree/raw digest so many tasks sharing an
+		// overflowing or conflicting config never re-serialize settings per task.
 		parts = append(parts, "<settings-digest>="+settingsCache.digest())
 	}
 	sort.Strings(parts)
-	return sha256Hex(strings.Join(parts, "\x00")), hasOtherExec, overflowed
+	return sha256Hex(strings.Join(parts, "\x00")), hasOtherExec, overflowed, conflicted
 }

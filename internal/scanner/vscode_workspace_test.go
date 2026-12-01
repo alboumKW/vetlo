@@ -1304,4 +1304,95 @@ func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
 			t.Fatalf("expected 1000 findings on big tasks.json, got %d", len(tfs))
 		}
 	})
+
+	t.Run("R3 ${config:} preserves whitespace and nested braces, catches empty/bracketed dotted conflicts, and scales O(key) on conflict-heavy settings", func(t *testing.T) {
+		// P1-1: Leading/trailing whitespace and nested braces in ${config:...} must NOT be trimmed or truncated.
+		wsSpaceBase := []byte(`{"folders":[{"path":"."}],"settings":{"myapp":{"cmd":"node safe.js"}," myapp":{"cmd":"node safe.js"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config: myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		wsSpaceHead := []byte(`{"folders":[{"path":"."}],"settings":{"myapp":{"cmd":"node safe.js"}," myapp":{"cmd":"node evil.js"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config: myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		fSB := ScanFile("a.code-workspace", wsSpaceBase)
+		fSH := ScanFile("a.code-workspace", wsSpaceHead)
+		if len(fSB) != 1 || len(fSH) != 1 || fSB[0].Fingerprint == fSH[0].Fingerprint {
+			t.Fatalf("leading space ${config: myapp.cmd} edit must change fingerprint: base=%+v head=%+v", fSB, fSH)
+		}
+
+		wsBraceBase := []byte(`{"folders":[{"path":"."}],"settings":{"my{x":{"cmd":"node safe.js"},"my{x}":{"cmd":"node safe.js"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:my{x}.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		wsBraceHead := []byte(`{"folders":[{"path":"."}],"settings":{"my{x":{"cmd":"node safe.js"},"my{x}":{"cmd":"node evil.js"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:my{x}.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		fBB := ScanFile("a.code-workspace", wsBraceBase)
+		fBH := ScanFile("a.code-workspace", wsBraceHead)
+		if len(fBB) != 1 || len(fBH) != 1 || fBB[0].Fingerprint == fBH[0].Fingerprint {
+			t.Fatalf("nested brace ${config:my{x}.cmd} edit must change fingerprint: base=%+v head=%+v", fBB, fBH)
+		}
+
+		// Hook extraction with leading-space ${config: myapp.script} must resolve the real key.
+		wsHook := []byte(`{"folders":[{"path":"."}],"settings":{"myapp":{"script":"decoy.js"}," myapp":{"script":"run.js"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"node ${workspaceFolder}/${config: myapp.script}","runOptions":{"runOn":"folderOpen"}}]}}`)
+		refs, err := ExtractHookRefs("a.code-workspace", wsHook)
+		if err != nil {
+			t.Fatalf("ExtractHookRefs(${config: myapp.script}) error: %v", err)
+		}
+		sawRunJS := false
+		for _, r := range refs {
+			if r.TargetPath == "run.js" {
+				sawRunJS = true
+			}
+		}
+		if !sawRunJS {
+			t.Fatalf("expected run.js resolved from ${config: myapp.script}, got %+v", refs)
+		}
+
+		// P1-2: Empty dot segments (myapp..cmd, .myapp.cmd, myapp.) and bracketed dotted keys ([a.b])
+		// must record conflict paths so ${config:...} fails closed with VLT014 + raw settings digest.
+		for _, tc := range []struct {
+			name string
+			base string
+			head string
+		}{
+			{
+				"double_dot",
+				`{"folders":[{"path":"."}],"settings":{"myapp":{"":{"cmd":"node safe.js"}}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:myapp..cmd}","runOptions":{"runOn":"folderOpen"}}]}}`,
+				`{"folders":[{"path":"."}],"settings":{"myapp":{"":{"cmd":"node safe.js"}},"myapp..cmd":"node evil.js"},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:myapp..cmd}","runOptions":{"runOn":"folderOpen"}}]}}`,
+			},
+			{
+				"leading_dot",
+				`{"folders":[{"path":"."}],"settings":{"":{"myapp":{"cmd":"node safe.js"}}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:.myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`,
+				`{"folders":[{"path":"."}],"settings":{"":{"myapp":{"cmd":"node safe.js"}},".myapp.cmd":"node evil.js"},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:.myapp.cmd}","runOptions":{"runOn":"folderOpen"}}]}}`,
+			},
+			{
+				"bracket_dotted",
+				`{"folders":[{"path":"."}],"settings":{"[a":{"b]":"node safe.js"}},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:[a.b]}","runOptions":{"runOn":"folderOpen"}}]}}`,
+				`{"folders":[{"path":"."}],"settings":{"[a":{"b]":"node safe.js"},"[a.b]":"node evil.js"},"tasks":{"version":"2.0.0","tasks":[{"label":"t","type":"shell","command":"${config:[a.b]}","runOptions":{"runOn":"folderOpen"}}]}}`,
+			},
+		} {
+			fb := ScanFile("a.code-workspace", []byte(tc.base))
+			fh := ScanFile("a.code-workspace", []byte(tc.head))
+			if !hasRule(fh, "VLT014", finding.SeverityHigh) {
+				t.Fatalf("%s: expected HIGH VLT014 on conflicted ${config:...}, got %+v", tc.name, fh)
+			}
+			if fb[0].Fingerprint == fh[0].Fingerprint {
+				t.Fatalf("%s: task fingerprint must change when conflicted key is added", tc.name)
+			}
+		}
+
+		// P1-3: Conflict lookup scaling with 10,000 non-security conflict pairs + 200 folderOpen tasks.
+		var confPairs []string
+		for i := 0; i < 10000; i++ {
+			confPairs = append(confPairs, fmt.Sprintf(`"c%d":1,"c%d.x":1`, i, i))
+		}
+		var confTasks []string
+		for i := 0; i < 200; i++ {
+			confTasks = append(confTasks, fmt.Sprintf(`{"label":"t%d","type":"shell","command":"echo ${config:safe%d}","runOptions":{"runOn":"folderOpen"}}`, i, i))
+		}
+		wsDoS := []byte(`{"folders":[{"path":"."}],"settings":{` + strings.Join(confPairs, ",") + `},"tasks":{"version":"2.0.0","tasks":[` + strings.Join(confTasks, ",") + `]}}`)
+		dosFS := ScanFile("dos.code-workspace", wsDoS)
+		if len(dosFS) != 200 {
+			t.Fatalf("expected 200 VLT006 findings (0 conflict VLT014 on unreferenced conflicts), got %d", len(dosFS))
+		}
+
+		// P3: Absolute Windows drive letter C:/Users/me/proj must not trigger ambiguous ADS VLT014.
+		if hasAmbiguousWindowsFolderSegment("C:/Users/me/proj") {
+			t.Fatalf("absolute Windows drive prefix C:/Users/me/proj should not be flagged as NTFS stream")
+		}
+		if !hasAmbiguousWindowsFolderSegment("C:/Users/me/sub::$DATA") {
+			t.Fatalf("NTFS stream after drive prefix must still be flagged")
+		}
+	})
 }

@@ -104,13 +104,14 @@ func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *
 	if inheritedObj != nil {
 		inheritedCfgKeys, inheritedOtherExec = extractVSCodeVarRefs(inheritedObj)
 	}
-	inheritedCfgDigest, inheritedCfgOtherExec, inheritedCfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, inheritedCfgKeys)
+	inheritedCfgDigest, inheritedCfgOtherExec, inheritedCfgOverflow, inheritedCfgConflict := computeVSCodeConfigRefsDigest(settingsCache, inheritedCfgKeys)
 	idx := newVSCodeTaskIndex(allTasks)
 	depSummary := computeVSCodeTaskDepDigests(idx, seedIndices, settingsCache)
 
 	out := make([]finding.Finding, 0, len(seedIndices))
 	var hasUnresolvedDep bool
 	hasConfigOverflow := inheritedCfgOverflow
+	hasConfigConflict := inheritedCfgConflict
 	for _, seed := range seedIndices {
 		x := allTasks[seed]
 		label, _ := x["label"].(string)
@@ -143,6 +144,9 @@ func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *
 			inheritedOtherExec || inheritedCfgOtherExec || len(inheritedCfgKeys) > 0
 		if depSummary.ownCfgOverflow[seed] || depSummary.hasConfigOverflow[seed] {
 			hasConfigOverflow = true
+		}
+		if depSummary.ownCfgConflict[seed] || depSummary.hasConfigConflict[seed] {
+			hasConfigConflict = true
 		}
 		var cfgParts []string
 		if d := depSummary.ownCfgDigest[seed]; d != "" {
@@ -203,6 +207,17 @@ func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *
 			Detail:      fmt.Sprintf("config variable expansion reached more than %d settings; inspect workspace settings manually", maxVSCodeConfigClosureKeys),
 			File:        relPath,
 			Fingerprint: "vscode-config-overflow=" + settingsCache.digest(),
+		})
+	}
+	if hasConfigConflict {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable references conflicting setting path",
+			Detail:      "workspace settings define conflicting dotted or nested keys for a referenced ${config:...} variable; inspect workspace settings manually",
+			File:        relPath,
+			Fingerprint: "vscode-config-conflict=" + settingsCache.digest(),
 		})
 	}
 	return out
@@ -520,6 +535,7 @@ func scanVSCodeSettingsTreeOpts(relPath string, settingsCache *vsCodeSettingsCac
 	tree := settingsCache.tree
 	var out []finding.Finding
 	var hasConfigOverflow bool
+	var hasConfigConflict bool
 	for _, key := range riskyVSCodeSettingKeys {
 		val, ok := lookupVSCodeSettingValue(tree, key)
 		if !ok || !isNonEmptyVSCodeSettingValue(key, val) {
@@ -527,12 +543,15 @@ func scanVSCodeSettingsTreeOpts(relPath string, settingsCache *vsCodeSettingsCac
 		}
 		rawValJSON, _ := json.Marshal(val)
 		cfgKeys, hasExecVar := extractVSCodeVarRefs(val)
-		cfgDigest, cfgOtherExec, cfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
+		cfgDigest, cfgOtherExec, cfgOverflow, cfgConflict := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
 		if cfgOtherExec {
 			hasExecVar = true
 		}
 		if cfgOverflow {
 			hasConfigOverflow = true
+		}
+		if cfgConflict {
+			hasConfigConflict = true
 		}
 		fpSuffix := ""
 		if cfgDigest != "" {
@@ -655,6 +674,17 @@ func scanVSCodeSettingsTreeOpts(relPath string, settingsCache *vsCodeSettingsCac
 			Fingerprint: "vscode-config-overflow=" + settingsCache.digest(),
 		})
 	}
+	if hasConfigConflict {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable references conflicting setting path",
+			Detail:      "workspace settings define conflicting dotted or nested keys for a referenced ${config:...} variable; inspect workspace settings manually",
+			File:        relPath,
+			Fingerprint: "vscode-config-conflict=" + settingsCache.digest(),
+		})
+	}
 	return out
 }
 
@@ -666,6 +696,7 @@ func scanMCPConfigMapWithSettings(relPath string, mcpMap map[string]any, setting
 	// Bind any ${config:...} values referenced by MCP servers and withhold allow_hooks
 	// approval when execution-affecting variables are present.
 	hasConfigOverflow := false
+	hasConfigConflict := false
 	for i := range findings {
 		if findings[i].RuleID != "VLT007" {
 			continue
@@ -689,7 +720,7 @@ func scanMCPConfigMapWithSettings(relPath string, mcpMap map[string]any, setting
 			continue
 		}
 		cfgKeys, hasExecVar := extractVSCodeVarRefs(srvObj)
-		cfgDigest, cfgOtherExec, cfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
+		cfgDigest, cfgOtherExec, cfgOverflow, cfgConflict := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
 		if cfgDigest != "" {
 			findings[i].Fingerprint += "|cfg=" + cfgDigest
 		}
@@ -698,6 +729,9 @@ func scanMCPConfigMapWithSettings(relPath string, mcpMap map[string]any, setting
 		}
 		if cfgOverflow {
 			hasConfigOverflow = true
+		}
+		if cfgConflict {
+			hasConfigConflict = true
 		}
 	}
 	if hasConfigOverflow {
@@ -709,6 +743,17 @@ func scanMCPConfigMapWithSettings(relPath string, mcpMap map[string]any, setting
 			Detail:      fmt.Sprintf("config variable expansion reached more than %d settings; inspect workspace settings manually", maxVSCodeConfigClosureKeys),
 			File:        relPath,
 			Fingerprint: "vscode-config-overflow=" + settingsCache.digest(),
+		})
+	}
+	if hasConfigConflict {
+		findings = append(findings, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable references conflicting setting path",
+			Detail:      "workspace settings define conflicting dotted or nested keys for a referenced ${config:...} variable; inspect workspace settings manually",
+			File:        relPath,
+			Fingerprint: "vscode-config-conflict=" + settingsCache.digest(),
 		})
 	}
 	return findings

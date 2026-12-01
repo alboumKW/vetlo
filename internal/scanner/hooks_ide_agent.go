@@ -570,13 +570,14 @@ func rewriteVSCodeWorkspaceString(s string, opts *vsCodeRewriteOpts, cfgDepth in
 		}
 		start := i + idx
 		rest := s[start+2:]
-		closeIdx := strings.IndexByte(rest, '}')
+		closeIdx := vsCodeVarTokenEnd(rest)
 		if closeIdx < 0 {
 			recordErr(errors.New("unterminated VS Code variable reference"))
-			if err := writeChunk(s[start:]); err != nil {
+			if err := writeChunk("${"); err != nil {
 				return "", err
 			}
-			break
+			i = start + 2
+			continue
 		}
 		body := rest[:closeIdx]
 		rawTok := s[start : start+2+closeIdx+1]
@@ -642,7 +643,7 @@ func rewriteVSCodeWorkspaceString(s string, opts *vsCodeRewriteOpts, cfgDepth in
 			}
 
 		case strings.HasPrefix(body, "config:"):
-			key := strings.TrimSpace(strings.TrimPrefix(body, "config:"))
+			key := strings.TrimPrefix(body, "config:")
 			if key == "" || cfgDepth >= 4 || activeCfg[key] {
 				recordErr(fmt.Errorf("unresolvable ${config:%s} variable", key))
 				if err := writeChunk(rawTok); err != nil {

@@ -1,8 +1,11 @@
 package scanner
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -386,6 +389,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	jobCh := make(chan scanJob, workers*2)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var yarnEnvQueue []yarnEnvTargetSpec
 
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -394,6 +398,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			var localFindings []finding.Finding
 			var localPackages []lockfile.Package
 			var localLocks []string
+			var localYarnEnvTargets []yarnEnvTargetSpec
 
 			for job := range jobCh {
 				data, err := readRegularFileFromRoot(safeDir, filepath.FromSlash(job.relPath), job.maxBytes)
@@ -437,12 +442,19 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				if fs := ScanFile(job.relPath, data); len(fs) > 0 {
 					localFindings = append(localFindings, fs...)
 				}
+				base := strings.ToLower(path.Base(job.relPath))
+				if isYarnRCYMLPath(base) {
+					localYarnEnvTargets = append(localYarnEnvTargets, extractCustomYarnEnvTargetsFromYML(job.relPath, data)...)
+				} else if isYarnEnvFilePath(base) {
+					localYarnEnvTargets = append(localYarnEnvTargets, extractCustomYarnEnvTargetsFromDotEnv(job.relPath, data)...)
+				}
 			}
 
 			mu.Lock()
 			res.Findings = append(res.Findings, localFindings...)
 			res.Packages = append(res.Packages, localPackages...)
 			res.Lockfiles = append(res.Lockfiles, localLocks...)
+			yarnEnvQueue = append(yarnEnvQueue, localYarnEnvTargets...)
 			mu.Unlock()
 		}()
 	}
@@ -452,6 +464,81 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	}
 	close(jobCh)
 	wg.Wait()
+
+	// Scan committed custom Yarn injected environment files (e.g. `.env.local` referenced by
+	// `injectEnvironmentFiles` or `YARN_INJECT_ENVIRONMENT_FILES`) through safeDir, bounded at 64.
+	if len(yarnEnvQueue) > 0 {
+		sort.Slice(yarnEnvQueue, func(i, j int) bool {
+			if yarnEnvQueue[i].sourceFile != yarnEnvQueue[j].sourceFile {
+				return yarnEnvQueue[i].sourceFile < yarnEnvQueue[j].sourceFile
+			}
+			return yarnEnvQueue[i].targetPath < yarnEnvQueue[j].targetPath
+		})
+		const maxDynamicYarnEnvScan = 64
+		visited := map[string]bool{}
+		scannedCount := 0
+		overflow := false
+		for qi := 0; qi < len(yarnEnvQueue); qi++ {
+			spec := yarnEnvQueue[qi]
+			if visited[spec.targetPath] || isYarnEnvFilePath(strings.ToLower(path.Base(spec.targetPath))) {
+				continue
+			}
+			visited[spec.targetPath] = true
+			relFS := filepath.FromSlash(spec.targetPath)
+			if safeDir.IsSymlink(relFS) {
+				res.Findings = append(res.Findings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Symlinked Yarn injected environment file skipped",
+					Detail:        fmt.Sprintf("referenced by %s; vetlo does not follow symlinks", spec.sourceFile),
+					File:          spec.targetPath,
+					CoverageCheck: "static",
+				})
+				continue
+			}
+			data, err := readRegularFileFromRoot(safeDir, relFS, maxScanFileBytes)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				res.Findings = append(res.Findings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Yarn injected environment file could not be read safely",
+					Detail:        fmt.Sprintf("referenced by %s: %v", spec.sourceFile, err),
+					File:          spec.targetPath,
+					CoverageCheck: "static",
+				})
+				continue
+			}
+			if scannedCount >= maxDynamicYarnEnvScan {
+				if !overflow {
+					overflow = true
+					res.Findings = append(res.Findings, finding.Finding{
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Yarn injected environment file scan exceeded safety limit",
+						Detail:        fmt.Sprintf("more than %d custom Yarn injected env files referenced; inspect remaining env files manually", maxDynamicYarnEnvScan),
+						File:          spec.sourceFile,
+						CoverageCheck: "static",
+					})
+				}
+				continue
+			}
+			scannedCount++
+			envFindings := scanYarnEnvFile(spec.targetPath, data)
+			if !shouldReadFile(spec.targetPath) {
+				envFindings = append(envFindings, scanHiddenUnicode(spec.targetPath, data)...)
+			}
+			for i := range envFindings {
+				if envFindings[i].RuleID == "VLT014" && envFindings[i].CoverageCheck == "" {
+					envFindings[i].CoverageCheck = "static"
+				}
+			}
+			res.Findings = append(res.Findings, envFindings...)
+			yarnEnvQueue = append(yarnEnvQueue, extractCustomYarnEnvTargetsFromDotEnv(spec.targetPath, data)...)
+		}
+	}
 
 	sort.Strings(res.Lockfiles)
 	res.Packages = lockfile.DeduplicateByFile(res.Packages)

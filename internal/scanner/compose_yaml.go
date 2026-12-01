@@ -328,7 +328,7 @@ func (p *composeYAML) properties() (yamlProperties, error) {
 		}
 		p.col += len(tok)
 		if rest := p.rest(); rest != "" && rest[0] != ' ' && rest[0] != '\t' &&
-			(v.tag != "" || !strings.ContainsRune(",]}", rune(rest[0]))) {
+			!strings.ContainsRune(",]}", rune(rest[0])) {
 			return props, fmt.Errorf("expected separation after YAML property")
 		}
 		p.spaces()
@@ -347,9 +347,11 @@ func validComposeAnchor(s string) bool {
 	return true
 }
 
-// Merge-changing tags cannot be applied to mounts inherited from earlier
-// files through the per-file extraction API. Reject them before returning any mounts.
-func (p *composeYAML) changesComposeMerge(tag string) bool {
+// resolvedTagURI resolves a YAML tag token using declared %TAG handles or standard defaults.
+func (p *composeYAML) resolvedTagURI(tag string) string {
+	if tag == "" || tag == "!" {
+		return tag
+	}
 	var raw string
 	if strings.HasPrefix(tag, "!<") {
 		raw = tag[2 : len(tag)-1]
@@ -367,11 +369,33 @@ func (p *composeYAML) changesComposeMerge(tag string) bool {
 		}
 		// Bound expansion even if a very long directive is used repeatedly.
 		if len(prefix)+len(tag)-cut > 3*len("tag:yaml.org,2002:merge") {
-			return false
+			return ""
 		}
 		raw = prefix + tag[cut:]
 	}
 	name, _ := url.PathUnescape(raw)
+	return name
+}
+
+// emptyTaggedNode returns the typed empty YAML node implied by an explicit tag
+// (for example `!!str` or `!` produces an empty string scalar `""`, matching js-yaml).
+func (p *composeYAML) emptyTaggedNode(props yamlProperties) composeYAMLNode {
+	switch p.resolvedTagURI(props.tag) {
+	case "tag:yaml.org,2002:str", "!":
+		return composeYAMLNode{kind: yamlScalar}
+	case "tag:yaml.org,2002:map":
+		return composeYAMLNode{kind: yamlMap, fields: make(map[string]composeYAMLNode)}
+	case "tag:yaml.org,2002:seq":
+		return composeYAMLNode{kind: yamlSeq}
+	default:
+		return composeYAMLNode{}
+	}
+}
+
+// Merge-changing tags cannot be applied to mounts inherited from earlier
+// files through the per-file extraction API. Reject them before returning any mounts.
+func (p *composeYAML) changesComposeMerge(tag string) bool {
+	name := p.resolvedTagURI(tag)
 	return name == "tag:yaml.org,2002:merge" || name == "!reset" || name == "!override"
 }
 
@@ -454,7 +478,7 @@ func (p *composeYAML) block(parent, depth int, pending yamlProperties, collectio
 		p.next()
 		p.skipBlank()
 		if p.boundary() || p.col <= parent && !(p.col == parent && yamlIndicator(p.rest(), "-")) {
-			return n, nil
+			return p.emptyTaggedNode(props), nil
 		}
 		value, err := p.block(parent, depth+1, props, true)
 		value.detached = true
@@ -856,7 +880,7 @@ func (p *composeYAML) flowNode(depth int) (composeYAMLNode, error) {
 		}
 	}
 	if props != (yamlProperties{}) && strings.ContainsRune(",]}", rune(p.rest()[0])) {
-		return n, nil // A property can describe an empty flow node.
+		return p.emptyTaggedNode(props), nil // A property can describe an empty flow node.
 	}
 	n, err := p.inline(depth, true)
 	if props != (yamlProperties{}) && n.kind == yamlAlias {

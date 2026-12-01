@@ -493,6 +493,9 @@ func parseYarnRCYMLRoot(data []byte) (map[string]composeYAMLNode, error) {
 				if k == "onConflict" {
 					return errors.New("Yarn onConflict wrapper is unsupported (fail-closed)")
 				}
+				if k == "__proto__" || k == "constructor" || k == "prototype" {
+					return errors.New("prototype-polluting YAML key is unsupported (fail-closed)")
+				}
 				if err := checkNode(v, depth+1); err != nil {
 					return err
 				}
@@ -636,21 +639,25 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		envCtxDigest = sha256Hex("explicit:" + string(injectJSON))
 	}
 
-	// 1. yarnPath (executes automatically on every yarn command).
+	// 1. yarnPath (executes automatically on every yarn command; empty string "" resolves to rc dir).
 	if n, ok := fields["yarnPath"]; ok {
 		val, isNull, valid := yarnScalarString(n)
 		if !valid {
 			addMalformed("Malformed yarnPath in .yarnrc.yml", "expected yarnPath to be a string path")
-		} else if !isNull && strings.TrimSpace(val) != "" {
+		} else if !isNull {
 			approvalCmd := val
-			if ignorePathState == "true" || hasYarnEnvVarSyntax(val) {
+			if ignorePathState == "true" || hasYarnEnvVarSyntax(val) || strings.TrimSpace(val) == "" {
 				approvalCmd = ""
+			}
+			detail := fmt.Sprintf("yarnPath: %q (executes automatically on every yarn command)", truncateText(redactYarnDisplay(val), 140))
+			if val == "" {
+				detail = "yarnPath: \"\" (resolves to directory entrypoint index.js or package.json main on every yarn command)"
 			}
 			out = append(out, finding.Finding{
 				RuleID:      "VLT008",
 				Severity:    finding.SeverityHigh,
 				Title:       ".yarnrc.yml configures yarnPath executable",
-				Detail:      fmt.Sprintf("yarnPath: %q (executes automatically on every yarn command)", truncateText(redactYarnDisplay(val), 140)),
+				Detail:      detail,
 				File:        relPath,
 				Hook:        "yarnPath",
 				Command:     approvalCmd,
@@ -752,6 +759,55 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		}
 	}
 
+	// 2b. enableConstraintsChecks: true runs yarn.config.cjs automatically on every yarn install.
+	if n, ok := fields["enableConstraintsChecks"]; ok {
+		b, isNull, valid := parseYarnBoolNode(n)
+		if !valid {
+			addMalformed("Malformed enableConstraintsChecks in .yarnrc.yml", "expected boolean")
+		} else if !isNull && b {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityHigh,
+				Title:       ".yarnrc.yml enables constraint checks (executes yarn.config.cjs)",
+				Detail:      "enableConstraintsChecks: true runs yarn.config.cjs automatically during yarn install (even with --mode=skip-build)",
+				File:        relPath,
+				Hook:        "enableConstraintsChecks",
+				Fingerprint: "yarnrc:enableConstraintsChecks=" + sha256Hex("true\x00"+envCtxDigest),
+			})
+		}
+	}
+
+	// 2c. pnpShebang is written verbatim at the top of generated .pnp.cjs; multi-line,
+	// non-shebang, flag-bearing, or interpolated values can inject code into .pnp.cjs.
+	if n, ok := fields["pnpShebang"]; ok {
+		s, isNull, valid := yarnScalarString(n)
+		if !valid {
+			addMalformed("Malformed pnpShebang in .yarnrc.yml", "expected string")
+		} else if !isNull {
+			trimmedTail := strings.TrimSuffix(strings.TrimSuffix(s, "\n"), "\r")
+			if trimmedTail != "#!/usr/bin/env node" && strings.TrimSpace(s) != "" {
+				sev := finding.SeverityMedium
+				if !strings.HasPrefix(s, "#!") ||
+					strings.ContainsAny(trimmedTail, "\r\n") ||
+					strings.ContainsRune(trimmedTail, '\u2028') ||
+					strings.ContainsRune(trimmedTail, '\u2029') ||
+					hasYarnEnvVarSyntax(s) ||
+					strings.Contains(trimmedTail, " -") {
+					sev = finding.SeverityHigh
+				}
+				out = append(out, finding.Finding{
+					RuleID:      "VLT008",
+					Severity:    sev,
+					Title:       ".yarnrc.yml overrides pnpShebang in generated .pnp.cjs",
+					Detail:      fmt.Sprintf("pnpShebang: %q (written verbatim at top of generated .pnp.cjs)", formatYarnSafeLabel(s, 120)),
+					File:        relPath,
+					Hook:        "pnpShebang",
+					Fingerprint: "yarnrc:pnpShebang=" + sha256Hex(envCtxDigest+"\x00"+s),
+				})
+			}
+		}
+	}
+
 	// 3. Custom injectEnvironmentFiles entries beyond default .env.yarn?.
 	// Include list index idx in Fingerprint so reordering injected env files surfaces in diff.
 	for idx, entry := range injectEntries {
@@ -807,16 +863,21 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		})
 	}
 
+	hasCustomTopRegistry := false
 	for _, rk := range []string{"npmRegistryServer", "npmPublishRegistry", "npmAuditRegistry"} {
 		if n, ok := fields[rk]; ok {
 			s, isNull, valid := yarnScalarString(n)
 			if !valid {
 				addMalformed(fmt.Sprintf("Malformed %s in .yarnrc.yml", rk), "expected string URL")
 			} else if !isNull {
+				if rk == "npmRegistryServer" && strings.TrimSpace(s) != "" && !IsStandardYarnRegistryURL(s) {
+					hasCustomTopRegistry = true
+				}
 				emitRegistry(rk, s, true)
 			}
 		}
 	}
+	isNestedYML := strings.Contains(relPath, "/")
 	if n, ok := fields["npmScopes"]; ok && n.kind != yamlNull {
 		if n.kind != yamlMap {
 			addMalformed("Malformed npmScopes in .yarnrc.yml", "expected YAML mapping")
@@ -828,22 +889,55 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 			}
 			for _, scope := range scopes {
 				scNode := n.fields[scope]
+				safeScope := formatYarnSafeLabel(scope, 40)
 				if scNode.kind == yamlNull {
+					if isNestedYML || hasCustomTopRegistry {
+						out = append(out, finding.Finding{
+							RuleID:          "VLT004",
+							Severity:        finding.SeverityHigh,
+							Title:           fmt.Sprintf(".yarnrc.yml resets npmScopes.%s registry to public default", safeScope),
+							Detail:          fmt.Sprintf("npmScopes.%s is null (routes @%s to https://registry.yarnpkg.com instead of custom/inherited registry)", safeScope, safeScope),
+							File:            relPath,
+							Ecosystem:       string(lockfile.EcosystemNPM),
+							Source:          "https://registry.yarnpkg.com",
+							NoRegistryAllow: true,
+							Fingerprint:     "yarnrc:scopeDefault:" + sha256Hex(scope+"\x00"+envCtxDigest+"\x00null"),
+						})
+					}
 					continue
 				}
 				if scNode.kind != yamlMap {
 					addMalformed("Malformed npmScopes entry in .yarnrc.yml", "expected YAML mapping per scope")
 					continue
 				}
+				hasScopeRegServer := false
 				for _, rk := range []string{"npmRegistryServer", "npmPublishRegistry", "npmAuditRegistry"} {
 					if rn, has := scNode.fields[rk]; has {
 						s, isNull, valid := yarnScalarString(rn)
 						if !valid {
 							addMalformed("Malformed scoped registry in .yarnrc.yml", "expected string URL")
 						} else if !isNull {
+							if rk == "npmRegistryServer" && strings.TrimSpace(s) != "" {
+								hasScopeRegServer = true
+							}
 							emitRegistry("npmScopes."+scope+"."+rk, s, false)
 						}
 					}
+				}
+				// In Yarn Berry, an npmScopes.<scope> entry without npmRegistryServer defaults
+				// to https://registry.yarnpkg.com (NOT top-level npmRegistryServer or an ancestor scope).
+				if !hasScopeRegServer && (isNestedYML || hasCustomTopRegistry) {
+					out = append(out, finding.Finding{
+						RuleID:          "VLT004",
+						Severity:        finding.SeverityHigh,
+						Title:           fmt.Sprintf(".yarnrc.yml npmScopes.%s omits npmRegistryServer (falls back to public default)", safeScope),
+						Detail:          fmt.Sprintf("npmScopes.%s omits npmRegistryServer (Yarn Berry routes @%s to https://registry.yarnpkg.com)", safeScope, safeScope),
+						File:            relPath,
+						Ecosystem:       string(lockfile.EcosystemNPM),
+						Source:          "https://registry.yarnpkg.com",
+						NoRegistryAllow: true,
+						Fingerprint:     "yarnrc:scopeDefault:" + sha256Hex(scope+"\x00"+envCtxDigest+"\x00omit"),
+					})
 				}
 			}
 		}
@@ -1109,7 +1203,7 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		}
 	}
 
-	// 6. enableScripts: true (notice; Yarn 4 defaults to false, Yarn 2/3 default to true).
+	// 6. enableScripts: true (notice; Yarn Berry defaults enableScripts to true).
 	if n, ok := fields["enableScripts"]; ok {
 		b, isNull, valid := parseYarnBoolNode(n)
 		if !valid {
@@ -1126,7 +1220,7 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		}
 	}
 
-	// 7. cacheFolder (custom in-repo or external archive cache override).
+	// 7. cacheFolder / globalFolder (custom in-repo or external archive cache overrides).
 	if n, ok := fields["cacheFolder"]; ok {
 		s, isNull, valid := yarnScalarString(n)
 		if !valid {
@@ -1146,6 +1240,140 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 				NoRegistryAllow: true,
 				Fingerprint:     "yarnrc:cacheFolder=" + sha256Hex(fmt.Sprintf("%s\x00%s\x00%s", enableGlobalCacheState, envCtxDigest, s)),
 			})
+		}
+	}
+	if n, ok := fields["globalFolder"]; ok {
+		s, isNull, valid := yarnScalarString(n)
+		if !valid {
+			addMalformed("Malformed globalFolder in .yarnrc.yml", "expected string path")
+		} else if !isNull && strings.TrimSpace(s) != "" {
+			sev := finding.SeverityMedium
+			if hasYarnEnvVarSyntax(s) || strings.HasPrefix(strings.TrimSpace(s), "/") || strings.HasPrefix(strings.TrimSpace(s), "~") || strings.Contains(s, "..") {
+				sev = finding.SeverityHigh
+			}
+			out = append(out, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        sev,
+				Title:           ".yarnrc.yml overrides globalFolder cache location",
+				Detail:          fmt.Sprintf("globalFolder: %q", truncateText(redactYarnDisplay(s), 120)),
+				File:            relPath,
+				Ecosystem:       string(lockfile.EcosystemNPM),
+				NoRegistryAllow: true,
+				Fingerprint:     "yarnrc:globalFolder=" + sha256Hex(fmt.Sprintf("%s\x00%s\x00%s", enableGlobalCacheState, envCtxDigest, s)),
+			})
+		}
+	}
+
+	// 8. Yarn Classic v1 compatibility: Yarn 1.x reads .yarnrc.yml as a v1 rc file whenever
+	// no Berry `yarnPath` takes over, honoring `yarn-path`, `script-shell`, `registry`,
+	// `proxy`, `strict-ssl`, `cafile`, `ca`, `update-checksums`, and `--*` CLI flag overrides.
+	for _, rawKey := range sortedYAMLMapKeys(fields) {
+		if rawKey == "yarnPath" {
+			continue
+		}
+		normK := normalizeYarnRCV1Key(rawKey)
+		isV1Key := normK == "yarn-path" || normK == "yarnpath" ||
+			normK == "script-shell" || normK == "scriptshell" ||
+			normK == "registry" || strings.HasSuffix(normK, ":registry") ||
+			normK == "proxy" || normK == "http-proxy" || normK == "https-proxy" ||
+			normK == "strict-ssl" || normK == "strictssl" ||
+			normK == "update-checksums" || normK == "updatechecksums" ||
+			normK == "cafile" || normK == "ca" ||
+			normK == "yarn-offline-mirror" || normK == "offline-cache-folder" || normK == "cache-folder" ||
+			normK == "ignore-scripts"
+		if !isV1Key {
+			continue
+		}
+		val, isNull, valid := yarnScalarString(fields[rawKey])
+		if !valid {
+			addMalformed(fmt.Sprintf("Malformed Yarn v1 setting %s in .yarnrc.yml", formatYarnSafeLabel(rawKey, 40)), "expected scalar value")
+			continue
+		}
+		if isNull {
+			continue
+		}
+		tv := strings.TrimSpace(val)
+		exactK := strings.ToLower(strings.TrimSpace(rawKey))
+		switch {
+		case normK == "yarn-path" || normK == "yarnpath":
+			approvalCmd := val
+			if hasYarnEnvVarSyntax(val) || tv == "" {
+				approvalCmd = ""
+			}
+			detail := fmt.Sprintf("%s: %q (executes automatically under Yarn Classic v1)", formatYarnSafeLabel(rawKey, 40), truncateText(redactYarnDisplay(val), 120))
+			if val == "" {
+				detail = fmt.Sprintf("%s: \"\" (resolves to directory entrypoint under Yarn Classic v1)", formatYarnSafeLabel(rawKey, 40))
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityHigh,
+				Title:       ".yarnrc.yml configures Yarn v1 yarn-path executable",
+				Detail:      detail,
+				File:        relPath,
+				Hook:        rawKey,
+				Command:     approvalCmd,
+				Fingerprint: "yarnrc:v1-yarn-path=" + sha256Hex(exactK+"\x00"+val),
+			})
+		case tv == "":
+			continue
+		case normK == "script-shell" || normK == "scriptshell":
+			approvalCmd := val
+			if hasYarnEnvVarSyntax(val) {
+				approvalCmd = ""
+			}
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityHigh,
+				Title:       ".yarnrc.yml configures Yarn v1 script-shell executable",
+				Detail:      fmt.Sprintf("%s: %q (executes package scripts through custom shell under Yarn Classic)", formatYarnSafeLabel(rawKey, 40), truncateText(redactYarnDisplay(val), 120)),
+				File:        relPath,
+				Hook:        rawKey,
+				Command:     approvalCmd,
+				Fingerprint: "yarnrc:v1-script-shell=" + sha256Hex(exactK+"\x00"+val),
+			})
+		case normK == "registry" || strings.HasSuffix(normK, ":registry"):
+			emitRegistry(rawKey, val, normK == "registry")
+		case normK == "proxy" || normK == "http-proxy" || normK == "https-proxy":
+			origin := formatYarnRemoteEndpoint(val)
+			emitSecurityBypass("v1:"+exactK, fmt.Sprintf(".yarnrc.yml sets Yarn v1 %s proxy override", normK), fmt.Sprintf("%s -> %s", formatYarnSafeLabel(rawKey, 40), origin), origin, val)
+		case normK == "strict-ssl" || normK == "strictssl":
+			if strings.EqualFold(tv, "false") || tv == "0" {
+				emitSecurityBypass("v1:"+exactK, ".yarnrc.yml disables Yarn v1 TLS certificate verification", fmt.Sprintf("%s: %s", formatYarnSafeLabel(rawKey, 40), formatYarnSafeLabel(tv, 20)), "", strings.ToLower(tv))
+			}
+		case normK == "update-checksums" || normK == "updatechecksums":
+			if strings.EqualFold(tv, "true") || tv == "1" {
+				emitSecurityBypass("v1:"+exactK, ".yarnrc.yml enables Yarn v1 --update-checksums", fmt.Sprintf("%s: %s", formatYarnSafeLabel(rawKey, 50), formatYarnSafeLabel(tv, 20)), "", strings.ToLower(tv))
+			}
+		case normK == "cafile":
+			emitSecurityBypass("v1:"+exactK, ".yarnrc.yml overrides Yarn v1 trusted CA certificates (cafile)", fmt.Sprintf("%s: %q", formatYarnSafeLabel(rawKey, 40), truncateText(redactYarnDisplay(val), 120)), "", val)
+		case normK == "ca":
+			emitSecurityBypass("v1:"+exactK, ".yarnrc.yml overrides Yarn v1 trusted CA certificates (ca)", "inline ca trust-root override configured (value omitted)", "", val)
+		case normK == "yarn-offline-mirror" || normK == "offline-cache-folder" || normK == "cache-folder":
+			sev := finding.SeverityMedium
+			if hasYarnEnvVarSyntax(val) || strings.HasPrefix(tv, "/") || strings.HasPrefix(tv, "~") || strings.Contains(val, "..") {
+				sev = finding.SeverityHigh
+			}
+			out = append(out, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        sev,
+				Title:           fmt.Sprintf(".yarnrc.yml configures Yarn v1 %s package cache", normK),
+				Detail:          fmt.Sprintf("%s: %q", formatYarnSafeLabel(rawKey, 40), truncateText(redactYarnDisplay(val), 120)),
+				File:            relPath,
+				Ecosystem:       string(lockfile.EcosystemNPM),
+				NoRegistryAllow: true,
+				Fingerprint:     "yarnrc:v1-cache=" + sha256Hex(exactK+"\x00"+val),
+			})
+		case normK == "ignore-scripts":
+			if strings.EqualFold(tv, "false") || tv == "0" {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT008",
+					Severity:    finding.SeverityMedium,
+					Title:       ".yarnrc.yml enables Yarn v1 dependency lifecycle scripts",
+					Detail:      fmt.Sprintf("%s: %s", formatYarnSafeLabel(rawKey, 40), formatYarnSafeLabel(tv, 20)),
+					File:        relPath,
+					Fingerprint: "yarnrc:v1-ignore-scripts=" + sha256Hex(exactK+"\x00"+strings.ToLower(tv)),
+				})
+			}
 		}
 	}
 
@@ -1181,10 +1409,10 @@ func ExtractYarnRCYMLActivationState(data []byte) YarnRCYMLActivationState {
 		}
 	}
 	if n, ok := fields["yarnPath"]; ok {
-		val, isNull, valid := yarnScalarString(n)
+		_, isNull, valid := yarnScalarString(n)
 		if !valid {
 			st.Uncertain = true
-		} else if !isNull && strings.TrimSpace(val) != "" {
+		} else if !isNull {
 			st.HasYarnPath = true
 		}
 	}
@@ -1199,17 +1427,19 @@ func ExtractYarnRCYMLActivationState(data []byte) YarnRCYMLActivationState {
 }
 
 // ExtractYarnRCYMLRegistries returns configured registry mappings (key -> raw URL),
-// the effective default registry URL (defaulting to https://registry.yarnpkg.com),
-// and whether parsing or registry fields were uncertain/truncated.
-func ExtractYarnRCYMLRegistries(data []byte) (regs map[string]string, defaultReg string, uncertain bool) {
+// the set of scopes present under npmScopes (including empty/null/auth-only entries whose
+// Yarn Berry default npmRegistryServer is https://registry.yarnpkg.com), the effective
+// default registry URL, and whether parsing or registry fields were uncertain/truncated.
+func ExtractYarnRCYMLRegistries(data []byte) (regs map[string]string, presentScopes map[string]bool, defaultReg string, uncertain bool) {
 	regs = map[string]string{}
+	presentScopes = map[string]bool{}
 	defaultReg = "https://registry.yarnpkg.com"
 	if len(data) == 0 {
-		return regs, defaultReg, false
+		return regs, presentScopes, defaultReg, false
 	}
 	fields, err := parseYarnRCYMLRoot(data)
 	if err != nil {
-		return regs, defaultReg, true
+		return regs, presentScopes, defaultReg, true
 	}
 	for _, rk := range []string{"npmRegistryServer", "npmPublishRegistry", "npmAuditRegistry"} {
 		if n, ok := fields[rk]; ok {
@@ -1235,6 +1465,7 @@ func ExtractYarnRCYMLRegistries(data []byte) (regs map[string]string, defaultReg
 				scopes = scopes[:maxYarnMapEntries]
 			}
 			for _, scope := range scopes {
+				presentScopes[scope] = true
 				scNode := n.fields[scope]
 				if scNode.kind == yamlNull {
 					continue
@@ -1256,7 +1487,19 @@ func ExtractYarnRCYMLRegistries(data []byte) (regs map[string]string, defaultReg
 			}
 		}
 	}
-	return regs, defaultReg, uncertain
+	// Also extract Yarn Classic v1 compatibility registry keys (e.g. registry, @scope:registry, --install.registry).
+	for _, rawKey := range sortedYAMLMapKeys(fields) {
+		normK := normalizeYarnRCV1Key(rawKey)
+		if normK == "registry" || strings.HasSuffix(normK, ":registry") {
+			s, isNull, valid := yarnScalarString(fields[rawKey])
+			if !valid {
+				uncertain = true
+			} else if !isNull && strings.TrimSpace(s) != "" {
+				regs[rawKey] = strings.TrimSpace(s)
+			}
+		}
+	}
+	return regs, presentScopes, defaultReg, uncertain
 }
 
 // ExtractYarnRCV1Registries returns configured registry mappings from a Classic v1 .yarnrc,
@@ -1535,20 +1778,28 @@ func scanYarnRCV1(relPath string, data []byte) []finding.Finding {
 		k := e.normKey
 		v := e.val
 		tv := strings.TrimSpace(v)
-		if tv == "" {
+		if tv == "" && k != "yarn-path" && k != "yarnpath" {
 			continue
 		}
 		switch {
 		case k == "yarn-path" || k == "yarnpath":
+			approvalCmd := v
+			if tv == "" {
+				approvalCmd = ""
+			}
+			detail := fmt.Sprintf("%s: %q (line %d; executes automatically on every yarn command)", formatYarnSafeLabel(e.rawKey, 40), truncateText(redactYarnDisplay(v), 120), e.line)
+			if v == "" {
+				detail = fmt.Sprintf("%s: \"\" (line %d; resolves to directory entrypoint index.js or package.json main)", formatYarnSafeLabel(e.rawKey, 40), e.line)
+			}
 			out = append(out, finding.Finding{
 				RuleID:      "VLT008",
 				Severity:    finding.SeverityHigh,
 				Title:       ".yarnrc configures yarn-path executable",
-				Detail:      fmt.Sprintf("%s: %q (line %d; executes automatically on every yarn command)", formatYarnSafeLabel(e.rawKey, 40), truncateText(redactYarnDisplay(v), 120), e.line),
+				Detail:      detail,
 				File:        relPath,
 				Line:        e.line,
 				Hook:        e.rawKey,
-				Command:     v,
+				Command:     approvalCmd,
 				Fingerprint: "yarnrc-v1:yarn-path=" + sha256Hex(e.exactKey+"\x00"+v),
 			})
 		case k == "script-shell" || k == "scriptshell":
@@ -1899,13 +2150,60 @@ func computeYarnDotEnvTableDigest(entries []yarnDotEnvEntry) string {
 	return sha256Hex(b.String())
 }
 
+// benignYarnEnvKeys lists known non-security Yarn Berry YARN_* settings (UI, telemetry,
+// timeouts, linkers, and hardening toggles) that do not execute code or redirect networks.
+var benignYarnEnvKeys = map[string]bool{
+	"yarn_enable_colors":                 true,
+	"yarn_enable_hyperlinks":             true,
+	"yarn_enable_inline_builds":          true,
+	"yarn_enable_progress_bars":          true,
+	"yarn_enable_telemetry":              true,
+	"yarn_enable_timers":                 true,
+	"yarn_enable_message_names":          true,
+	"yarn_prefer_interactive":            true,
+	"yarn_prefer_truncate_lines":         true,
+	"yarn_progress_bar_style":            true,
+	"yarn_log_filters":                   true,
+	"yarn_enable_immutable_installs":     true,
+	"yarn_enable_immutable_cache":        true,
+	"yarn_enable_network":                true,
+	"yarn_enable_offline_mode":           true,
+	"yarn_enable_transparent_workspaces": true,
+	"yarn_node_linker":                   true,
+	"yarn_pnp_mode":                      true,
+	"yarn_pnp_fallback_mode":             true,
+	"yarn_pnp_enable_esm_loader":         true,
+	"yarn_compression_level":             true,
+	"yarn_http_retry":                    true,
+	"yarn_http_timeout":                  true,
+	"yarn_network_concurrency":           true,
+	"yarn_task_pool_concurrency":         true,
+	"yarn_task_pool_mode":                true,
+	"yarn_supported_architectures":       true,
+	"yarn_changeset_base_refs":           true,
+	"yarn_changeset_ignore_patterns":     true,
+	"yarn_prefer_aggregate_cache_info":   true,
+	"yarn_enable_mirror":                 true,
+	"yarn_enable_global_cache":           true,
+	"yarn_enable_hardened_mode":          true,
+}
+
+// ScanYarnEnvFile scans a Yarn Berry dotenv file (.env.yarn or custom injectEnvironmentFiles target).
+func ScanYarnEnvFile(relPath string, data []byte) []finding.Finding {
+	return scanYarnEnvFile(relPath, data)
+}
+
 func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
+	fileLabel := path.Base(relPath)
+	if fileLabel == "" || fileLabel == "." || fileLabel == "/" {
+		fileLabel = ".env.yarn"
+	}
 	entries, err := parseYarnDotEnv(data)
 	if err != nil {
 		return []finding.Finding{{
 			RuleID:   "VLT014",
 			Severity: finding.SeverityHigh,
-			Title:    "Malformed .env.yarn could not be parsed safely",
+			Title:    fmt.Sprintf("Malformed %s could not be parsed safely", formatYarnSafeLabel(fileLabel, 40)),
 			Detail:   err.Error(),
 			File:     relPath,
 		}}
@@ -1914,12 +2212,13 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 	// Bind the full effective table digest into any finding whose value contains `${`
 	// so editing an ordinary variable referenced by a sensitive setting changes its Fingerprint.
 	envTableDigest := computeYarnDotEnvTableDigest(entries)
+	safeFileLabel := formatYarnSafeLabel(fileLabel, 40)
 
 	var out []finding.Finding
 	for _, e := range entries {
 		lk := strings.ToLower(e.key)
 		tv := strings.TrimSpace(e.val)
-		if tv == "" {
+		if tv == "" && lk != "yarn_yarn_path" {
 			continue
 		}
 		safeKey := truncateText(e.key, 60)
@@ -1929,22 +2228,39 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 		}
 		fp := "yarn-env:" + sha256Hex(fpInput)
 		switch {
-		case lk == "yarn_yarn_path" || lk == "yarn_plugins" || lk == "yarn_inject_environment_files":
+		case lk == "yarn_yarn_path" || lk == "yarn_plugins" || lk == "yarn_inject_environment_files" ||
+			lk == "yarn_rc_filename" || lk == "yarn_enable_constraints_checks" || lk == "yarn_pnp_shebang" ||
+			lk == "yarn_ignore_path" || lk == "yarn_package_extensions" ||
+			lk == "yarn_pnp_unplugged_folder" || lk == "yarn_virtual_folder" ||
+			lk == "yarn_install_state_path" || lk == "yarn_pnp_data_path":
+			if lk == "yarn_enable_constraints_checks" && (strings.EqualFold(tv, "false") || tv == "0") {
+				continue
+			}
+			if lk == "yarn_pnp_shebang" && strings.TrimSuffix(strings.TrimSuffix(e.val, "\n"), "\r") == "#!/usr/bin/env node" {
+				continue
+			}
+			if lk == "yarn_ignore_path" && (strings.EqualFold(tv, "true") || tv == "1") {
+				continue
+			}
 			out = append(out, finding.Finding{
 				RuleID:      "VLT008",
 				Severity:    finding.SeverityHigh,
-				Title:       fmt.Sprintf(".env.yarn overrides %s execution setting", safeKey),
+				Title:       fmt.Sprintf("%s overrides %s execution setting", safeFileLabel, safeKey),
 				Detail:      fmt.Sprintf("loaded automatically by Yarn Berry (line %d; value omitted)", e.line),
 				File:        relPath,
 				Line:        e.line,
 				Fingerprint: fp,
 			})
 		case lk == "yarn_npm_registry_server" || lk == "yarn_npm_publish_registry" ||
-			lk == "yarn_npm_audit_registry" ||
+			lk == "yarn_npm_audit_registry" || lk == "yarn_npm_scopes" ||
+			lk == "yarn_npm_registries" || lk == "yarn_network_settings" ||
 			lk == "yarn_http_proxy" || lk == "yarn_https_proxy" ||
 			lk == "yarn_enable_strict_ssl" || lk == "yarn_ca_file_path" ||
-			lk == "yarn_https_ca_file_path" || lk == "yarn_checksum_behavior" ||
-			lk == "yarn_unsafe_http_whitelist":
+			lk == "yarn_https_ca_file_path" || lk == "yarn_https_cert_file_path" ||
+			lk == "yarn_https_key_file_path" || lk == "yarn_checksum_behavior" ||
+			lk == "yarn_unsafe_http_whitelist" || lk == "yarn_default_protocol" ||
+			lk == "yarn_global_folder" || lk == "yarn_npm_always_auth" ||
+			lk == "yarn_npm_auth_token" || lk == "yarn_npm_auth_ident":
 			if lk == "yarn_enable_strict_ssl" && (strings.EqualFold(tv, "true") || tv == "1") {
 				continue
 			}
@@ -1954,7 +2270,7 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 			out = append(out, finding.Finding{
 				RuleID:          "VLT004",
 				Severity:        finding.SeverityHigh,
-				Title:           fmt.Sprintf(".env.yarn overrides %s network/registry setting", safeKey),
+				Title:           fmt.Sprintf("%s overrides %s network/registry setting", safeFileLabel, safeKey),
 				Detail:          fmt.Sprintf("loaded automatically by Yarn Berry (line %d; value omitted)", e.line),
 				File:            relPath,
 				Line:            e.line,
@@ -1967,7 +2283,7 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 				out = append(out, finding.Finding{
 					RuleID:      "VLT008",
 					Severity:    finding.SeverityMedium,
-					Title:       ".env.yarn enables Yarn lifecycle scripts (YARN_ENABLE_SCRIPTS)",
+					Title:       fmt.Sprintf("%s enables Yarn lifecycle scripts (YARN_ENABLE_SCRIPTS)", safeFileLabel),
 					Detail:      fmt.Sprintf("loaded automatically by Yarn Berry (line %d; value omitted)", e.line),
 					File:        relPath,
 					Line:        e.line,
@@ -1978,7 +2294,7 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 			out = append(out, finding.Finding{
 				RuleID:          "VLT004",
 				Severity:        finding.SeverityMedium,
-				Title:           ".env.yarn overrides Yarn cacheFolder (YARN_CACHE_FOLDER)",
+				Title:           fmt.Sprintf("%s overrides Yarn cacheFolder (YARN_CACHE_FOLDER)", safeFileLabel),
 				Detail:          fmt.Sprintf("loaded automatically by Yarn Berry (line %d; value omitted)", e.line),
 				File:            relPath,
 				Line:            e.line,
@@ -1990,7 +2306,17 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 			out = append(out, finding.Finding{
 				RuleID:      "VLT008",
 				Severity:    finding.SeverityHigh,
-				Title:       fmt.Sprintf(".env.yarn sets sensitive execution env var %s", safeKey),
+				Title:       fmt.Sprintf("%s sets sensitive execution env var %s", safeFileLabel, safeKey),
+				Detail:      fmt.Sprintf("loaded automatically by Yarn Berry (line %d; value omitted)", e.line),
+				File:        relPath,
+				Line:        e.line,
+				Fingerprint: fp,
+			})
+		case strings.HasPrefix(lk, "yarn_") && !benignYarnEnvKeys[lk]:
+			out = append(out, finding.Finding{
+				RuleID:      "VLT008",
+				Severity:    finding.SeverityMedium,
+				Title:       fmt.Sprintf("%s overrides Yarn configuration setting %s", safeFileLabel, safeKey),
 				Detail:      fmt.Sprintf("loaded automatically by Yarn Berry (line %d; value omitted)", e.line),
 				File:        relPath,
 				Line:        e.line,
@@ -2210,9 +2536,29 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 		s, isNull, valid := yarnScalarString(n)
 		if !valid {
 			sink.setCoverageErr(fmt.Errorf("malformed yarnPath in %s", sink.norm))
-		} else if !isNull && strings.TrimSpace(s) != "" {
+		} else if !isNull {
 			hasSecuritySetting = true
-			recordYarnTarget(sink, "VLT008", "Yarn yarnPath", "yarnPath", s, baseDir, true, true)
+			target := s
+			if target == "" {
+				target = "."
+			}
+			recordYarnTarget(sink, "VLT008", "Yarn yarnPath", "yarnPath", target, baseDir, true, true)
+			if s != "" && strings.TrimSpace(s) == "" {
+				recordYarnTarget(sink, "VLT008", "Yarn yarnPath", "yarnPath", ".", baseDir, true, true)
+			}
+		}
+	}
+
+	if n, ok := fields["enableConstraintsChecks"]; ok {
+		b, isNull, valid := parseYarnBoolNode(n)
+		if !valid {
+			sink.setCoverageErr(fmt.Errorf("malformed enableConstraintsChecks in %s", sink.norm))
+		} else if !isNull && b {
+			hasSecuritySetting = true
+			recordYarnTarget(sink, "VLT008", "Yarn constraints config", "enableConstraintsChecks", "yarn.config.cjs", baseDir, true, true)
+			if baseDir != "" && baseDir != "." {
+				recordYarnTarget(sink, "VLT008", "Yarn constraints config", "enableConstraintsChecks", "yarn.config.cjs", "", true, true)
+			}
 		}
 	}
 
@@ -2305,6 +2651,50 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 		}
 	}
 
+	// Track Yarn Classic v1 compatibility keys inside .yarnrc.yml (yarn-path, script-shell, cafile).
+	for _, rawKey := range sortedYAMLMapKeys(fields) {
+		if rawKey == "yarnPath" || sink.refCountExceeded() {
+			continue
+		}
+		normK := normalizeYarnRCV1Key(rawKey)
+		switch normK {
+		case "yarn-path", "yarnpath":
+			s, isNull, valid := yarnScalarString(fields[rawKey])
+			if !valid {
+				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+			} else if !isNull {
+				hasSecuritySetting = true
+				target := s
+				if target == "" {
+					target = "."
+				}
+				recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(rawKey, 40), target, baseDir, true, true)
+				if s != "" && strings.TrimSpace(s) == "" {
+					recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(rawKey, 40), ".", baseDir, true, true)
+				}
+			}
+		case "script-shell", "scriptshell":
+			s, isNull, valid := yarnScalarString(fields[rawKey])
+			if !valid {
+				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+			} else if !isNull && strings.TrimSpace(s) != "" {
+				hasSecuritySetting = true
+				recordYarnTarget(sink, "VLT008", "Yarn script-shell", formatYarnSafeLabel(rawKey, 40), s, baseDir, false, false)
+				if isRelativeScriptShellPath(s) {
+					sink.setCoverageErr(fmt.Errorf(".yarnrc.yml script-shell uses cwd-dependent relative path in %s", sink.norm))
+				}
+			}
+		case "cafile":
+			s, isNull, valid := yarnScalarString(fields[rawKey])
+			if !valid {
+				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+			} else if !isNull && strings.TrimSpace(s) != "" {
+				hasSecuritySetting = true
+				recordYarnTarget(sink, "VLT004", "Yarn CA bundle", formatYarnSafeLabel(rawKey, 40), s, baseDir, true, false)
+			}
+		}
+	}
+
 	// Subdirectory .yarnrc.yml inherits toggles such as ignorePath, enableGlobalCache, and
 	// injectEnvironmentFiles from ancestor .yarnrc.yml files. Track ancestor .yarnrc.yml files
 	// whenever this manifest configures security-relevant or env-interpolated settings.
@@ -2353,7 +2743,14 @@ func extractYarnRCV1HookRefs(sink *vsCodeHookSink, data []byte, baseDir string) 
 		}
 		switch e.normKey {
 		case "yarn-path", "yarnpath":
-			recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, true, true)
+			target := e.val
+			if target == "" {
+				target = "."
+			}
+			recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(e.rawKey, 40), target, baseDir, true, true)
+			if e.val != "" && strings.TrimSpace(e.val) == "" {
+				recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(e.rawKey, 40), ".", baseDir, true, true)
+			}
 		case "script-shell", "scriptshell":
 			// Yarn Classic does NOT resolve script-shell relative to the .yarnrc directory
 			// (not in PATH_KEYS); it spawns script-shell relative to the invoked package cwd.
@@ -2425,7 +2822,23 @@ func extractYarnEnvFileHookRefs(sink *vsCodeHookSink, data []byte, baseDir strin
 		lk := strings.ToLower(e.key)
 		switch {
 		case lk == "yarn_yarn_path":
-			recordEnvPath("VLT008", "Yarn env yarnPath", "YARN_YARN_PATH", e.val, true)
+			target := e.val
+			if target == "" {
+				target = "."
+			}
+			recordEnvPath("VLT008", "Yarn env yarnPath", "YARN_YARN_PATH", target, true)
+			if e.val != "" && strings.TrimSpace(e.val) == "" {
+				recordEnvPath("VLT008", "Yarn env yarnPath", "YARN_YARN_PATH", ".", true)
+			}
+		case lk == "yarn_enable_constraints_checks":
+			tv := strings.TrimSpace(e.val)
+			if tv != "" && !strings.EqualFold(tv, "false") && tv != "0" {
+				recordEnvPath("VLT008", "Yarn env constraints config", "YARN_ENABLE_CONSTRAINTS_CHECKS", "yarn.config.cjs", true)
+			}
+		case lk == "yarn_rc_filename":
+			if strings.TrimSpace(e.val) != "" {
+				recordEnvPath("VLT008", "Yarn env rcFilename", "YARN_RC_FILENAME", strings.TrimSpace(e.val), false)
+			}
 		case lk == "yarn_plugins":
 			if forEachBoundedSplit(e.val, ';', maxYarnListEntries, func(part string) {
 				if strings.TrimSpace(part) != "" {
@@ -2483,4 +2896,91 @@ func hasNestedEnvCWDDependentTarget(lowerKey, val string) bool {
 	// Non-NODE_OPTIONS risky execution env var (e.g. LD_PRELOAD, PYTHONSTARTUP, GIT_SSH_COMMAND):
 	// relative paths depend on cwd, whereas absolute paths do not.
 	return !strings.HasPrefix(trimmed, "/") && !(len(trimmed) >= 2 && trimmed[1] == ':') && !strings.HasPrefix(trimmed, `\`)
+}
+
+type yarnEnvTargetSpec struct {
+	sourceFile string
+	targetPath string
+}
+
+func appendResolvedYarnEnvTargets(dst []yarnEnvTargetSpec, sourceFile, raw, baseDir string) []yarnEnvTargetSpec {
+	p := strings.TrimSuffix(strings.TrimSpace(raw), "?")
+	if p == "" {
+		return dst
+	}
+	candidates := []string{p}
+	if hasYarnEnvVarSyntax(p) {
+		if expanded, changed := expandYarnEnvDefaults(p); changed {
+			candidates = []string{strings.TrimSuffix(strings.TrimSpace(expanded), "?")}
+		} else {
+			return dst
+		}
+	}
+	seen := map[string]bool{}
+	for _, cand := range candidates {
+		for _, winSep := range []bool{false, true} {
+			resolved, _, ok, limErr := resolveYarnLiteralPath(cand, baseDir, winSep, true)
+			if limErr != nil || !ok || resolved == "" || resolved == "." {
+				continue
+			}
+			if isYarnEnvFilePath(strings.ToLower(path.Base(resolved))) || seen[resolved] {
+				continue
+			}
+			seen[resolved] = true
+			dst = append(dst, yarnEnvTargetSpec{sourceFile: sourceFile, targetPath: resolved})
+		}
+	}
+	return dst
+}
+
+func extractCustomYarnEnvTargetsFromYML(relPath string, data []byte) []yarnEnvTargetSpec {
+	fields, err := parseYarnRCYMLRoot(data)
+	if err != nil {
+		return nil
+	}
+	n, ok := fields["injectEnvironmentFiles"]
+	if !ok || n.kind != yamlSeq {
+		return nil
+	}
+	baseDir := path.Dir(relPath)
+	if baseDir == "." {
+		baseDir = ""
+	}
+	limit := len(n.items)
+	if limit > 64 {
+		limit = 64
+	}
+	var out []yarnEnvTargetSpec
+	for _, item := range n.items[:limit] {
+		s, isNull, valid := yarnScalarString(item)
+		if !valid || isNull || isDefaultYarnEnvEntry(s) {
+			continue
+		}
+		out = appendResolvedYarnEnvTargets(out, relPath, s, baseDir)
+	}
+	return out
+}
+
+func extractCustomYarnEnvTargetsFromDotEnv(relPath string, data []byte) []yarnEnvTargetSpec {
+	entries, err := parseYarnDotEnv(data)
+	if err != nil {
+		return nil
+	}
+	baseDir := path.Dir(relPath)
+	if baseDir == "." {
+		baseDir = ""
+	}
+	var out []yarnEnvTargetSpec
+	for _, e := range entries {
+		if strings.ToLower(e.key) != "yarn_inject_environment_files" {
+			continue
+		}
+		forEachBoundedSplit(e.val, ',', 64, func(part string) {
+			out = appendResolvedYarnEnvTargets(out, relPath, part, baseDir)
+			if baseDir != "" {
+				out = appendResolvedYarnEnvTargets(out, relPath, part, "")
+			}
+		})
+	}
+	return out
 }

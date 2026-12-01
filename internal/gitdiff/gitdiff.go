@@ -1644,6 +1644,68 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		const maxDynamicYarnEnvFiles = 64
 		dynamicYarnEnvCount := 0
 		dynamicYarnEnvOverflow := false
+		var baseDynamicYarnEnvLoaded bool
+		var baseDynamicYarnEnv map[string]bool
+		ensureBaseDynamicYarnEnv := func() map[string]bool {
+			if baseDynamicYarnEnvLoaded {
+				return baseDynamicYarnEnv
+			}
+			baseDynamicYarnEnvLoaded = true
+			baseDynamicYarnEnv = map[string]bool{}
+			if effectiveBase == "" {
+				return baseDynamicYarnEnv
+			}
+			bIdx := ensureBaseFileIndex()
+			if bIdx == nil || bIdx.loadErr != nil {
+				return baseDynamicYarnEnv
+			}
+			baseQueue := make([]manifestQueueItem, 0, 8)
+			seenBaseEnv := map[string]bool{}
+			for p := range bIdx.fileSet {
+				lb := strings.ToLower(path.Base(p))
+				if lb == ".yarnrc.yml" || lb == ".env.yarn" {
+					baseQueue = append(baseQueue, manifestQueueItem{path: p})
+					if lb == ".env.yarn" {
+						seenBaseEnv[p] = true
+					}
+				}
+			}
+			sort.Slice(baseQueue, func(i, j int) bool { return baseQueue[i].path < baseQueue[j].path })
+			baseDynCount := 0
+			for bqi := 0; bqi < len(baseQueue); bqi++ {
+				bp := baseQueue[bqi].path
+				bIsDyn := baseQueue[bqi].isYarnDotEnv
+				bData, bErr := readFileAt(rx, effectiveBase, bp, maxDiffFileBytes)
+				if bErr != nil || len(bData) == 0 {
+					continue
+				}
+				var bRefs []scanner.HookRef
+				if bIsDyn {
+					bRefs, _ = scanner.ExtractYarnDotEnvHookRefs(bp, bData)
+				} else {
+					bRefs, _ = scanner.ExtractHookRefsWithOptions(bp, bData, scanner.HookExtractOptions{DeferDelegatedBunCheck: true})
+				}
+				for _, r := range bRefs {
+					if r.Trigger != "Yarn injectEnvironmentFiles" &&
+						r.Trigger != "Yarn env injectEnvironmentFiles" &&
+						!(r.Trigger == "Yarn environment file" && !strings.EqualFold(path.Base(r.TargetPath), ".env.yarn")) {
+						continue
+					}
+					resolved, _, unsafe := resolveHookTargetInRepo(rx, effectiveBase, bIdx.symlinkSet, bIdx.symlinkByLower, bIdx.prefixesByLower, r.TargetPath, r.CaseInsensitive)
+					if unsafe != "" || resolved == "" || seenBaseEnv[resolved] || !bIdx.fileSet[resolved] {
+						continue
+					}
+					if baseDynCount >= maxDynamicYarnEnvFiles {
+						break
+					}
+					seenBaseEnv[resolved] = true
+					baseDynamicYarnEnv[resolved] = true
+					baseDynCount++
+					baseQueue = append(baseQueue, manifestQueueItem{path: resolved, isYarnDotEnv: true})
+				}
+			}
+			return baseDynamicYarnEnv
+		}
 
 		for qi := 0; qi < len(manifestQueue); qi++ {
 			manifestPath := manifestQueue[qi].path
@@ -1694,6 +1756,33 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			var refs []scanner.HookRef
 			var parseErr error
 			if isDynamicYarnEnv {
+				// Scan newly activated or modified custom Yarn injected env files (e.g. PR 1 adds
+				// `.env.local` with NODE_OPTIONS, PR 2 adds `injectEnvironmentFiles: [.env.local]`).
+				baseActive := ensureBaseDynamicYarnEnv()
+				wasActiveAtBase := baseActive[manifestPath]
+				if !wasActiveAtBase || modifiedFiles[manifestPath] {
+					headEnvFindings := scanner.ScanYarnEnvFile(manifestPath, data)
+					var newEnvFindings []finding.Finding
+					if wasActiveAtBase && effectiveBase != "" {
+						if baseEnvData, bErr := readFileAt(rx, effectiveBase, manifestPath, maxDiffFileBytes); bErr == nil {
+							baseEnvFindings := scanner.ScanYarnEnvFile(manifestPath, baseEnvData)
+							newEnvFindings = diffFindings(baseEnvFindings, headEnvFindings)
+						} else {
+							newEnvFindings = headEnvFindings
+						}
+					} else {
+						newEnvFindings = headEnvFindings
+					}
+					for _, ef := range newEnvFindings {
+						if ef.RuleID == "VLT014" && reportedVLT014[manifestPath] {
+							continue
+						}
+						if ef.RuleID == "VLT014" {
+							reportedVLT014[manifestPath] = true
+						}
+						res.NewFindings = append(res.NewFindings, ef)
+					}
+				}
 				refs, parseErr = scanner.ExtractYarnDotEnvHookRefs(manifestPath, data)
 			} else {
 				refs, parseErr = scanner.ExtractHookRefsWithOptions(manifestPath, data, extractOpts)
@@ -4362,11 +4451,12 @@ func diffSHA256Hex(s string) string {
 // head fallback registry differs from the removed mapping.
 func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML bool) []finding.Finding {
 	var baseRegs, headRegs map[string]string
+	var headScopes map[string]bool
 	var headDefault string
 	var baseUncertain, headUncertain bool
 	if isYML {
-		baseRegs, _, baseUncertain = scanner.ExtractYarnRCYMLRegistries(baseData)
-		headRegs, headDefault, headUncertain = scanner.ExtractYarnRCYMLRegistries(headData)
+		baseRegs, _, _, baseUncertain = scanner.ExtractYarnRCYMLRegistries(baseData)
+		headRegs, headScopes, headDefault, headUncertain = scanner.ExtractYarnRCYMLRegistries(headData)
 	} else {
 		baseRegs, _, baseUncertain = scanner.ExtractYarnRCV1Registries(baseData)
 		headRegs, headDefault, headUncertain = scanner.ExtractYarnRCV1Registries(headData)
@@ -4413,7 +4503,7 @@ func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML
 		// Classic command-scoped registry flags (e.g. --install.registry) also suppress
 		// standard public URLs in head scan via normalized key "registry".
 		isTopLevel := k == "npmRegistryServer" || k == "npmPublishRegistry" || k == "npmAuditRegistry" || k == "registry" ||
-			(!isYML && scanner.NormalizeYarnRCV1Key(k) == "registry")
+			scanner.NormalizeYarnRCV1Key(k) == "registry"
 		headURL, keyStillPresent := headRegs[k]
 		if keyStillPresent {
 			// If head still has a non-standard URL for this key, diffFindings reports any URL change.
@@ -4424,13 +4514,21 @@ func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML
 			}
 		}
 
-		// Determine effective head fallback registry for this key. When a key is completely
-		// removed from a nested config, an ancestor RC file can still supply that exact key
-		// before falling back to this file's npmRegistryServer.
+		// Determine effective head fallback registry for this key.
+		// In Yarn Berry, an npmScopes.<scope> entry present without npmRegistryServer defaults
+		// to https://registry.yarnpkg.com (NOT top-level npmRegistryServer). When a key is
+		// completely removed from a nested config, an ancestor RC file can still supply it.
 		fallbackRaw := headDefault
 		inheritedFallbackUncertain := false
 		if keyStillPresent {
 			fallbackRaw = headURL
+		} else if isYML && strings.HasPrefix(k, "npmScopes.") && strings.HasSuffix(k, ".npmRegistryServer") {
+			scope := strings.TrimSuffix(strings.TrimPrefix(k, "npmScopes."), ".npmRegistryServer")
+			if headScopes[scope] {
+				fallbackRaw = "https://registry.yarnpkg.com"
+			} else if isNestedCfg {
+				inheritedFallbackUncertain = true
+			}
 		} else if isNestedCfg {
 			inheritedFallbackUncertain = true
 		} else if isYML {
@@ -4468,7 +4566,7 @@ func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML
 		noAllow := true
 		if inheritedFallbackUncertain {
 			fallbackOrigin = "(inherited ancestor or https://registry.yarnpkg.com)"
-		} else if scanner.IsCleanAllowableYarnRegistryURL(fallbackRaw) {
+		} else if !scanner.IsStandardYarnRegistryURL(fallbackRaw) && scanner.IsCleanAllowableYarnRegistryURL(fallbackRaw) {
 			rawSrc = strings.TrimSpace(fallbackRaw)
 			noAllow = false
 		}

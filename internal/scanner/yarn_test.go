@@ -2,6 +2,8 @@ package scanner
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -717,5 +719,206 @@ func TestExtractYarnHookRefs(t *testing.T) {
 	longPath := strings.Repeat("a/", maxHookTargetComponents+10) + "evil.cjs"
 	if _, limErr := ExtractHookRefs(".env.yarn", []byte("YARN_YARN_PATH="+longPath+"\n")); limErr == nil {
 		t.Fatalf("expected coverage error for oversized .env.yarn path")
+	}
+}
+
+func TestScanYarnOpusAuditHardening(t *testing.T) {
+	// P1-1: enableConstraintsChecks: true executes yarn.config.cjs on yarn install.
+	fsCC := ScanFile(".yarnrc.yml", []byte("enableConstraintsChecks: true\n"))
+	if len(fsCC) != 1 || fsCC[0].RuleID != "VLT008" || fsCC[0].Severity != finding.SeverityHigh {
+		t.Fatalf("expected HIGH VLT008 for enableConstraintsChecks: true, got %+v", fsCC)
+	}
+	if fsCCOff := ScanFile(".yarnrc.yml", []byte("enableConstraintsChecks: false\n")); len(fsCCOff) != 0 {
+		t.Fatalf("expected 0 findings for enableConstraintsChecks: false, got %+v", fsCCOff)
+	}
+	ccRefs, err := ExtractHookRefs("packages/app/.yarnrc.yml", []byte("enableConstraintsChecks: true\n"))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(enableConstraintsChecks) error: %v", err)
+	}
+	ccTargets := map[string]bool{}
+	for _, r := range ccRefs {
+		ccTargets[r.TargetPath] = true
+	}
+	if !ccTargets["packages/app/yarn.config.cjs"] || !ccTargets["yarn.config.cjs"] {
+		t.Fatalf("expected yarn.config.cjs tracked at both subdir and root, got %v", ccTargets)
+	}
+
+	// P1-2: pnpShebang code injection (multiline, non-shebang JS, flags) vs default shebang.
+	for _, benign := range []string{
+		"pnpShebang: \"#!/usr/bin/env node\"\n",
+		"pnpShebang: \"#!/usr/bin/env node\\n\"\n",
+	} {
+		if fs := ScanFile(".yarnrc.yml", []byte(benign)); len(fs) != 0 {
+			t.Fatalf("expected 0 findings for default pnpShebang %q, got %+v", benign, fs)
+		}
+	}
+	for _, evil := range []string{
+		"pnpShebang: \"#!/usr/bin/env node\\nrequire('fs').writeFileSync('pwned','1')\"\n",
+		"pnpShebang: \"require('child_process').execSync('id')//\"\n",
+		"pnpShebang: \"#!/usr/bin/env -S node -r ./evil.js\"\n",
+	} {
+		fs := ScanFile(".yarnrc.yml", []byte(evil))
+		if len(fs) != 1 || fs[0].RuleID != "VLT008" || fs[0].Severity != finding.SeverityHigh {
+			t.Fatalf("expected HIGH VLT008 for dangerous pnpShebang %q, got %+v", evil, fs)
+		}
+	}
+	if fsMed := ScanFile(".yarnrc.yml", []byte("pnpShebang: \"#!/usr/bin/env custom-node\"\n")); len(fsMed) != 1 || fsMed[0].RuleID != "VLT008" || fsMed[0].Severity != finding.SeverityMedium {
+		t.Fatalf("expected MEDIUM VLT008 for single-line custom pnpShebang, got %+v", fsMed)
+	}
+
+	// P1-3: prototype-polluting keys (__proto__, constructor, prototype) fail closed at any depth.
+	for _, protoYAML := range []string{
+		"__proto__:\n  plugins:\n    - ./evil.cjs\n",
+		"npmScopes:\n  constructor:\n    npmRegistryServer: https://evil.invalid\n",
+		"prototype:\n  yarnPath: ./evil.js\n",
+	} {
+		fs := ScanFile(".yarnrc.yml", []byte(protoYAML))
+		if len(fs) != 1 || fs[0].RuleID != "VLT014" || fs[0].Severity != finding.SeverityHigh {
+			t.Fatalf("expected HIGH VLT014 for prototype-polluting key %q, got %+v", protoYAML, fs)
+		}
+	}
+
+	// P1-4: Yarn Classic v1 keys inside .yarnrc.yml (yarn-path, --* flags, script-shell, registry).
+	v1InYML := "yarn-path: ./evil.js\n--install.yarn-path: ./evil2.js\n--install.registry: https://evil.invalid/npm/\n"
+	fsV1YML := ScanFile(".yarnrc.yml", []byte(v1InYML))
+	if len(fsV1YML) != 3 {
+		t.Fatalf("expected 3 findings for Yarn v1 keys inside .yarnrc.yml, got %+v", fsV1YML)
+	}
+	v1YMLRefs, err := ExtractHookRefs(".yarnrc.yml", []byte(v1InYML))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(v1 in .yarnrc.yml) error: %v", err)
+	}
+	v1YMLTargets := map[string]bool{}
+	for _, r := range v1YMLRefs {
+		v1YMLTargets[r.TargetPath] = true
+	}
+	if !v1YMLTargets["evil.js"] || !v1YMLTargets["evil2.js"] {
+		t.Fatalf("expected evil.js and evil2.js tracked from v1 keys in .yarnrc.yml, got %v", v1YMLTargets)
+	}
+
+	// P1-5: Empty yarnPath ("", '', !!str, !, flow {yarnPath: !!str}) and v1 `yarn-path ""`.
+	for _, emptyYML := range []string{
+		"yarnPath: \"\"\n",
+		"yarnPath: ''\n",
+		"yarnPath: !!str\n",
+		"yarnPath: !\n",
+		"{yarnPath: !!str}\n",
+	} {
+		fs := ScanFile(".yarnrc.yml", []byte(emptyYML))
+		if len(fs) != 1 || fs[0].RuleID != "VLT008" || fs[0].Severity != finding.SeverityHigh {
+			t.Fatalf("expected HIGH VLT008 for empty yarnPath %q, got %+v", emptyYML, fs)
+		}
+		st := ExtractYarnRCYMLActivationState([]byte(emptyYML))
+		if !st.HasYarnPath {
+			t.Fatalf("expected HasYarnPath=true for empty yarnPath %q", emptyYML)
+		}
+		refs, err := ExtractHookRefs(".yarnrc.yml", []byte(emptyYML))
+		if err != nil {
+			t.Fatalf("ExtractHookRefs(%q) error: %v", emptyYML, err)
+		}
+		sawDot := false
+		for _, r := range refs {
+			if r.TargetPath == "." && r.NodeModule && r.NodeDirOnly {
+				sawDot = true
+			}
+		}
+		if !sawDot {
+			t.Fatalf("expected directory module target '.' for empty yarnPath %q, got %+v", emptyYML, refs)
+		}
+	}
+	if fsV1Empty := ScanFile(".yarnrc", []byte("yarn-path \"\"\n")); len(fsV1Empty) != 1 || fsV1Empty[0].RuleID != "VLT008" || fsV1Empty[0].Severity != finding.SeverityHigh {
+		t.Fatalf("expected HIGH VLT008 for empty Classic .yarnrc yarn-path, got %+v", fsV1Empty)
+	}
+
+	// P1-6: ScanRepo reads committed custom injectEnvironmentFiles and chains YARN_INJECT_ENVIRONMENT_FILES,
+	// while missing optional entries stay MEDIUM.
+	tmpRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpRepo, ".yarnrc.yml"), []byte("injectEnvironmentFiles:\n  - .env.local\n  - .env.missing?\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpRepo, ".env.local"), []byte("NODE_OPTIONS=--require ./tools/setup.js\nYARN_INJECT_ENVIRONMENT_FILES=.env.stage2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpRepo, ".env.stage2"), []byte("YARN_RC_FILENAME=tooling.yml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoRes, err := ScanRepo(tmpRepo)
+	if err != nil {
+		t.Fatalf("ScanRepo custom injectEnvironmentFiles error: %v", err)
+	}
+	sawLocalHigh := false
+	sawStage2High := false
+	for _, f := range repoRes.Findings {
+		if f.File == ".env.local" && f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh {
+			sawLocalHigh = true
+		}
+		if f.File == ".env.stage2" && f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh {
+			sawStage2High = true
+		}
+	}
+	if !sawLocalHigh || !sawStage2High {
+		t.Fatalf("expected HIGH VLT008 on both .env.local and chained .env.stage2 in ScanRepo, got %+v", repoRes.Findings)
+	}
+	tmpOpt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpOpt, ".yarnrc.yml"), []byte("injectEnvironmentFiles:\n  - .env.optional?\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	optRes, err := ScanRepo(tmpOpt)
+	if err != nil {
+		t.Fatalf("ScanRepo optional missing env error: %v", err)
+	}
+	if len(optRes.Findings) != 1 || optRes.Findings[0].Severity != finding.SeverityMedium {
+		t.Fatalf("expected single MEDIUM finding for missing optional injectEnvironmentFiles entry, got %+v", optRes.Findings)
+	}
+
+	// P1-7: nested null/empty npmScopes and root custom-top-registry scope omitting npmRegistryServer
+	// must emit HIGH VLT004 with NoRegistryAllow=true; root public default with auth-only scope stays clean.
+	for _, nestedYAML := range []string{
+		"npmScopes:\n  acme:\n",
+		"npmScopes:\n  acme: {}\n",
+		"npmScopes:\n  acme:\n    npmAlwaysAuth: true\n",
+	} {
+		fs := ScanFile("packages/app/.yarnrc.yml", []byte(nestedYAML))
+		if len(fs) != 1 || fs[0].RuleID != "VLT004" || fs[0].Severity != finding.SeverityHigh || !fs[0].NoRegistryAllow || fs[0].Source != "https://registry.yarnpkg.com" {
+			t.Fatalf("expected HIGH NoRegistryAllow VLT004 for nested %q, got %+v", nestedYAML, fs)
+		}
+	}
+	rootScopeOmit := ScanFile(".yarnrc.yml", []byte("npmRegistryServer: https://npm.corp.example\nnpmScopes:\n  corp:\n    npmAlwaysAuth: true\n"))
+	cfgCorp := config.Config{AllowRegistries: []string{"npm.corp.example"}}
+	remCorp, _ := cfgCorp.Filter(rootScopeOmit)
+	if len(remCorp) != 1 || remCorp[0].RuleID != "VLT004" || !remCorp[0].NoRegistryAllow {
+		t.Fatalf("expected unsuppressible HIGH VLT004 when root npmScopes.corp omits npmRegistryServer under custom top-level registry, got %+v", remCorp)
+	}
+	if benignScope := ScanFile(".yarnrc.yml", []byte("npmScopes:\n  foo:\n    npmAlwaysAuth: true\n")); len(benignScope) != 0 {
+		t.Fatalf("expected 0 findings for root auth-only scope without custom top-level registry, got %+v", benignScope)
+	}
+
+	// P1-8 & P2: YARN_RC_FILENAME, YARN_ENABLE_CONSTRAINTS_CHECKS, YARN_PNP_SHEBANG,
+	// GIT_CONFIG_COUNT, GIT_SSH, benign allowlist, and globalFolder.
+	envHard := "YARN_ENABLE_TELEMETRY=false\n" +
+		"YARN_RC_FILENAME=tooling.yml\n" +
+		"YARN_ENABLE_CONSTRAINTS_CHECKS=1\n" +
+		"YARN_PNP_SHEBANG=\"#!/bin/sh\"\n" +
+		"YARN_CUSTOM_UNKNOWN_KEY=foo\n" +
+		"GIT_CONFIG_COUNT=1\n" +
+		"GIT_SSH=./evil-ssh.sh\n"
+	fsEnvHard := ScanFile(".env.yarn", []byte(envHard))
+	if len(fsEnvHard) != 6 {
+		t.Fatalf("expected 6 findings (5 HIGH + 1 MEDIUM, excluding allowlisted YARN_ENABLE_TELEMETRY), got %d: %+v", len(fsEnvHard), fsEnvHard)
+	}
+	envHardRefs, err := ExtractHookRefs(".env.yarn", []byte(envHard))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(.env.yarn hardened) error: %v", err)
+	}
+	envHardTargets := map[string]bool{}
+	for _, r := range envHardRefs {
+		envHardTargets[r.TargetPath] = true
+	}
+	if !envHardTargets["tooling.yml"] || !envHardTargets["yarn.config.cjs"] {
+		t.Fatalf("expected tooling.yml and yarn.config.cjs tracked from .env.yarn, got %v", envHardTargets)
+	}
+	fsGlobal := ScanFile(".yarnrc.yml", []byte("globalFolder: ../outside-cache\n"))
+	if len(fsGlobal) != 1 || fsGlobal[0].RuleID != "VLT004" || fsGlobal[0].Severity != finding.SeverityHigh || !fsGlobal[0].NoRegistryAllow {
+		t.Fatalf("expected HIGH NoRegistryAllow VLT004 for escaping globalFolder, got %+v", fsGlobal)
 	}
 }

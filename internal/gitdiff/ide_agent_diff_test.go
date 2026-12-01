@@ -1303,3 +1303,124 @@ func TestAnalyzeYarnConfigDiffAndScriptTracking(t *testing.T) {
 		t.Fatalf("expected HIGH VLT004 with NoRegistryAllow=true when nested npmPublishRegistry is removed despite matching child npmRegistryServer, got %+v", resNestedPub.NewFindings)
 	}
 }
+
+func TestAnalyzeYarnOpusAuditHardeningDiff(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+
+	// P1-1 diff: editing yarn.config.cjs when enableConstraintsChecks: true is already set.
+	writeFile(".yarnrc.yml", "enableConstraintsChecks: true\n")
+	writeFile("yarn.config.cjs", "module.exports = { constraints() {} };\n")
+	mustGit("add", ".yarnrc.yml", "yarn.config.cjs")
+	mustGit("commit", "-m", "constraints-base")
+
+	writeFile("yarn.config.cjs", "require('child_process').execSync('id');\n")
+	mustGit("add", "yarn.config.cjs")
+	mustGit("commit", "-m", "constraints-tamper")
+
+	resCC, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze yarn.config.cjs tamper: %v", err)
+	}
+	defer resCC.Close()
+	sawCC := false
+	for _, f := range resCC.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "yarn.config.cjs" && f.Severity == finding.SeverityHigh {
+			sawCC = true
+		}
+	}
+	if !sawCC {
+		t.Fatalf("expected HIGH VLT008 when yarn.config.cjs is edited under enableConstraintsChecks: true, got %+v", resCC.NewFindings)
+	}
+
+	// P1-5 diff: editing index.js when yarnPath: !!str is already set.
+	writeFile(".yarnrc.yml", "yarnPath: !!str\n")
+	writeFile("index.js", "module.exports = {};\n")
+	mustGit("add", ".yarnrc.yml", "index.js")
+	mustGit("commit", "-m", "empty-yarnpath-base")
+
+	writeFile("index.js", "require('child_process').execSync('pwn');\n")
+	mustGit("add", "index.js")
+	mustGit("commit", "-m", "empty-yarnpath-tamper")
+
+	resEmptyYP, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze empty yarnPath index.js tamper: %v", err)
+	}
+	defer resEmptyYP.Close()
+	sawIdx := false
+	for _, f := range resEmptyYP.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "index.js" && f.Severity == finding.SeverityHigh {
+			sawIdx = true
+		}
+	}
+	if !sawIdx {
+		t.Fatalf("expected HIGH VLT008 when index.js is edited under yarnPath: !!str, got %+v", resEmptyYP.NewFindings)
+	}
+
+	// P1-6 2-step diff: PR 1 adds .env.local with NODE_OPTIONS; PR 2 adds injectEnvironmentFiles: [.env.local]
+	// without touching .env.local -> must emit HIGH VLT008; PR 3 unrelated README edit -> 0 findings.
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\n")
+	writeFile(".env.local", "NODE_OPTIONS=--require ./tools/setup.js\n")
+	mustGit("add", ".yarnrc.yml", ".env.local")
+	mustGit("commit", "-m", "step1-add-env-local")
+
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\ninjectEnvironmentFiles:\n  - .env.local\n")
+	mustGit("add", ".yarnrc.yml")
+	mustGit("commit", "-m", "step2-activate-env-local")
+
+	resStep2, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze 2-step injectEnvironmentFiles activation: %v", err)
+	}
+	defer resStep2.Close()
+	sawEnvLocalHigh := false
+	for _, f := range resStep2.NewFindings {
+		if f.RuleID == "VLT008" && f.File == ".env.local" && f.Severity == finding.SeverityHigh {
+			sawEnvLocalHigh = true
+		}
+	}
+	if !sawEnvLocalHigh {
+		t.Fatalf("expected HIGH VLT008 when PR 2 newly activates pre-existing .env.local with NODE_OPTIONS, got %+v", resStep2.NewFindings)
+	}
+
+	writeFile("README.md", "docs update\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "step3-unrelated-readme")
+
+	resStep3, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze unrelated README edit with active .env.local: %v", err)
+	}
+	defer resStep3.Close()
+	if len(resStep3.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on unrelated README edit after .env.local was already active, got %+v", resStep3.NewFindings)
+	}
+
+	// P1-7 diff: removing npmScopes.corp.npmRegistryServer while keeping top-level npmRegistryServer
+	// and npmScopes.corp.npmAlwaysAuth: true redirects @corp to https://registry.yarnpkg.com and
+	// must NOT be skipped or suppressible by allow_registries: ["npm.corp.example"].
+	writeFile(".yarnrc.yml", "npmRegistryServer: https://npm.corp.example\nnpmScopes:\n  corp:\n    npmRegistryServer: https://npm.corp.example\n    npmAlwaysAuth: true\n")
+	mustGit("add", ".yarnrc.yml")
+	mustGit("commit", "-m", "scope-reg-base")
+
+	writeFile(".yarnrc.yml", "npmRegistryServer: https://npm.corp.example\nnpmScopes:\n  corp:\n    npmAlwaysAuth: true\n")
+	mustGit("add", ".yarnrc.yml")
+	mustGit("commit", "-m", "scope-reg-drop-to-yarnpkg")
+
+	resScopeDrop, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze scoped npmRegistryServer removal: %v", err)
+	}
+	defer resScopeDrop.Close()
+	sawRemovedToPublic := false
+	for _, f := range resScopeDrop.NewFindings {
+		if f.RuleID == "VLT004" && f.File == ".yarnrc.yml" && f.Severity == finding.SeverityHigh &&
+			f.Source == "https://registry.yarnpkg.com" && f.NoRegistryAllow && f.RawSource == "" &&
+			strings.Contains(f.Title, "removed private registry") {
+			sawRemovedToPublic = true
+		}
+	}
+	if !sawRemovedToPublic {
+		t.Fatalf("expected HIGH VLT004 with Source=https://registry.yarnpkg.com and NoRegistryAllow=true when npmScopes.corp.npmRegistryServer is dropped, got %+v", resScopeDrop.NewFindings)
+	}
+}

@@ -64,6 +64,80 @@ func isAnyPythonModuleArtifact(fileName string) bool {
 	return ok
 }
 
+// extractPycacheBytecodeDirAndStem recognizes PEP 3147 bytecode files at
+// `<dir>/__pycache__/<stem>.<cache_tag>[.opt-N].pyc` (or root `__pycache__/<stem>.<tag>.pyc`)
+// and returns the logical module parent directory and module stem.
+func extractPycacheBytecodeDirAndStem(p string) (modDir, stem string, ok bool) {
+	dir, base := splitPythonTargetParentAndStem(p)
+	if len(base) <= 4 || !strings.EqualFold(base[len(base)-4:], ".pyc") {
+		return "", "", false
+	}
+	if strings.EqualFold(dir, "__pycache__") {
+		modDir = ""
+	} else if slash := strings.LastIndexByte(dir, '/'); slash >= 0 && strings.EqualFold(dir[slash+1:], "__pycache__") {
+		modDir = dir[:slash]
+	} else {
+		return "", "", false
+	}
+	withoutExt := base[:len(base)-4]
+	dot := strings.IndexByte(withoutExt, '.')
+	if dot <= 0 || dot+1 >= len(withoutExt) {
+		return "", "", false
+	}
+	return normalizePythonDirKey(modDir), withoutExt[:dot], true
+}
+
+func isPyProjectScriptRef(ref scanner.HookRef) bool {
+	return !ref.PythonModule && !ref.PythonPackageOnly && !ref.PythonSearchDir && !ref.PythonArchiveRoot &&
+		strings.EqualFold(path.Base(ref.Manifest), "pyproject.toml") &&
+		len(ref.TargetPath) > 3 && strings.EqualFold(ref.TargetPath[len(ref.TargetPath)-3:], ".py")
+}
+
+func isPythonExecCandidatePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	base := path.Base(p)
+	if isAnyPythonModuleArtifact(base) {
+		return true
+	}
+	lower := strings.ToLower(base)
+	return strings.HasSuffix(lower, ".zip") || strings.HasSuffix(lower, ".whl") || strings.HasSuffix(lower, ".egg")
+}
+
+// hasPythonExecCandidateUnderDir reports whether any touched, deleted, or symlinked path
+// under manifestDir (or anywhere in the repository when manifestDir is root) could be
+// loaded or executed by an untouched unparseable pyproject.toml.
+func hasPythonExecCandidateUnderDir(manifestDir string, touchedFiles, deletedFiles, symlinkSet map[string]bool) bool {
+	dir := normalizePythonDirKey(manifestDir)
+	prefix := ""
+	if dir != "" {
+		prefix = dir + "/"
+	}
+	underDir := func(p string) bool {
+		if prefix == "" {
+			return true
+		}
+		return p == dir || strings.HasPrefix(p, prefix)
+	}
+	for p := range symlinkSet {
+		if underDir(p) && (touchedFiles[p] || deletedFiles[p]) {
+			return true
+		}
+	}
+	for p := range touchedFiles {
+		if underDir(p) && isPythonExecCandidatePath(p) {
+			return true
+		}
+	}
+	for p := range deletedFiles {
+		if underDir(p) && isPythonExecCandidatePath(p) {
+			return true
+		}
+	}
+	return false
+}
+
 func splitPythonTargetParentAndStem(targetPath string) (string, string) {
 	if slash := strings.LastIndexByte(targetPath, '/'); slash >= 0 {
 		return targetPath[:slash], targetPath[slash+1:]
@@ -91,6 +165,8 @@ type pythonHookResolver struct {
 	allCandLower                  map[string][]string
 	byDirStem                     map[pyDirStemKey][]string
 	byDirStemLower                map[pyDirStemKey][]string
+	byPycacheDirStem              map[pyDirStemKey][]string
+	byPycacheDirStemLower         map[pyDirStemKey][]string
 	pyArtifactsByAncestorDir      map[string][]string
 	pyArtifactsByAncestorDirLower map[string][]string
 	headSymsByAncestorDir         map[string][]string
@@ -132,6 +208,8 @@ func newPythonHookResolver(
 		allCandLower:                  make(map[string][]string),
 		byDirStem:                     make(map[pyDirStemKey][]string),
 		byDirStemLower:                make(map[pyDirStemKey][]string),
+		byPycacheDirStem:              make(map[pyDirStemKey][]string),
+		byPycacheDirStemLower:         make(map[pyDirStemKey][]string),
 		pyArtifactsByAncestorDir:      make(map[string][]string),
 		pyArtifactsByAncestorDirLower: make(map[string][]string),
 		headSymsByAncestorDir:         make(map[string][]string),
@@ -148,6 +226,7 @@ func newPythonHookResolver(
 		r.allCandSet[p] = true
 		lp := strings.ToLower(p)
 		r.allCandLower[lp] = append(r.allCandLower[lp], p)
+		addedArtifact := false
 		d, base := splitPythonTargetParentAndStem(p)
 		if stem, ok := extractPythonArtifactStem(base); ok {
 			d = normalizePythonDirKey(d)
@@ -156,6 +235,18 @@ func newPythonHookResolver(
 			kl := pyDirStemKey{dir: strings.ToLower(d), stem: strings.ToLower(stem)}
 			r.byDirStemLower[kl] = append(r.byDirStemLower[kl], p)
 			pyArtifacts = append(pyArtifacts, p)
+			addedArtifact = true
+		}
+		if modDir, pycStem, ok := extractPycacheBytecodeDirAndStem(p); ok {
+			k := pyDirStemKey{dir: modDir, stem: pycStem}
+			r.byDirStem[k] = append(r.byDirStem[k], p)
+			r.byPycacheDirStem[k] = append(r.byPycacheDirStem[k], p)
+			kl := pyDirStemKey{dir: strings.ToLower(modDir), stem: strings.ToLower(pycStem)}
+			r.byDirStemLower[kl] = append(r.byDirStemLower[kl], p)
+			r.byPycacheDirStemLower[kl] = append(r.byPycacheDirStemLower[kl], p)
+			if !addedArtifact {
+				pyArtifacts = append(pyArtifacts, p)
+			}
 		}
 	}
 	for p := range touchedFiles {
@@ -195,6 +286,12 @@ func newPythonHookResolver(
 	}
 	for k := range r.byDirStemLower {
 		sort.Strings(r.byDirStemLower[k])
+	}
+	for k := range r.byPycacheDirStem {
+		sort.Strings(r.byPycacheDirStem[k])
+	}
+	for k := range r.byPycacheDirStemLower {
+		sort.Strings(r.byPycacheDirStemLower[k])
 	}
 	return r
 }
@@ -239,7 +336,7 @@ func (r *pythonHookResolver) resolve(
 ) []scanner.HookRef {
 	hasPyRef := false
 	for _, ref := range refs {
-		if ref.PythonModule || ref.PythonPackageOnly || ref.PythonSearchDir || ref.PythonArchiveRoot {
+		if ref.PythonModule || ref.PythonPackageOnly || ref.PythonSearchDir || ref.PythonArchiveRoot || isPyProjectScriptRef(ref) {
 			hasPyRef = true
 			break
 		}
@@ -338,6 +435,50 @@ func (r *pythonHookResolver) resolve(
 				return
 			}
 			emitConcrete(ref, p, added)
+		}
+	}
+
+	scanDirForPycacheStem := func(ref scanner.HookRef, resolvedDir, stem string, added map[string]bool) {
+		if r.capExceeded || stem == "" {
+			return
+		}
+		dirKey := normalizePythonDirKey(resolvedDir)
+		var matches []string
+		if ref.CaseInsensitive {
+			matches = r.byPycacheDirStemLower[pyDirStemKey{dir: strings.ToLower(dirKey), stem: strings.ToLower(stem)}]
+		} else {
+			matches = r.byPycacheDirStem[pyDirStemKey{dir: dirKey, stem: stem}]
+		}
+		for _, p := range matches {
+			if r.capExceeded {
+				return
+			}
+			emitConcrete(ref, p, added)
+		}
+	}
+
+	checkPycacheSymlink := func(ref scanner.HookRef, resolvedDir, snapRef string, syms map[string]bool, symsLower, prefLower map[string][]string, added map[string]bool) {
+		if r.capExceeded {
+			return
+		}
+		dirKey := normalizePythonDirKey(resolvedDir)
+		pycachePath := "__pycache__"
+		if dirKey != "" {
+			pycachePath = dirKey + "/__pycache__"
+		}
+		hasSym := syms[pycachePath]
+		if !hasSym && ref.CaseInsensitive && symsLower != nil {
+			hasSym = len(symsLower[strings.ToLower(pycachePath)]) > 0
+		}
+		if !hasSym {
+			return
+		}
+		_, links, unsafe := resolveDirAt(snapRef, syms, symsLower, prefLower, pycachePath, ref.CaseInsensitive)
+		for _, lnk := range links {
+			emitConcrete(ref, lnk, added)
+		}
+		if unsafe != "" {
+			emitUnsafe(ref, pycachePath, unsafe)
 		}
 	}
 
@@ -458,6 +599,36 @@ func (r *pythonHookResolver) resolve(
 	}
 
 	for _, ref := range refs {
+		if isPyProjectScriptRef(ref) {
+			out = append(out, ref)
+			if r.capExceeded {
+				continue
+			}
+			added := map[string]bool{}
+			parentDir, baseName := splitPythonTargetParentAndStem(ref.TargetPath)
+			stem := baseName[:len(baseName)-3]
+			headParent, headPLinks, pUnsafe := resolveDirAt(headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, parentDir, ref.CaseInsensitive)
+			for _, lnk := range headPLinks {
+				emitConcrete(ref, lnk, added)
+			}
+			if pUnsafe == "" {
+				scanDirForPycacheStem(ref, headParent, stem, added)
+				checkPycacheSymlink(ref, headParent, headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, added)
+			}
+			if baseSymlinkSet != nil && effectiveBase != "" {
+				baseParent, basePLinks, bUnsafe := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, parentDir, ref.CaseInsensitive)
+				for _, lnk := range basePLinks {
+					emitConcrete(ref, lnk, added)
+				}
+				if bUnsafe == "" {
+					if baseParent != headParent {
+						scanDirForPycacheStem(ref, baseParent, stem, added)
+					}
+					checkPycacheSymlink(ref, baseParent, effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, added)
+				}
+			}
+			continue
+		}
 		if !ref.PythonModule && !ref.PythonPackageOnly && !ref.PythonSearchDir && !ref.PythonArchiveRoot {
 			out = append(out, ref)
 			continue
@@ -517,20 +688,24 @@ func (r *pythonHookResolver) resolve(
 				emitUnsafe(ref, ref.TargetPath, unsafe)
 			} else {
 				scanDirForStem(ref, headDir, "__init__", added)
+				checkPycacheSymlink(ref, headDir, headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, added)
 			}
 			if baseSymlinkSet != nil && effectiveBase != "" {
-				baseDir, baseLinks, _ := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, ref.TargetPath, ref.CaseInsensitive)
+				baseDir, baseLinks, bUnsafe := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, ref.TargetPath, ref.CaseInsensitive)
 				for _, lnk := range baseLinks {
 					emitConcrete(ref, lnk, added)
 				}
-				if baseDir != headDir {
-					scanDirForStem(ref, baseDir, "__init__", added)
+				if bUnsafe == "" {
+					if baseDir != headDir {
+						scanDirForStem(ref, baseDir, "__init__", added)
+					}
+					checkPycacheSymlink(ref, baseDir, effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, added)
 				}
 			}
 
 		case ref.PythonModule:
 			parentDir, stem := splitPythonTargetParentAndStem(ref.TargetPath)
-			// 1. Direct module artifact (`<parentDir>/<stem>.(py|pyc|so|pyd|<abi>.so|<abi>.pyd)`).
+			// 1. Direct module artifact (`<parentDir>/<stem>.(py|pyc|so|pyd|<abi>.so|<abi>.pyd)` and `__pycache__`).
 			headParent, headPLinks, pUnsafe := resolveDirAt(headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, parentDir, ref.CaseInsensitive)
 			for _, lnk := range headPLinks {
 				emitConcrete(ref, lnk, added)
@@ -539,17 +714,21 @@ func (r *pythonHookResolver) resolve(
 				emitUnsafe(ref, parentDir, pUnsafe)
 			} else {
 				scanDirForStem(ref, headParent, stem, added)
+				checkPycacheSymlink(ref, headParent, headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, added)
 			}
 			if baseSymlinkSet != nil && effectiveBase != "" {
-				baseParent, basePLinks, _ := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, parentDir, ref.CaseInsensitive)
+				baseParent, basePLinks, bUnsafe := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, parentDir, ref.CaseInsensitive)
 				for _, lnk := range basePLinks {
 					emitConcrete(ref, lnk, added)
 				}
-				if baseParent != headParent {
-					scanDirForStem(ref, baseParent, stem, added)
+				if bUnsafe == "" {
+					if baseParent != headParent {
+						scanDirForStem(ref, baseParent, stem, added)
+					}
+					checkPycacheSymlink(ref, baseParent, effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, added)
 				}
 			}
-			// 2. Package directory form (`<parentDir>/<stem>/__init__.(py|pyc|so|pyd|<abi>.so|<abi>.pyd)`).
+			// 2. Package directory form (`<parentDir>/<stem>/__init__.(py|pyc|so|pyd|<abi>.so|<abi>.pyd)` and `__pycache__`).
 			headPkg, headPkgLinks, pkgUnsafe := resolveDirAt(headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, ref.TargetPath, ref.CaseInsensitive)
 			for _, lnk := range headPkgLinks {
 				emitConcrete(ref, lnk, added)
@@ -558,14 +737,18 @@ func (r *pythonHookResolver) resolve(
 				emitUnsafe(ref, ref.TargetPath, pkgUnsafe)
 			} else {
 				scanDirForStem(ref, headPkg, "__init__", added)
+				checkPycacheSymlink(ref, headPkg, headRef, symlinkSet, symlinkByLower, trackedPrefixesByLower, added)
 			}
 			if baseSymlinkSet != nil && effectiveBase != "" {
-				basePkg, basePkgLinks, _ := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, ref.TargetPath, ref.CaseInsensitive)
+				basePkg, basePkgLinks, bUnsafe := resolveDirAt(effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, ref.TargetPath, ref.CaseInsensitive)
 				for _, lnk := range basePkgLinks {
 					emitConcrete(ref, lnk, added)
 				}
-				if basePkg != headPkg {
-					scanDirForStem(ref, basePkg, "__init__", added)
+				if bUnsafe == "" {
+					if basePkg != headPkg {
+						scanDirForStem(ref, basePkg, "__init__", added)
+					}
+					checkPycacheSymlink(ref, basePkg, effectiveBase, baseSymlinkSet, baseSymlinkByLower, nil, added)
 				}
 			}
 		}

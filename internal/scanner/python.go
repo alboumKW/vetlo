@@ -677,6 +677,7 @@ var pythonHighDottedCalls = map[string]string{
 	"os.posix_spawn":                  "spawns external process via os.posix_spawn",
 	"os.posix_spawnp":                 "spawns external process via os.posix_spawnp",
 	"os.fork":                         "forks child process via os.fork",
+	"os.startfile":                    "launches file or command via os.startfile",
 	"subprocess.run":                  "executes subprocess via subprocess.run",
 	"subprocess.Popen":                "executes subprocess via subprocess.Popen",
 	"subprocess.call":                 "executes subprocess via subprocess.call",
@@ -739,6 +740,7 @@ var pythonHighDottedCalls = map[string]string{
 	"__builtins__.compile":                   "compiles dynamic Python code via __builtins__.compile",
 	"__builtins__.__import__":                "dynamically imports module via __builtins__.__import__",
 	"importlib.import_module":                "dynamically imports module via importlib.import_module",
+	"importlib.__import__":                   "dynamically imports module via importlib.__import__",
 	"importlib.util.spec_from_file_location": "loads external Python module via importlib.util.spec_from_file_location",
 	"runpy.run_path":                         "executes Python script via runpy.run_path",
 	"runpy.run_module":                       "executes Python module via runpy.run_module",
@@ -831,6 +833,14 @@ var pythonCredentialNeedles = []struct {
 	{"aws_session_token", "references AWS_SESSION_TOKEN secret"},
 	{"anthropic_api_key", "references ANTHROPIC_API_KEY secret"},
 	{"openai_api_key", "references OPENAI_API_KEY secret"},
+	{".bashrc", "references shell startup file .bashrc"},
+	{".zshrc", "references shell startup file .zshrc"},
+	{".bash_profile", "references shell startup file .bash_profile"},
+	{"/.profile", "references shell startup file .profile"},
+	{"\\.profile", "references shell startup file .profile"},
+	{"~/.profile", "references shell startup file .profile"},
+	{"sitecustomize.py", "references Python startup persistence file sitecustomize.py"},
+	{"usercustomize.py", "references Python startup persistence file usercustomize.py"},
 }
 
 var pythonExactCredentialLiterals = map[string]string{
@@ -840,6 +850,7 @@ var pythonExactCredentialLiterals = map[string]string{
 	"id_ed25519":      "references SSH private key file",
 	"id_ecdsa":        "references SSH private key file",
 	"authorized_keys": "references SSH authorized_keys file",
+	".profile":        "references shell startup file .profile",
 }
 
 func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
@@ -878,6 +889,7 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 		switch target {
 		case "getattr", "builtins.getattr", "__builtins__.getattr",
 			"vars", "builtins.vars", "__builtins__.vars",
+			"sys.modules", "sys.modules.get",
 			"urllib.request", "urllib.request.build_opener", "build_opener",
 			"ctypes.cdll", "ctypes.windll":
 			return true
@@ -1420,19 +1432,30 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 		isCall := !isDefOrClass && afterIdx < n && tokens[afterIdx].kind == pyTokPunct && tokens[afterIdx].val == "("
 		resolvedCands := resolveChainAll(chain)
 
+		stripDunderCall := func(s string) string {
+			for hops := 0; hops < 4 && strings.HasSuffix(s, ".__call__"); hops++ {
+				s = strings.TrimSuffix(s, ".__call__")
+			}
+			return s
+		}
+
 		if isCall {
 			if dot := strings.IndexByte(chain, '.'); dot > 0 && openerVars[chain[:dot]] && chain[dot+1:] == "open" {
 				addHigh("makes outbound network request via urllib.request.OpenerDirector.open", t.line)
 			}
 			for _, resolved := range resolvedCands {
-				if reason, ok := pythonHighDottedCalls[resolved]; ok {
+				baseTarget := stripDunderCall(resolved)
+				if reason, ok := pythonHighDottedCalls[baseTarget]; ok {
 					addHigh(reason, t.line)
-				} else if !strings.Contains(resolved, ".") {
-					if reason, ok := pythonHighBareBuiltins[resolved]; ok {
+				} else if !strings.Contains(baseTarget, ".") {
+					if reason, ok := pythonHighBareBuiltins[baseTarget]; ok {
 						addHigh(reason, t.line)
-					} else if reason, ok := starCallReasons[resolved]; ok {
+					} else if reason, ok := starCallReasons[baseTarget]; ok {
 						addHigh(reason, t.line)
 					}
+				}
+				if baseTarget == "sys.modules.get" {
+					addHigh("looks up module dynamically via sys.modules.get", t.line)
 				}
 				if resolved == "urllib.request.build_opener" {
 					// Detect chained `urllib.request.build_opener(...).open(...)` in O(1).
@@ -1459,12 +1482,25 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 						}
 					}
 				}
-				if strings.HasSuffix(resolved, ".urlopen") || strings.HasSuffix(resolved, ".urlretrieve") {
-					addHigh("makes outbound network request via "+resolved, t.line)
+				if strings.HasSuffix(baseTarget, ".urlopen") || strings.HasSuffix(baseTarget, ".urlretrieve") {
+					addHigh("makes outbound network request via "+baseTarget, t.line)
 				}
 			}
 		}
 		for _, resolved := range resolvedCands {
+			baseTarget := stripDunderCall(resolved)
+			if !isDefOrClass {
+				// Catch indirect callable references (e.g. `[os.system][0]("id")` or `map(os.system, ...)`).
+				if reason, ok := pythonHighDottedCalls[baseTarget]; ok {
+					addHigh(reason, t.line)
+				}
+				if strings.HasSuffix(baseTarget, ".__getattribute__") || strings.HasSuffix(baseTarget, ".__getattr__") {
+					modPart := strings.TrimSuffix(strings.TrimSuffix(baseTarget, ".__getattribute__"), ".__getattr__")
+					if pythonReflectionTargets[modPart] {
+						addHigh(fmt.Sprintf("uses dynamic %s attribute lookup", baseTarget), t.line)
+					}
+				}
+			}
 			if strings.HasPrefix(resolved, "ctypes.cdll.") || strings.HasPrefix(resolved, "ctypes.windll.") {
 				parts := strings.Split(resolved, ".")
 				addHigh("loads native dynamic library via "+parts[0]+"."+parts[1], t.line)
@@ -1472,6 +1508,8 @@ func scanPythonBuildScript(relPath string, data []byte) []finding.Finding {
 			if afterIdx < n && tokens[afterIdx].kind == pyTokPunct && tokens[afterIdx].val == "[" {
 				if chain == "__builtins__" || resolved == "builtins.__dict__" || resolved == "__builtins__.__dict__" {
 					addHigh("indexes builtins dictionary dynamically", t.line)
+				} else if resolved == "sys.modules" {
+					addHigh("indexes sys.modules dynamically", t.line)
 				} else if strings.HasSuffix(resolved, ".__dict__") {
 					modPart := strings.TrimSuffix(resolved, ".__dict__")
 					if pythonReflectionTargets[modPart] {
@@ -1650,8 +1688,9 @@ func (p pyProjectParsed) isSetuptoolsBackend() bool {
 }
 
 func (p pyProjectParsed) backendActive(kind string) bool {
-	// Per PEP 517 / pip fallback rules, omitting build-backend selects legacy setuptools only
-	// (even if backend-path is present without build-backend, which pip rejects).
+	// Per PEP 517 / pip fallback rules, omitting build-backend falls back to legacy setuptools
+	// (`setuptools.build_meta:__legacy__`, loaded through backend-path when set), leaving
+	// Hatch, PDM, and Poetry tool hooks dormant.
 	if !p.hasExplicitBackend {
 		return kind == "setuptools"
 	}
@@ -2522,6 +2561,13 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 	secArrayDepth := 0
 	secArrayStartLine := 0
 
+	inSecInline := false
+	var secInlinePath []string
+	var secInlineBuf strings.Builder
+	secInlineBraceDepth := 0
+	secInlineBracketDepth := 0
+	secInlineStartLine := 0
+
 	seenSecKeys := map[string]bool{}
 	ensureHatchHook := func(secKey string, isMetadata bool, targetName string, ln int) *pyProjectCustomHook {
 		h := res.hatchCustomHooks[secKey]
@@ -3113,7 +3159,7 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 		}
 		sc := scanPyProjectTOMLLine(rawLine, inML)
 		if sc.err != "" {
-			if isPyProjectSecuritySection(sectionParts) || (inSecArray && bestEffortArrayKind == "") || wasInML || sc.hasML {
+			if isPyProjectSecuritySection(sectionParts) || (inSecArray && bestEffortArrayKind == "") || inSecInline || wasInML || sc.hasML {
 				addErr(lineNum, sc.err)
 				return res
 			}
@@ -3145,6 +3191,10 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 		inML = sc.mlOpen
 
 		if sc.hasML {
+			if inSecInline {
+				addErr(lineNum, "multiline triple-quoted string inside security inline table is not supported")
+				return res
+			}
 			if inSecArray {
 				if bestEffortArrayKind != "" {
 					recordBestEffortErr(bestEffortArrayKind, secArrayPath, "multiline triple-quoted string in array")
@@ -3220,6 +3270,24 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 
 		line := strings.TrimSpace(sc.code)
 		if line == "" {
+			continue
+		}
+
+		if inSecInline {
+			secInlineBuf.WriteByte(' ')
+			secInlineBuf.WriteString(line)
+			secInlineBraceDepth += sc.braceDelta
+			secInlineBracketDepth += sc.bracketDelta
+			if secInlineBraceDepth < 0 || secInlineBracketDepth < 0 {
+				addErr(lineNum, "unbalanced delimiters in security inline table")
+				return res
+			}
+			if secInlineBraceDepth == 0 && secInlineBracketDepth == 0 {
+				applySecScalar(secInlinePath, secInlineBuf.String(), secInlineStartLine)
+				inSecInline = false
+				secInlinePath = nil
+				secInlineBuf.Reset()
+			}
 			continue
 		}
 
@@ -3602,10 +3670,6 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 		}
 
 		if strings.HasPrefix(val, "{") {
-			if sc.braceDelta != 0 {
-				addErr(lineNum, "multiline inline table in security key is not supported")
-				return res
-			}
 			_, _, _, isHatchCustom := isHatchCustomHookSection(fullPath)
 			_, _, isHatchBuildHook := isHatchBuildHookSection(fullPath)
 			isAllowedInline := isHatchCustom || isHatchBuildHook ||
@@ -3617,6 +3681,24 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 				(len(fullPath) == 4 && fullPath[0] == "tool" && fullPath[1] == "setuptools" && fullPath[2] == "dynamic")
 			if !isAllowedInline {
 				addErr(lineNum, "inline table not supported for "+strings.Join(fullPath, "."))
+				if !updateUnrelatedDepth(sc.bracketDelta, sc.braceDelta, lineNum) {
+					return res
+				}
+				continue
+			}
+			if sc.braceDelta < 0 || sc.bracketDelta < 0 {
+				addErr(lineNum, "unbalanced delimiters in security inline table")
+				return res
+			}
+			if sc.braceDelta > 0 || sc.bracketDelta > 0 {
+				// Valid TOML 1.0 permits newlines/comments inside `[...]` arrays nested in `{...}`.
+				inSecInline = true
+				secInlinePath = fullPath
+				secInlineStartLine = lineNum
+				secInlineBuf.Reset()
+				secInlineBuf.WriteString(val)
+				secInlineBraceDepth = sc.braceDelta
+				secInlineBracketDepth = sc.bracketDelta
 				continue
 			}
 			applySecScalar(fullPath, val, lineNum)
@@ -3628,6 +3710,9 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 
 	if inML != "" {
 		addErr(mlStartLine, "unclosed triple-quoted TOML string")
+	}
+	if inSecInline {
+		addErr(secInlineStartLine, "unclosed TOML inline table in security section")
 	}
 	if inSecArray {
 		if bestEffortArrayKind != "" {
@@ -4780,9 +4865,26 @@ func extractPyProjectHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 			mod = mod[:colon]
 		}
 		if mod == "" {
+			// When build-backend is omitted, pip loads setuptools.build_meta:__legacy__ through backend-path.
+			recordModuleCandidates("PEP 517 build backend", "build-system.backend-path", "setuptools.build_meta", parsed.backendPath, true, true, true)
 			sink.setCoverageErr(fmt.Errorf("build-system.backend-path set without build-backend in %s", sink.norm))
 		} else {
 			recordModuleCandidates("PEP 517 build backend", "build-system.backend-path", mod, parsed.backendPath, true, true, true)
+		}
+		// Watch dedicated non-root backend-path subdirectories (e.g. `_build`) as Python search
+		// directories so adding a shadowed import like `_build/zipfile.py` surfaces in vetlo diff,
+		// while avoiding false positives on unrelated source files when backend-path = ["."].
+		normBase := baseDir
+		if normBase == "" {
+			normBase = "."
+		}
+		for _, bp := range parsed.backendPath {
+			pPOSIX, okP, _ := resolvePythonRepoPath(bp, baseDir, false, true, true)
+			pWin, okW, _ := resolvePythonRepoPath(bp, baseDir, true, true, true)
+			isDedicatedSubdir := (okP && pPOSIX != "." && pPOSIX != normBase) || (okW && pWin != "." && pWin != normBase)
+			if isDedicatedSubdir {
+				recordPyTarget("PEP 517 build backend search path", "build-system.backend-path", bp, false, false, true, false, true, true)
+			}
 		}
 	}
 

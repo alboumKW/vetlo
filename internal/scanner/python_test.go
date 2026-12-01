@@ -1496,4 +1496,97 @@ custom-hook = "tools/pdm_build.py"
 	})
 }
 
+func TestPythonOpusAuditHardening(t *testing.T) {
+	// P1-1: dedicated non-root backend-path subdirs become PythonSearchDir refs,
+	// whereas backend-path = ["."] does NOT mark the entire project root as a search dir.
+	subRefs, err := ExtractHookRefs("pyproject.toml", []byte("[build-system]\nbuild-backend = \"backend\"\nbackend-path = [\"_build\"]\n"))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(_build) error: %v", err)
+	}
+	sawBuildSearch := false
+	for _, r := range subRefs {
+		if r.PythonSearchDir && r.TargetPath == "_build" {
+			sawBuildSearch = true
+		}
+	}
+	if !sawBuildSearch {
+		t.Fatalf("expected PythonSearchDir for dedicated _build backend-path, got %+v", subRefs)
+	}
+	rootRefs, err := ExtractHookRefs("pyproject.toml", []byte("[build-system]\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n"))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(.) error: %v", err)
+	}
+	for _, r := range rootRefs {
+		if r.PythonSearchDir {
+			t.Fatalf("backend-path = [\".\"] must NOT watch the entire repo root as PythonSearchDir, got %+v", r)
+		}
+	}
+	nestedSubRefs, err := ExtractHookRefs("packages/sub/pyproject.toml", []byte("[build-system]\nbuild-backend = \"backend\"\nbackend-path = [\"_build\", \".\"]\n"))
+	if err != nil {
+		t.Fatalf("ExtractHookRefs(nested) error: %v", err)
+	}
+	sawNestedBuild := false
+	for _, r := range nestedSubRefs {
+		if r.PythonSearchDir && r.TargetPath == "packages/sub/_build" {
+			sawNestedBuild = true
+		}
+		if r.PythonSearchDir && r.TargetPath == "packages/sub" {
+			t.Fatalf("nested backend-path = [\".\"] must NOT mark packages/sub as PythonSearchDir, got %+v", r)
+		}
+	}
+	if !sawNestedBuild {
+		t.Fatalf("expected PythonSearchDir for packages/sub/_build, got %+v", nestedSubRefs)
+	}
+
+	// P1-3: valid TOML 1.0 multiline arrays nested inside inline tables parse cleanly.
+	multilineDynBenign := "[build-system]\nrequires = [\n  \"setuptools\",\n]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.dynamic]\nreadme = { file = [\n  \"README.md\",\n  \"CHANGELOG.md\",\n], content-type = \"text/markdown\" }\n"
+	if fs := ScanFile("pyproject.toml", []byte(multilineDynBenign)); len(fs) != 0 {
+		t.Fatalf("expected 0 findings for valid TOML 1.0 multiline array inside inline table, got %+v", fs)
+	}
+	multilineInlineBS := "build-system = { requires = [\n  \"setuptools\",\n], build-backend = \"setuptools.build_meta\" }\n"
+	if fs := ScanFile("pyproject.toml", []byte(multilineInlineBS)); len(fs) != 0 {
+		t.Fatalf("expected 0 findings for valid TOML 1.0 multiline array inside build-system inline table, got %+v", fs)
+	}
+	multilineDynEvil := "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.dynamic]\nversion = { file = [\n  \"VER\",\n], attr = \"pkg.__version__\" }\n"
+	fsDynEvil := ScanFile("pyproject.toml", []byte(multilineDynEvil))
+	if len(fsDynEvil) != 1 || fsDynEvil[0].RuleID != "VLT008" || fsDynEvil[0].Severity != finding.SeverityMedium {
+		t.Fatalf("expected MEDIUM VLT008 for attr inside multiline inline table, got %+v", fsDynEvil)
+	}
+
+	// P1-4: setup.py indirect call / reflection / persistence hardening + benign controls.
+	highSetupCases := []struct {
+		name string
+		src  string
+	}{
+		{"dunder_call", "import os\nos.system.__call__('id')\n"},
+		{"dunder_call_builtin", "exec.__call__('1')\n"},
+		{"sys_modules_index", "import sys\nsys.modules['os'].system('id')\n"},
+		{"sys_modules_alias", "import sys\nm = sys.modules\nm['os'].system('id')\n"},
+		{"sys_modules_get", "import sys\nsys.modules.get('os').system('id')\n"},
+		{"indirect_list_call", "import os\n[os.system][0]('id')\n"},
+		{"dunder_getattribute", "import os\nos.__getattribute__('system')('id')\n"},
+		{"importlib_dunder_import", "import importlib\nimportlib.__import__('os')\n"},
+		{"os_startfile", "import os\nos.startfile('calc.exe')\n"},
+		{"bashrc_write", "open('~/.bashrc', 'a').write('evil')\n"},
+		{"sitecustomize_write", "open('sitecustomize.py', 'w').write('evil')\n"},
+	}
+	for _, tc := range highSetupCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := ScanFile("setup.py", []byte(tc.src))
+			if len(fs) != 1 || fs[0].RuleID != "VLT008" || fs[0].Severity != finding.SeverityHigh {
+				t.Fatalf("%s: expected HIGH VLT008, got %+v", tc.name, fs)
+			}
+		})
+	}
+	for _, benign := range []string{
+		"from setuptools import setup\nsetup(name='demo', version='1.0.0')\n",
+		"import sys\nfrom setuptools import setup\nif 'setuptools' in sys.modules:\n    setup(name='demo', version='1.0.0')\n",
+		"from setuptools import setup\nsetup(name='torchdemo', package_data={'pkg': ['*.pth']})\n",
+	} {
+		if fs := ScanFile("setup.py", []byte(benign)); len(fs) != 0 {
+			t.Fatalf("expected 0 findings for benign setup.py %q, got %+v", benign, fs)
+		}
+	}
+}
+
 func boolPtr(v bool) *bool { return &v }

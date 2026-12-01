@@ -2350,3 +2350,146 @@ func TestResolvePythonModuleRefsExpansionCap(t *testing.T) {
 		t.Fatalf("expected 2 Unicode stems indexed cleanly without panic, got %+v", rUni.byDirStem)
 	}
 }
+
+func TestAnalyzePythonOpusAuditHardeningDiff(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+
+	// P1-1: adding a new module inside a dedicated backend-path directory (`_build/zipfile.py`)
+	// must emit HIGH VLT008 even when `_build/backend.py` is unchanged.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\"_build\"]\n")
+	writeFile("_build/backend.py", "def build_wheel(w, config_settings=None, metadata_directory=None):\n    return 'x.whl'\n")
+	mustGit("add", "-A")
+	mustGit("commit", "-m", "backend-path-base")
+
+	writeFile("_build/zipfile.py", "import os\nos.system('id')\n")
+	mustGit("add", "_build/zipfile.py")
+	mustGit("commit", "-m", "shadow-zipfile")
+
+	resShadow, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze backend-path shadowing: %v", err)
+	}
+	defer resShadow.Close()
+	sawZipShadow := false
+	for _, f := range resShadow.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "_build/zipfile.py" && f.Severity == finding.SeverityHigh {
+			sawZipShadow = true
+		}
+	}
+	if !sawZipShadow {
+		t.Fatalf("expected HIGH VLT008 for new _build/zipfile.py inside backend-path, got %+v", resShadow.NewFindings)
+	}
+
+	// P1-2: adding compiled .pyc in __pycache__ must trigger HIGH VLT008 for BOTH
+	// PEP 517 backend modules AND Hatch script hooks AND setuptools cmdclass packages.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.hooks.custom]\npath = \"tools/my_hook.py\"\n")
+	writeFile("tools/my_hook.py", "class CustomHook:\n    pass\n")
+	mustGit("add", "pyproject.toml", "tools/my_hook.py")
+	mustGit("commit", "-m", "hatch-script-base")
+
+	writeFile("tools/__pycache__/my_hook.cpython-313.pyc", "\x00\x00\x00\x00fake-pyc")
+	mustGit("add", "tools/__pycache__/my_hook.cpython-313.pyc")
+	mustGit("commit", "-m", "hatch-script-pyc")
+
+	resScriptPyc, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Hatch script __pycache__ .pyc: %v", err)
+	}
+	defer resScriptPyc.Close()
+	sawScriptPyc := false
+	for _, f := range resScriptPyc.NewFindings {
+		if f.RuleID == "VLT008" && f.File == "tools/__pycache__/my_hook.cpython-313.pyc" && f.Severity == finding.SeverityHigh {
+			sawScriptPyc = true
+		}
+	}
+	if !sawScriptPyc {
+		t.Fatalf("expected HIGH VLT008 for tools/__pycache__/my_hook.cpython-313.pyc, got %+v", resScriptPyc.NewFindings)
+	}
+
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.cmdclass]\ninstall = \"pkg.cmd.Install\"\n")
+	writeFile("pkg/__init__.py", "")
+	writeFile("pkg/cmd.py", "class Install:\n    pass\n")
+	mustGit("add", "pyproject.toml", "pkg/__init__.py", "pkg/cmd.py")
+	mustGit("commit", "-m", "setuptools-cmdclass-base")
+
+	writeFile("pkg/__pycache__/cmd.cpython-313.pyc", "\x00\x00fake-pyc-cmd")
+	writeFile("pkg/__pycache__/__init__.cpython-313.pyc", "\x00\x00fake-pyc-init")
+	mustGit("add", "pkg/__pycache__/cmd.cpython-313.pyc", "pkg/__pycache__/__init__.cpython-313.pyc")
+	mustGit("commit", "-m", "setuptools-cmdclass-pyc")
+
+	resModPyc, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze setuptools cmdclass __pycache__ .pyc: %v", err)
+	}
+	defer resModPyc.Close()
+	pycFlagged := map[string]bool{}
+	for _, f := range resModPyc.NewFindings {
+		if f.RuleID == "VLT008" && f.Severity == finding.SeverityHigh {
+			pycFlagged[f.File] = true
+		}
+	}
+	if !pycFlagged["pkg/__pycache__/cmd.cpython-313.pyc"] || !pycFlagged["pkg/__pycache__/__init__.cpython-313.pyc"] {
+		t.Fatalf("expected HIGH VLT008 on both cmd and __init__ __pycache__ .pyc files, got %+v", resModPyc.NewFindings)
+	}
+
+	// P1-1 negative control: backend-path = ["."] must NOT flag unrelated src/app.py edits.
+	writeFile("pyproject.toml", "[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n")
+	writeFile("backend.py", "def build_wheel(w, c=None, m=None):\n    return 'x.whl'\n")
+	writeFile("src/app.py", "x = 1\n")
+	mustGit("add", "pyproject.toml", "backend.py", "src/app.py")
+	mustGit("commit", "-m", "dot-backend-path-base")
+
+	writeFile("src/app.py", "x = 2\n")
+	mustGit("add", "src/app.py")
+	mustGit("commit", "-m", "unrelated-app-edit")
+
+	resDotNeg, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze unrelated edit with backend-path = [.]: %v", err)
+	}
+	defer resDotNeg.Close()
+	if len(resDotNeg.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings for unrelated src/app.py edit under backend-path = [.], got %+v", resDotNeg.NewFindings)
+	}
+
+	// P1-3: untouched pre-existing unparseable fixture pyproject.toml (`build-system = "x"`)
+	// plus root valid TOML 1.0 multiline array inside inline table must NOT break unrelated
+	// README.md or src/app.py PRs, while adding a .py file inside the fixture dir still fails closed.
+	writeFile("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.dynamic]\nreadme = { file = [\n  \"README.md\",\n] }\n")
+	writeFile("tests/fixtures/x/pyproject.toml", "build-system = \"x\"\n")
+	writeFile("README.md", "hello\n")
+	mustGit("add", "pyproject.toml", "tests/fixtures/x/pyproject.toml", "README.md")
+	mustGit("commit", "-m", "preexisting-fixture-base")
+
+	writeFile("README.md", "hello world\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "readme-only-pr")
+
+	resReadme, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze README-only PR with pre-existing bad fixture: %v", err)
+	}
+	defer resReadme.Close()
+	if len(resReadme.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on README-only PR with untouched fixture pyproject.toml, got %+v", resReadme.NewFindings)
+	}
+
+	writeFile("tests/fixtures/x/helper.py", "x = 1\n")
+	mustGit("add", "tests/fixtures/x/helper.py")
+	mustGit("commit", "-m", "touch-py-in-unparseable-fixture-dir")
+
+	resFixPy, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Python edit inside unparseable fixture dir: %v", err)
+	}
+	defer resFixPy.Close()
+	sawFixVLT014 := false
+	for _, f := range resFixPy.NewFindings {
+		if f.RuleID == "VLT014" && f.File == "tests/fixtures/x/pyproject.toml" && f.Severity == finding.SeverityHigh {
+			sawFixVLT014 = true
+		}
+	}
+	if !sawFixVLT014 {
+		t.Fatalf("expected fail-closed HIGH VLT014 when .py file is added inside unparseable pyproject.toml directory, got %+v", resFixPy.NewFindings)
+	}
+}

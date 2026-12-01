@@ -1832,7 +1832,17 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				refs, parseErr = scanner.ExtractHookRefsWithOptions(manifestPath, data, extractOpts)
 			}
 			if parseErr != nil {
-				if !reportedVLT014[manifestPath] {
+				suppressPreexistingPyProject := false
+				if !isDynamicYarnEnv && !modifiedFiles[manifestPath] && effectiveBase != "" &&
+					strings.EqualFold(path.Base(manifestPath), "pyproject.toml") {
+					if baseManifestData, bErr := readFileAt(rx, effectiveBase, manifestPath, maxDiffFileBytes); bErr == nil && bytes.Equal(baseManifestData, data) {
+						manifestDir := path.Dir(manifestPath)
+						if !hasPythonExecCandidateUnderDir(manifestDir, touchedFiles, deletedFiles, symlinkSet) {
+							suppressPreexistingPyProject = true
+						}
+					}
+				}
+				if !suppressPreexistingPyProject && !reportedVLT014[manifestPath] {
 					reportedVLT014[manifestPath] = true
 					res.NewFindings = append(res.NewFindings, finding.Finding{
 						RuleID:   "VLT014",
@@ -2087,7 +2097,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			// Resolve Python module, archive-root, and search-path hooks against base and head
 			// snapshots using one shared diff-wide index and cumulative safety budget.
 			for _, r := range refs {
-				if r.PythonModule || r.PythonPackageOnly || r.PythonSearchDir || r.PythonArchiveRoot {
+				if r.PythonModule || r.PythonPackageOnly || r.PythonSearchDir || r.PythonArchiveRoot || isPyProjectScriptRef(r) {
 					if pyHookResolver == nil {
 						pyHookResolver = newPythonHookResolver(touchedFiles, deletedFiles, symlinkSet, baseSymlinkSet)
 					}

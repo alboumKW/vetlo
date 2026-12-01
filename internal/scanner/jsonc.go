@@ -21,7 +21,24 @@ var (
 // commas are removed, nesting depth is bounded, unpaired UTF-16 surrogates are rejected, and
 // duplicate object keys are rejected so parser differentials cannot shadow security-relevant fields.
 func decodeJSONC(data []byte, v any) error {
-	clean, err := stripJSONC(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	return decodeJSONWithComments(data, v, true)
+}
+
+// decodeJSONStrictComments matches Node.js `JSON.parse(stripJsonComments(content))` used by
+// Gemini CLI: // and /* */ comments are stripped, while trailing commas, leading UTF-8 BOM,
+// duplicate keys, unpaired UTF-16 surrogates, and excessive nesting fail closed.
+func decodeJSONStrictComments(data []byte, v any) error {
+	return decodeJSONWithComments(data, v, false)
+}
+
+func decodeJSONWithComments(data []byte, v any, allowTrailingCommas bool) error {
+	var clean []byte
+	var err error
+	if allowTrailingCommas {
+		clean, err = stripJSONC(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	} else {
+		clean, err = stripJSONCComments(data)
+	}
 	if err != nil {
 		return err
 	}
@@ -202,6 +219,14 @@ func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 // U+2029, so text after one of those is live for VS Code and comment for others. vetlo cannot
 // pick one reading, so such a file is refused and the caller reports VLT014.
 func stripJSONC(in []byte) ([]byte, error) {
+	raw, err := stripJSONCComments(in)
+	if err != nil {
+		return nil, err
+	}
+	return stripJSONTrailingCommas(raw), nil
+}
+
+func stripJSONCComments(in []byte) ([]byte, error) {
 	var out bytes.Buffer
 	out.Grow(len(in))
 
@@ -268,13 +293,15 @@ func stripJSONC(in []byte) ([]byte, error) {
 		}
 		out.WriteByte(c)
 	}
+	return out.Bytes(), nil
+}
 
+func stripJSONTrailingCommas(raw []byte) []byte {
 	// Remove trailing commas before } or ] outside strings, only after a value token.
-	raw := out.Bytes()
 	var clean bytes.Buffer
 	clean.Grow(len(raw))
-	inStr = false
-	escaped = false
+	inStr := false
+	escaped := false
 	var prevNonWS byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
@@ -309,5 +336,5 @@ func stripJSONC(in []byte) ([]byte, error) {
 			prevNonWS = c
 		}
 	}
-	return clean.Bytes(), nil
+	return clean.Bytes()
 }

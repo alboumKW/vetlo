@@ -1695,6 +1695,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					)
 				}
 			}
+			// Expand Gemini CLI home overrides (e.g. GEMINI_CLI_HOME=. in .gemini/.env) so
+			// adding or editing user-scope extensions/settings under <home>/.gemini/ surfaces.
+			refs = expandGeminiHomeExtensionRefs(refs, touchedFiles)
 			for _, ref := range refs {
 				type hookMatch struct {
 					path       string
@@ -1936,7 +1939,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 // listHookManifests returns all non-symlink hook manifest files present at headRef
 // (or tracked + untracked non-ignored files in the working tree when headRef == ""),
 // reporting symlinked manifests AND symlinked hook configuration directories
-// (.vscode, .claude, .cursor, .devcontainer, .cargo) as coverage findings.
+// (scanner.HookConfigDirNames()) as coverage findings.
 func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) ([]string, []finding.Finding, error) {
 	workTreeRoot := rx.repoDir
 	var manifests []string
@@ -1991,8 +1994,9 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) 
 	}
 
 	// Check top-level hook configuration directories directly via retained handle in case
-	// a symlinked config directory is untracked or gitignored.
-	for _, dirName := range []string{".vscode", ".claude", ".cursor", ".devcontainer", ".cargo"} {
+	// a symlinked config directory is untracked or gitignored (nested directories are
+	// covered through Git tracked and non-ignored untracked enumeration below).
+	for _, dirName := range scanner.HookConfigDirNames() {
 		if workTreeRoot.IsSymlink(dirName) || symlinkSet[dirName] {
 			addCov(dirName, "Existing symlinked hook configuration directory could not be inspected for script edits")
 		}
@@ -5659,6 +5663,74 @@ func loadNodeDirPkgMeta(rx repoExec, ref, pkgPath, requestDir string, windowsSep
 	res.mainRaw = mainNorm
 	res.mainResolved = strings.Join(segs, "/")
 	return res
+}
+
+func expandGeminiHomeExtensionRefs(refs []scanner.HookRef, touchedFiles map[string]bool) []scanner.HookRef {
+	if len(refs) == 0 || len(touchedFiles) == 0 {
+		return refs
+	}
+	var extra []scanner.HookRef
+	seen := map[string]bool{}
+	var sortedTouched []string
+	for _, ref := range refs {
+		if ref.Trigger != "Gemini CLI home override" {
+			continue
+		}
+		if sortedTouched == nil {
+			sortedTouched = make([]string, 0, len(touchedFiles))
+			for tp := range touchedFiles {
+				sortedTouched = append(sortedTouched, tp)
+			}
+			sort.Strings(sortedTouched)
+		}
+		// Gemini CLI resolves relative GEMINI_CLI_HOME against the working directory where
+		// gemini is invoked, so match <home>/.gemini/ both directly and at any subdirectory depth
+		// under the .gemini/.env workspace root.
+		envRoot := path.Dir(path.Dir(ref.Manifest))
+		if envRoot == "." || envRoot == "/" {
+			envRoot = ""
+		}
+		envRootPrefix := ""
+		if envRoot != "" {
+			envRootPrefix = strings.ToLower(envRoot) + "/"
+		}
+		home := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(ref.TargetPath), "/"), "./")
+		homeLow := strings.ToLower(home)
+		directPrefix := ".gemini/"
+		nestedNeedle := "/.gemini/"
+		if homeLow != "" && homeLow != "." {
+			directPrefix = homeLow + "/.gemini/"
+			nestedNeedle = "/" + homeLow + "/.gemini/"
+		}
+		for _, tp := range sortedTouched {
+			if tp == ref.Manifest {
+				continue
+			}
+			tpLow := strings.ToLower(tp)
+			directMatch := strings.HasPrefix(tpLow, directPrefix)
+			nestedMatch := (envRootPrefix == "" || strings.HasPrefix(tpLow, envRootPrefix)) && strings.Contains(tpLow, nestedNeedle)
+			if !directMatch && !nestedMatch {
+				continue
+			}
+			key := ref.Manifest + "|" + ref.HookName + "|" + tp
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			extra = append(extra, scanner.HookRef{
+				Manifest:        ref.Manifest,
+				RuleID:          "VLT007",
+				Trigger:         ref.Trigger,
+				HookName:        ref.HookName,
+				TargetPath:      tp,
+				CaseInsensitive: true,
+			})
+		}
+	}
+	if len(extra) == 0 {
+		return refs
+	}
+	return append(refs, extra...)
 }
 
 func findingKey(f finding.Finding) string {

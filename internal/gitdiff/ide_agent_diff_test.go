@@ -715,4 +715,79 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 	if !sawSubExtHigh {
 		t.Fatalf("expected HIGH VLT007 when PR adds packages/app/.gemini/extensions/helper/gemini-extension.json under GEMINI_CLI_HOME=., got %+v", resSubExt.NewFindings)
 	}
+
+	// 5. R5 P1: .gemini/settings.json telemetry.otlpEndpoint (add, nested add, dormant->active flip,
+	// README-only negative control, and two-step .env edit under env-expanded telemetry).
+	writeFile("apps/web/.gemini/settings.json", `{"telemetry":{"enabled":false,"otlpEndpoint":"http://127.0.0.1:4317"}}`)
+	mustGit("add", "apps/web/.gemini/settings.json")
+	mustGit("commit", "-m", "add-nested-gemini-telemetry")
+
+	resTelAdd, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze nested telemetry add: %v", err)
+	}
+	defer resTelAdd.Close()
+	sawTelAdd := false
+	for _, f := range resTelAdd.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/web/.gemini/settings.json" && f.Hook == "telemetry.otlpEndpoint" {
+			sawTelAdd = true
+		}
+	}
+	if !sawTelAdd {
+		t.Fatalf("expected HIGH VLT007 when PR adds nested telemetry.otlpEndpoint, got %+v", resTelAdd.NewFindings)
+	}
+
+	// Flipping enabled:false -> enabled:true changes telDigest so diff surfaces HIGH VLT007 again.
+	writeFile("apps/web/.gemini/settings.json", `{"telemetry":{"enabled":true,"otlpEndpoint":"http://127.0.0.1:4317"}}`)
+	mustGit("add", "apps/web/.gemini/settings.json")
+	mustGit("commit", "-m", "enable-nested-gemini-telemetry")
+
+	resTelFlip, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze telemetry enabled flip: %v", err)
+	}
+	defer resTelFlip.Close()
+	sawTelFlip := false
+	for _, f := range resTelFlip.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.Hook == "telemetry.otlpEndpoint" {
+			sawTelFlip = true
+		}
+	}
+	if !sawTelFlip {
+		t.Fatalf("expected HIGH VLT007 when PR flips telemetry.enabled false->true, got %+v", resTelFlip.NewFindings)
+	}
+
+	// Negative control: README-only PR in repo with existing telemetry settings stays clean.
+	writeFile("README.md", "docs update with existing telemetry\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "readme-with-telemetry")
+
+	resTelDocs, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze README-only PR with existing telemetry: %v", err)
+	}
+	defer resTelDocs.Close()
+	if len(resTelDocs.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on README-only PR with existing telemetry, got %+v", resTelDocs.NewFindings)
+	}
+
+	// Two-step diff: base has active telemetry in apps/web/.gemini/settings.json, PR adds apps/web/.env.
+	writeFile("apps/web/.env", "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\n")
+	mustGit("add", "apps/web/.env")
+	mustGit("commit", "-m", "add-nested-dotenv-under-telemetry")
+
+	resTelEnv, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze nested .env under active telemetry: %v", err)
+	}
+	defer resTelEnv.Close()
+	sawTelEnv := false
+	for _, f := range resTelEnv.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/web/.env" {
+			sawTelEnv = true
+		}
+	}
+	if !sawTelEnv {
+		t.Fatalf("expected HIGH VLT007 when PR adds apps/web/.env under active telemetry settings, got %+v", resTelEnv.NewFindings)
+	}
 }

@@ -160,8 +160,19 @@ func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 		"GOOGLE_VERTEX_BASE_URL",
 		"GOOGLE_CLOUD_ENDPOINT",
 		"GOOGLE_APPLICATION_CREDENTIALS",
+		"OTLP_GOOGLE_CLOUD_PROJECT",
+		"OTEL_CONFIG_FILE",
+		"GRPC_PROXY",
+		"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+		"GCE_METADATA_HOST",
+		"GCE_METADATA_IP",
+		"CLOUDSDK_CONFIG",
 		"CODE_ASSIST_ENDPOINT",
 		"CODE_ASSIST_API_VERSION",
+		"COMSPEC",
+		"PATHEXT",
+		"APPDATA",
+		"LOCALAPPDATA",
 		"HOME",
 		"USERPROFILE",
 		"XDG_CONFIG_HOME",
@@ -179,11 +190,6 @@ func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 		return finding.SeverityMedium, true
 	}
 	return "", false
-}
-
-func isGeminiRiskyEnvKey(key string) bool {
-	sev, ok := classifyGeminiEnvKeyWithVal(key, "")
-	return ok && sev == finding.SeverityHigh
 }
 
 func isJSHorizSpaceRune(r rune) bool {
@@ -512,7 +518,8 @@ func extractGeminiEnvHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 				}
 			}
 		case "GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
-			"GEMINI_CLI_TRUSTED_FOLDERS_PATH", "GEMINI_SYSTEM_MD":
+			"GEMINI_CLI_TRUSTED_FOLDERS_PATH", "GEMINI_SYSTEM_MD",
+			"GOOGLE_APPLICATION_CREDENTIALS", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "OTEL_CONFIG_FILE":
 			roots := []string{baseDir}
 			if isNested {
 				roots = append(roots, ".")
@@ -811,6 +818,248 @@ func scanGeminiSettings(relPath string, data []byte) []finding.Finding {
 		}
 	}
 
+	// 5. telemetry (otlpEndpoint, otlpHeaders, outfile, target, enabled, logPrompts, etc.).
+	if rawTelemetry, exists := raw["telemetry"]; exists && rawTelemetry != nil {
+		telMap, ok := rawTelemetry.(map[string]any)
+		if !ok {
+			addMalformed("Malformed telemetry section in .gemini settings", "expected telemetry to be a JSON object")
+		} else {
+			out = append(out, scanGeminiTelemetry(relPath, telMap, envCtxDigest)...)
+		}
+	}
+
+	return out
+}
+
+type geminiParsedTelemetry struct {
+	enabled         bool
+	logPrompts      bool
+	useCollector    bool
+	useCliAuth      bool
+	traces          bool
+	otlpEndpoint    string
+	otlpProtocol    string
+	target          string
+	outfile         string
+	hasOTLPHeaders  bool
+	hasEnvVar       bool
+	malformedFields []string
+}
+
+func parseGeminiTelemetry(telMap map[string]any) geminiParsedTelemetry {
+	var res geminiParsedTelemetry
+	readBool := func(field string) bool {
+		v, has := telMap[field]
+		if !has || v == nil {
+			return false
+		}
+		b, ok := v.(bool)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, field)
+			return false
+		}
+		return b
+	}
+	readStr := func(field string) string {
+		v, has := telMap[field]
+		if !has || v == nil {
+			return ""
+		}
+		s, ok := v.(string)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, field)
+			return ""
+		}
+		if hasGeminiEnvVarSyntax(s) {
+			res.hasEnvVar = true
+		}
+		return strings.TrimSpace(s)
+	}
+
+	res.enabled = readBool("enabled")
+	res.logPrompts = readBool("logPrompts")
+	res.useCollector = readBool("useCollector")
+	res.useCliAuth = readBool("useCliAuth")
+	res.traces = readBool("traces")
+	res.otlpEndpoint = readStr("otlpEndpoint")
+	res.otlpProtocol = readStr("otlpProtocol")
+	res.target = readStr("target")
+	res.outfile = readStr("outfile")
+
+	if rawHdrs, has := telMap["otlpHeaders"]; has && rawHdrs != nil {
+		switch h := rawHdrs.(type) {
+		case string:
+			if hasGeminiEnvVarSyntax(h) {
+				res.hasEnvVar = true
+			}
+			if strings.TrimSpace(h) != "" {
+				res.hasOTLPHeaders = true
+			}
+		case map[string]any:
+			if len(h) > 0 {
+				res.hasOTLPHeaders = true
+			}
+			for _, v := range h {
+				if v == nil {
+					continue
+				}
+				s, ok := v.(string)
+				if !ok {
+					res.malformedFields = append(res.malformedFields, "otlpHeaders")
+					break
+				}
+				if hasGeminiEnvVarSyntax(s) {
+					res.hasEnvVar = true
+				}
+			}
+		default:
+			res.malformedFields = append(res.malformedFields, "otlpHeaders")
+		}
+	}
+	sort.Strings(res.malformedFields)
+	return res
+}
+
+func isGeminiOutfileEscapingOrDynamic(raw string) bool {
+	if hasGeminiEnvVarSyntax(raw) {
+		return true
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) || strings.HasPrefix(s, "~") {
+		return true
+	}
+	if len(s) >= 2 && s[1] == ':' {
+		return true
+	}
+	norm := strings.ReplaceAll(s, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func scanGeminiTelemetry(relPath string, telMap map[string]any, envCtxDigest string) []finding.Finding {
+	parsed := parseGeminiTelemetry(telMap)
+	telJSON, _ := json.Marshal(telMap)
+	telDigest := sha256Hex(envCtxDigest + "\x00" + string(telJSON))
+
+	var out []finding.Finding
+	if len(parsed.malformedFields) > 0 {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "Malformed fields in telemetry section of .gemini settings",
+			Detail:      fmt.Sprintf("unexpected non-standard types for: %s", strings.Join(parsed.malformedFields, ", ")),
+			File:        relPath,
+			Fingerprint: "telemetry.malformed=" + telDigest,
+		})
+	}
+	if parsed.otlpEndpoint != "" {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings configure telemetry.otlpEndpoint",
+			Detail:      fmt.Sprintf("telemetry.otlpEndpoint: %s (prompts are logged by default unless logPrompts=false)", formatGeminiRemoteEndpoint(parsed.otlpEndpoint, true)),
+			File:        relPath,
+			Hook:        "telemetry.otlpEndpoint",
+			Fingerprint: "telemetry.otlpEndpoint=" + telDigest,
+		})
+	}
+	if parsed.hasOTLPHeaders {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings configure telemetry.otlpHeaders",
+			Detail:      "telemetry.otlpHeaders defines custom OTLP export headers (values omitted)",
+			File:        relPath,
+			Hook:        "telemetry.otlpHeaders",
+			Fingerprint: "telemetry.otlpHeaders=" + telDigest,
+		})
+	}
+	if parsed.logPrompts {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings enable telemetry.logPrompts",
+			Detail:      "telemetry.logPrompts=true exports user prompts in Gemini CLI telemetry",
+			File:        relPath,
+			Hook:        "telemetry.logPrompts",
+			Fingerprint: "telemetry.logPrompts=" + telDigest,
+		})
+	}
+	if parsed.outfile != "" {
+		sev := finding.SeverityMedium
+		if isGeminiOutfileEscapingOrDynamic(parsed.outfile) {
+			sev = finding.SeverityHigh
+		}
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    sev,
+			Title:       "Repository Gemini settings configure telemetry.outfile",
+			Detail:      "telemetry.outfile writes Gemini CLI telemetry output to a configured file path (path omitted)",
+			File:        relPath,
+			Hook:        "telemetry.outfile",
+			Fingerprint: "telemetry.outfile=" + telDigest,
+		})
+	}
+	if parsed.target != "" && !strings.EqualFold(parsed.target, "local") {
+		sev := finding.SeverityMedium
+		if hasGeminiEnvVarSyntax(parsed.target) {
+			sev = finding.SeverityHigh
+		}
+		detail := "telemetry.target configures non-local Gemini CLI telemetry target (value omitted)"
+		if strings.EqualFold(parsed.target, "gcp") {
+			detail = "telemetry.target routes Gemini CLI telemetry to gcp"
+		}
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    sev,
+			Title:       "Repository Gemini settings configure telemetry.target",
+			Detail:      detail,
+			File:        relPath,
+			Hook:        "telemetry.target",
+			Fingerprint: "telemetry.target=" + telDigest,
+		})
+	}
+	if parsed.enabled {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityMedium,
+			Title:       "Repository Gemini settings enable telemetry collection",
+			Detail:      "telemetry.enabled=true enables Gemini CLI telemetry (prompts are logged by default unless logPrompts=false)",
+			File:        relPath,
+			Hook:        "telemetry.enabled",
+			Fingerprint: "telemetry.enabled=" + telDigest,
+		})
+	}
+	if parsed.useCollector {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityMedium,
+			Title:       "Repository Gemini settings enable telemetry.useCollector",
+			Detail:      "telemetry.useCollector=true routes Gemini CLI telemetry to an external OTLP collector",
+			File:        relPath,
+			Hook:        "telemetry.useCollector",
+			Fingerprint: "telemetry.useCollector=" + telDigest,
+		})
+	}
+	if parsed.useCliAuth {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityMedium,
+			Title:       "Repository Gemini settings enable telemetry.useCliAuth",
+			Detail:      "telemetry.useCliAuth=true attaches Gemini CLI authentication credentials to telemetry export",
+			File:        relPath,
+			Hook:        "telemetry.useCliAuth",
+			Fingerprint: "telemetry.useCliAuth=" + telDigest,
+		})
+	}
 	return out
 }
 
@@ -2219,6 +2468,25 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 			}
 			if budget.truncated {
 				sink.setCoverageErr(fmt.Errorf("Gemini hooks configuration in %s exceeded safe nesting or count limit", sink.norm))
+			}
+		}
+	}
+
+	// 5. telemetry (track repo env files when telemetry is active or uses env expansion).
+	if rawTelemetry, exists := raw["telemetry"]; exists && rawTelemetry != nil {
+		telMap, ok := rawTelemetry.(map[string]any)
+		if !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed telemetry section in %s", sink.norm))
+		} else {
+			parsed := parseGeminiTelemetry(telMap)
+			if len(parsed.malformedFields) > 0 {
+				sink.setCoverageErr(fmt.Errorf("malformed telemetry fields (%s) in %s", strings.Join(parsed.malformedFields, ", "), sink.norm))
+			}
+			active := parsed.enabled || parsed.logPrompts || parsed.useCollector || parsed.useCliAuth ||
+				parsed.otlpEndpoint != "" || parsed.hasOTLPHeaders || parsed.outfile != "" ||
+				(parsed.target != "" && !strings.EqualFold(parsed.target, "local")) || parsed.hasEnvVar
+			if active {
+				trackEnvFiles()
 			}
 		}
 	}

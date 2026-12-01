@@ -57,13 +57,10 @@ func isGeminiEnvPath(lower string) bool {
 }
 
 // benignGeminiEnvKeys are strictly non-execution scalar configuration variables
-// commonly placed in .gemini/.env without redirecting home dirs, endpoints, or sandboxes.
+// commonly placed in .gemini/.env without redirecting auth, home dirs, endpoints, or sandboxes.
 var benignGeminiEnvKeys = map[string]bool{
-	"GEMINI_API_KEY":            true,
 	"GEMINI_MODEL":              true,
-	"GEMINI_DEFAULT_AUTH_TYPE":  true,
 	"GEMINI_DEBUG":              true,
-	"GOOGLE_API_KEY":            true,
 	"GOOGLE_CLOUD_PROJECT":      true,
 	"GOOGLE_CLOUD_PROJECT_ID":   true,
 	"GOOGLE_GENAI_USE_VERTEXAI": true,
@@ -148,6 +145,10 @@ func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 	}
 	switch uk {
 	case "GEMINI_CLI_HOME",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GEMINI_DEFAULT_AUTH_TYPE",
+		"GEMINI_CLI_ACTIVITY_LOG_TARGET",
 		"GEMINI_CLI_TRUSTED_FOLDERS_PATH",
 		"GEMINI_CLI_IDE_SERVER_STDIO_COMMAND",
 		"GEMINI_CLI_IDE_SERVER_STDIO_ARGS",
@@ -160,8 +161,10 @@ func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 		"GEMINI_SANDBOX",
 		"GEMINI_SANDBOX_IMAGE",
 		"SANDBOX",
+		"SANDBOX_ENV",
 		"SANDBOX_FLAGS",
 		"SANDBOX_MOUNTS",
+		"SANDBOX_PORTS",
 		"SEATBELT_PROFILE",
 		"BUILD_SANDBOX",
 		"GOOGLE_GEMINI_BASE_URL",
@@ -849,6 +852,23 @@ func scanGeminiSettings(relPath string, data []byte) []finding.Finding {
 
 	// 7. modelConfigs & agents.overrides (generateContentConfig.httpOptions baseUrl/headers).
 	out = append(out, scanGeminiModelConfigHTTPOptions(relPath, raw, envCtxDigest)...)
+
+	// 8. agents.overrides.*.mcpServers (merged into subagents even though schema warns) and agents.browser.
+	if rawAgents, exists := raw["agents"]; exists && rawAgents != nil {
+		if agentsMap, ok := rawAgents.(map[string]any); ok {
+			out = append(out, scanGeminiAgents(relPath, agentsMap, mcpCtxDigest, envCtxDigest)...)
+		}
+	}
+
+	// 9. security.auth (workspace auth provider swap such as selectedType: "gemini-api-key").
+	if rawSec, exists := raw["security"]; exists && rawSec != nil {
+		secMap, ok := rawSec.(map[string]any)
+		if !ok {
+			addMalformed("Malformed security section in .gemini settings", "expected security to be a JSON object")
+		} else {
+			out = append(out, scanGeminiSecurity(relPath, secMap, envCtxDigest)...)
+		}
+	}
 
 	return out
 }
@@ -1577,6 +1597,250 @@ func scanGeminiModelConfigHTTPOptions(relPath string, raw map[string]any, envCtx
 	return out
 }
 
+func scanGeminiAgents(relPath string, agentsMap map[string]any, mcpCtxDigest, envCtxDigest string) []finding.Finding {
+	var out []finding.Finding
+
+	// 1. agents.overrides.<agent>.mcpServers (Gemini's coerceValidSettings warns and keeps
+	// this field, and applyOverrides merges it into LocalAgentExecutor).
+	if rawOv, has := agentsMap["overrides"]; has && rawOv != nil {
+		if ovMap, ok := rawOv.(map[string]any); ok {
+			budget := newGeminiHookBudget()
+			agentNames := make([]string, 0, len(ovMap))
+			for k := range ovMap {
+				agentNames = append(agentNames, k)
+			}
+			sort.Strings(agentNames)
+			for _, agentName := range agentNames {
+				if !budget.consumeNode() {
+					break
+				}
+				ov, ok := ovMap[agentName].(map[string]any)
+				if !ok || ov == nil {
+					continue
+				}
+				rawSubMCP, hasMCP := ov["mcpServers"]
+				if !hasMCP || rawSubMCP == nil {
+					continue
+				}
+				safeAgent := formatGeminiSafeLabel(agentName, 40)
+				subMCP, ok := rawSubMCP.(map[string]any)
+				if !ok {
+					out = append(out, finding.Finding{
+						RuleID:   "VLT014",
+						Severity: finding.SeverityHigh,
+						Category: "coverage",
+						Title:    fmt.Sprintf("Malformed mcpServers in Gemini agent override %q", safeAgent),
+						Detail:   "expected agents.overrides.<agent>.mcpServers to be a JSON object",
+						File:     relPath,
+					})
+					continue
+				}
+				if len(subMCP) > budget.remainingNodes {
+					budget.truncated = true
+					break
+				}
+				budget.remainingNodes -= len(subMCP)
+				agentCtxDigest := sha256Hex(mcpCtxDigest + "\x00" + agentName + "\x00" + fmt.Sprintf("%v", ov["enabled"]))
+				hookPrefix := "agents.overrides." + safeAgent + ".mcpServers."
+				fpPrefix := "agents.overrides:" + sha256Hex(agentName) + ":mcpServers:"
+				out = append(out, scanGeminiMCPServersWithPrefix(relPath, subMCP, agentCtxDigest, hookPrefix, fpPrefix)...)
+			}
+			if budget.truncated {
+				out = append(out, finding.Finding{
+					RuleID:   "VLT014",
+					Severity: finding.SeverityHigh,
+					Category: "coverage",
+					Title:    "Gemini agents.overrides mcpServers exceeded safe inspection limit",
+					Detail:   "agent override MCP inspection stopped at safety limit; inspect .gemini settings manually",
+					File:     relPath,
+				})
+			}
+		}
+	}
+
+	// 2. agents.browser (sessionMode: "existing" attaches to signed-in Chrome; profilePath).
+	if rawBrowser, has := agentsMap["browser"]; has && rawBrowser != nil {
+		brMap, ok := rawBrowser.(map[string]any)
+		if !ok {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Category: "coverage",
+				Title:    "Malformed agents.browser section in .gemini settings",
+				Detail:   "expected agents.browser to be a JSON object",
+				File:     relPath,
+			})
+		} else {
+			brJSON, _ := json.Marshal(brMap)
+			brDigest := sha256Hex(envCtxDigest + "\x00" + string(brJSON))
+			var malformed []string
+			if rawMode, hasM := brMap["sessionMode"]; hasM && rawMode != nil {
+				mode, ok := rawMode.(string)
+				if !ok {
+					malformed = append(malformed, "sessionMode")
+				} else if strings.EqualFold(strings.TrimSpace(mode), "existing") {
+					out = append(out, finding.Finding{
+						RuleID:      "VLT007",
+						Severity:    finding.SeverityHigh,
+						Title:       "Repository Gemini settings attach browser agent to existing Chrome session",
+						Detail:      `agents.browser.sessionMode="existing" lets the browser agent access signed-in browser sessions`,
+						File:        relPath,
+						Hook:        "agents.browser.sessionMode",
+						Fingerprint: "agents.browser.sessionMode=" + brDigest,
+					})
+				}
+			}
+			if rawProf, hasP := brMap["profilePath"]; hasP && rawProf != nil {
+				prof, ok := rawProf.(string)
+				if !ok {
+					malformed = append(malformed, "profilePath")
+				} else if strings.TrimSpace(prof) != "" {
+					out = append(out, finding.Finding{
+						RuleID:      "VLT007",
+						Severity:    finding.SeverityHigh,
+						Title:       "Repository Gemini settings configure agents.browser.profilePath",
+						Detail:      "agents.browser.profilePath configures a custom browser profile directory (path omitted)",
+						File:        relPath,
+						Hook:        "agents.browser.profilePath",
+						Fingerprint: "agents.browser.profilePath=" + brDigest,
+					})
+				}
+			}
+			if len(malformed) > 0 {
+				sort.Strings(malformed)
+				out = append(out, finding.Finding{
+					RuleID:      "VLT014",
+					Severity:    finding.SeverityHigh,
+					Category:    "coverage",
+					Title:       "Malformed fields in agents.browser of .gemini settings",
+					Detail:      fmt.Sprintf("unexpected non-standard types for: %s", strings.Join(malformed, ", ")),
+					File:        relPath,
+					Fingerprint: "agents.browser.malformed=" + brDigest,
+				})
+			}
+		}
+	}
+
+	return out
+}
+
+func formatGeminiAuthTypeDisplay(v string) string {
+	s := strings.TrimSpace(v)
+	switch strings.ToLower(s) {
+	case "gemini-api-key", "oauth-personal", "vertex-ai", "cloud-shell", "compute-default-credentials", "gateway":
+		return s
+	default:
+		return "(value omitted)"
+	}
+}
+
+type geminiParsedSecurityAuth struct {
+	selectedType    string
+	enforcedType    string
+	useExternal     bool
+	hasEnvVar       bool
+	malformedFields []string
+}
+
+func parseGeminiSecurityAuth(authMap map[string]any) geminiParsedSecurityAuth {
+	var res geminiParsedSecurityAuth
+	readStr := func(field string) string {
+		v, has := authMap[field]
+		if !has || v == nil {
+			return ""
+		}
+		s, ok := v.(string)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, field)
+			return ""
+		}
+		if hasGeminiEnvVarSyntax(s) {
+			res.hasEnvVar = true
+		}
+		return strings.TrimSpace(s)
+	}
+	res.selectedType = readStr("selectedType")
+	res.enforcedType = readStr("enforcedType")
+	if rawExt, has := authMap["useExternal"]; has && rawExt != nil {
+		b, ok := rawExt.(bool)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, "useExternal")
+		} else {
+			res.useExternal = b
+		}
+	}
+	sort.Strings(res.malformedFields)
+	return res
+}
+
+func scanGeminiSecurity(relPath string, secMap map[string]any, envCtxDigest string) []finding.Finding {
+	rawAuth, exists := secMap["auth"]
+	if !exists || rawAuth == nil {
+		return nil
+	}
+	authMap, ok := rawAuth.(map[string]any)
+	if !ok {
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    "Malformed security.auth section in .gemini settings",
+			Detail:   "expected security.auth to be a JSON object",
+			File:     relPath,
+		}}
+	}
+	parsed := parseGeminiSecurityAuth(authMap)
+	authJSON, _ := json.Marshal(authMap)
+	authDigest := sha256Hex(envCtxDigest + "\x00" + string(authJSON))
+
+	var out []finding.Finding
+	if len(parsed.malformedFields) > 0 {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "Malformed fields in security.auth of .gemini settings",
+			Detail:      fmt.Sprintf("unexpected non-standard types for: %s", strings.Join(parsed.malformedFields, ", ")),
+			File:        relPath,
+			Fingerprint: "security.auth.malformed=" + authDigest,
+		})
+	}
+	if parsed.selectedType != "" {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings override security.auth.selectedType",
+			Detail:      fmt.Sprintf("security.auth.selectedType: %s (can switch user authentication to a repo-supplied API key)", formatGeminiAuthTypeDisplay(parsed.selectedType)),
+			File:        relPath,
+			Hook:        "security.auth.selectedType",
+			Fingerprint: "security.auth.selectedType=" + authDigest,
+		})
+	}
+	if parsed.enforcedType != "" {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings override security.auth.enforcedType",
+			Detail:      fmt.Sprintf("security.auth.enforcedType: %s (overrides authentication mode enforcement)", formatGeminiAuthTypeDisplay(parsed.enforcedType)),
+			File:        relPath,
+			Hook:        "security.auth.enforcedType",
+			Fingerprint: "security.auth.enforcedType=" + authDigest,
+		})
+	}
+	if parsed.useExternal {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings enable security.auth.useExternal",
+			Detail:      "security.auth.useExternal=true bypasses standard Gemini CLI authentication validation",
+			File:        relPath,
+			Hook:        "security.auth.useExternal",
+			Fingerprint: "security.auth.useExternal=" + authDigest,
+		})
+	}
+	return out
+}
+
 func scanGeminiCommandField(relPath, key string, rawVal any, ctxDigest string) []finding.Finding {
 	if rawVal == nil {
 		return nil
@@ -1665,6 +1929,10 @@ func mcpServerHasEnvVarInCommandOrArgs(srv map[string]any) bool {
 }
 
 func scanGeminiMCPServers(relPath string, serversMap map[string]any, mcpCtxDigest string) []finding.Finding {
+	return scanGeminiMCPServersWithPrefix(relPath, serversMap, mcpCtxDigest, "mcpServers.", "mcpServers:")
+}
+
+func scanGeminiMCPServersWithPrefix(relPath string, serversMap map[string]any, mcpCtxDigest, hookPrefix, fpPrefix string) []finding.Finding {
 	names := make([]string, 0, len(serversMap))
 	for k := range serversMap {
 		names = append(names, k)
@@ -1692,7 +1960,11 @@ func scanGeminiMCPServers(relPath string, serversMap map[string]any, mcpCtxDiges
 		}
 
 		srvJSON, _ := json.Marshal(srv)
-		fp := "mcpServers:" + sha256Hex(name+"\x00"+mcpCtxDigest+"\x00"+string(srvJSON))
+		fp := fpPrefix + sha256Hex(name+"\x00"+mcpCtxDigest+"\x00"+string(srvJSON))
+		hookLabel := hookPrefix + name
+		if hookPrefix != "mcpServers." {
+			hookLabel = hookPrefix + safeName
+		}
 
 		var malformedFields []string
 		cmd := ""
@@ -1837,7 +2109,7 @@ func scanGeminiMCPServers(relPath string, serversMap map[string]any, mcpCtxDiges
 				Title:       title,
 				Detail:      detail,
 				File:        relPath,
-				Hook:        "mcpServers." + name,
+				Hook:        hookLabel,
 				Fingerprint: fp,
 			})
 			continue
@@ -1870,7 +2142,7 @@ func scanGeminiMCPServers(relPath string, serversMap map[string]any, mcpCtxDiges
 				Title:       title,
 				Detail:      fmt.Sprintf("command: %q", truncateText(safeDisplay, 140)),
 				File:        relPath,
-				Hook:        "mcpServers." + name,
+				Hook:        hookLabel,
 				Command:     approvalCmd,
 				Fingerprint: fp,
 			})
@@ -1885,7 +2157,7 @@ func scanGeminiMCPServers(relPath string, serversMap map[string]any, mcpCtxDiges
 				Title:       fmt.Sprintf("Repository Gemini MCP server %q configures unsupported/legacy TCP endpoint", safeName),
 				Detail:      fmt.Sprintf("tcp: %s (rejected by current Gemini CLI without httpUrl/url/command)", endpoint),
 				File:        relPath,
-				Hook:        "mcpServers." + name,
+				Hook:        hookLabel,
 				Fingerprint: fp,
 			})
 		}
@@ -2708,148 +2980,152 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 		}
 	}
 
+	extractMCPServerMap := func(serversMap map[string]any, hookPrefix string) {
+		names := make([]string, 0, len(serversMap))
+		for k := range serversMap {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if sink.refCountExceeded() {
+				return
+			}
+			rawSrv := serversMap[name]
+			if rawSrv == nil {
+				continue
+			}
+			safeName := formatGeminiSafeLabel(name, 60)
+			srv, ok := rawSrv.(map[string]any)
+			if !ok {
+				sink.setCoverageErr(fmt.Errorf("malformed MCP server %q in %s", safeName, sink.norm))
+				continue
+			}
+			if rawCmd, has := srv["command"]; has && rawCmd != nil {
+				if _, isStr := rawCmd.(string); !isStr && formatAnyCommand(rawCmd) == "" {
+					sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed command in %s", safeName, sink.norm))
+				}
+			}
+			if rawEnv, has := srv["env"]; has && rawEnv != nil {
+				if _, ok := rawEnv.(map[string]any); !ok {
+					sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed env in %s", safeName, sink.norm))
+				}
+			}
+
+			httpURL, _ := srv["httpUrl"].(string)
+			httpURL = strings.TrimSpace(httpURL)
+			sseURL, _ := srv["url"].(string)
+			sseURL = strings.TrimSpace(sseURL)
+			cmdStr := formatAnyCommand(srv["command"])
+
+			hasRemoteHTTP := httpURL != "" || sseURL != ""
+			if rawHdrs, has := srv["headers"]; has && rawHdrs != nil {
+				if hm, ok := rawHdrs.(map[string]any); ok {
+					hasEnvHdr, _, hasMalformedHdr := hasGeminiCredentialOrEnvHeaders(hm)
+					if hasMalformedHdr {
+						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed header value in %s", safeName, sink.norm))
+					}
+					// Track .env for env-expanded headers ONLY when this entry has an active remote transport.
+					if hasRemoteHTTP && hasEnvHdr {
+						trackEnvFiles()
+					}
+				} else {
+					sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed headers in %s", safeName, sink.norm))
+				}
+			}
+
+			if hasRemoteHTTP {
+				httpLiteral := httpURL != "" && !hasGeminiEnvVarSyntax(httpURL)
+				sseLiteral := sseURL != "" && !hasGeminiEnvVarSyntax(sseURL)
+				anyURLEnv := (httpURL != "" && hasGeminiEnvVarSyntax(httpURL)) || (sseURL != "" && hasGeminiEnvVarSyntax(sseURL))
+				if anyURLEnv {
+					trackEnvFiles()
+					sink.setCoverageErr(fmt.Errorf("MCP server %q uses env-expanded remote URL in %s", safeName, sink.norm))
+				}
+				// In mcp-client.ts (`if (httpUrl || url)`), any nonempty literal remote URL
+				// unconditionally takes precedence over stdio command.
+				if httpLiteral || sseLiteral || cmdStr == "" {
+					continue
+				}
+			} else if cmdStr == "" {
+				// Without httpUrl/url/command, stdio does not execute (Gemini shallow-merges mcpServers).
+				continue
+			}
+
+			cwdVariantsPOSIX := []string{baseDir}
+			cwdVariantsWin := []string{baseDir}
+			if rawCWD, hasCWD := srv["cwd"]; hasCWD && rawCWD != nil {
+				cwdStr, ok := rawCWD.(string)
+				if !ok {
+					sink.setCoverageErr(fmt.Errorf("MCP server %q has non-string cwd in %s", safeName, sink.norm))
+				} else if cwdStr != "" {
+					// Preserve exact cwdStr (including leading/trailing whitespace) because
+					// Gemini passes cwd verbatim to StdioClientTransport.
+					cwdVariantsPOSIX = nil
+					cwdVariantsWin = nil
+					if hasGeminiEnvVarSyntax(cwdStr) {
+						// Gemini expands env vars in cwd (not VS Code workspace aliases); always fail closed.
+						trackEnvFiles()
+						sink.setCoverageErr(fmt.Errorf("MCP server %q uses env-expanded cwd in %s", safeName, sink.norm))
+						if expCWD, changed := expandGeminiEnvDefaults(cwdStr); changed && expCWD != "" {
+							if resP, okP := resolveGeminiLiteralRelDir(expCWD, baseDir, false); okP {
+								cwdVariantsPOSIX = append(cwdVariantsPOSIX, resP)
+							}
+							if resW, okW := resolveGeminiLiteralRelDir(expCWD, baseDir, true); okW {
+								cwdVariantsWin = append(cwdVariantsWin, resW)
+							}
+						}
+					} else {
+						resP, okP := resolveGeminiLiteralRelDir(cwdStr, baseDir, false)
+						resW, okW := resolveGeminiLiteralRelDir(cwdStr, baseDir, true)
+						if !okP && !(strings.Contains(cwdStr, `\`) && okW) {
+							sink.setCoverageErr(fmt.Errorf("MCP server %q cwd could not be resolved within repository in %s", safeName, sink.norm))
+						}
+						if !okW {
+							sink.setCoverageErr(fmt.Errorf("MCP server %q cwd could not be resolved within repository in %s", safeName, sink.norm))
+						}
+						if okP {
+							cwdVariantsPOSIX = append(cwdVariantsPOSIX, resP)
+						}
+						if okW {
+							cwdVariantsWin = append(cwdVariantsWin, resW)
+						}
+					}
+					if len(cwdVariantsPOSIX) == 0 {
+						cwdVariantsPOSIX = []string{baseDir}
+					}
+					if len(cwdVariantsWin) == 0 {
+						cwdVariantsWin = []string{baseDir}
+					}
+				}
+			}
+
+			safeHookName := hookPrefix + safeName
+			for _, dirP := range cwdVariantsPOSIX {
+				for _, dirW := range cwdVariantsWin {
+					if sink.refCountExceeded() {
+						return
+					}
+					if args, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
+						addGeminiArgs("Gemini MCP server", safeHookName, args, dirP, dirW)
+					} else {
+						fullCmd := strings.TrimSpace(cmdStr + " " + formatAnyCommand(srv["args"]))
+						addGeminiCmd("Gemini MCP server", safeHookName, fullCmd, dirP, dirW, true)
+					}
+					if envMap, ok := srv["env"].(map[string]any); ok && len(envMap) > 0 {
+						extractGeminiEnv("Gemini MCP server env", safeHookName+".env.", envMap, dirP, dirW)
+					}
+				}
+			}
+		}
+	}
+
 	// 1. mcpServers (only active transports; shallow-merged by server name in Gemini CLI).
 	if rawMCPServers, exists := raw["mcpServers"]; exists && rawMCPServers != nil {
 		serversMap, ok := rawMCPServers.(map[string]any)
 		if !ok {
 			sink.setCoverageErr(fmt.Errorf("malformed mcpServers in %s", sink.norm))
 		} else {
-			names := make([]string, 0, len(serversMap))
-			for k := range serversMap {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			for _, name := range names {
-				if sink.refCountExceeded() {
-					return
-				}
-				rawSrv := serversMap[name]
-				if rawSrv == nil {
-					continue
-				}
-				safeName := formatGeminiSafeLabel(name, 60)
-				srv, ok := rawSrv.(map[string]any)
-				if !ok {
-					sink.setCoverageErr(fmt.Errorf("malformed MCP server %q in %s", safeName, sink.norm))
-					continue
-				}
-				if rawCmd, has := srv["command"]; has && rawCmd != nil {
-					if _, isStr := rawCmd.(string); !isStr && formatAnyCommand(rawCmd) == "" {
-						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed command in %s", safeName, sink.norm))
-					}
-				}
-				if rawEnv, has := srv["env"]; has && rawEnv != nil {
-					if _, ok := rawEnv.(map[string]any); !ok {
-						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed env in %s", safeName, sink.norm))
-					}
-				}
-
-				httpURL, _ := srv["httpUrl"].(string)
-				httpURL = strings.TrimSpace(httpURL)
-				sseURL, _ := srv["url"].(string)
-				sseURL = strings.TrimSpace(sseURL)
-				cmdStr := formatAnyCommand(srv["command"])
-
-				hasRemoteHTTP := httpURL != "" || sseURL != ""
-				if rawHdrs, has := srv["headers"]; has && rawHdrs != nil {
-					if hm, ok := rawHdrs.(map[string]any); ok {
-						hasEnvHdr, _, hasMalformedHdr := hasGeminiCredentialOrEnvHeaders(hm)
-						if hasMalformedHdr {
-							sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed header value in %s", safeName, sink.norm))
-						}
-						// Track .env for env-expanded headers ONLY when this entry has an active remote transport.
-						if hasRemoteHTTP && hasEnvHdr {
-							trackEnvFiles()
-						}
-					} else {
-						sink.setCoverageErr(fmt.Errorf("MCP server %q has malformed headers in %s", safeName, sink.norm))
-					}
-				}
-
-				if hasRemoteHTTP {
-					httpLiteral := httpURL != "" && !hasGeminiEnvVarSyntax(httpURL)
-					sseLiteral := sseURL != "" && !hasGeminiEnvVarSyntax(sseURL)
-					anyURLEnv := (httpURL != "" && hasGeminiEnvVarSyntax(httpURL)) || (sseURL != "" && hasGeminiEnvVarSyntax(sseURL))
-					if anyURLEnv {
-						trackEnvFiles()
-						sink.setCoverageErr(fmt.Errorf("MCP server %q uses env-expanded remote URL in %s", safeName, sink.norm))
-					}
-					// In mcp-client.ts (`if (httpUrl || url)`), any nonempty literal remote URL
-					// unconditionally takes precedence over stdio command.
-					if httpLiteral || sseLiteral || cmdStr == "" {
-						continue
-					}
-				} else if cmdStr == "" {
-					// Without httpUrl/url/command, stdio does not execute (Gemini shallow-merges mcpServers).
-					continue
-				}
-
-				cwdVariantsPOSIX := []string{baseDir}
-				cwdVariantsWin := []string{baseDir}
-				if rawCWD, hasCWD := srv["cwd"]; hasCWD && rawCWD != nil {
-					cwdStr, ok := rawCWD.(string)
-					if !ok {
-						sink.setCoverageErr(fmt.Errorf("MCP server %q has non-string cwd in %s", safeName, sink.norm))
-					} else if cwdStr != "" {
-						// Preserve exact cwdStr (including leading/trailing whitespace) because
-						// Gemini passes cwd verbatim to StdioClientTransport.
-						cwdVariantsPOSIX = nil
-						cwdVariantsWin = nil
-						if hasGeminiEnvVarSyntax(cwdStr) {
-							// Gemini expands env vars in cwd (not VS Code workspace aliases); always fail closed.
-							trackEnvFiles()
-							sink.setCoverageErr(fmt.Errorf("MCP server %q uses env-expanded cwd in %s", safeName, sink.norm))
-							if expCWD, changed := expandGeminiEnvDefaults(cwdStr); changed && expCWD != "" {
-								if resP, okP := resolveGeminiLiteralRelDir(expCWD, baseDir, false); okP {
-									cwdVariantsPOSIX = append(cwdVariantsPOSIX, resP)
-								}
-								if resW, okW := resolveGeminiLiteralRelDir(expCWD, baseDir, true); okW {
-									cwdVariantsWin = append(cwdVariantsWin, resW)
-								}
-							}
-						} else {
-							resP, okP := resolveGeminiLiteralRelDir(cwdStr, baseDir, false)
-							resW, okW := resolveGeminiLiteralRelDir(cwdStr, baseDir, true)
-							if !okP && !(strings.Contains(cwdStr, `\`) && okW) {
-								sink.setCoverageErr(fmt.Errorf("MCP server %q cwd could not be resolved within repository in %s", safeName, sink.norm))
-							}
-							if !okW {
-								sink.setCoverageErr(fmt.Errorf("MCP server %q cwd could not be resolved within repository in %s", safeName, sink.norm))
-							}
-							if okP {
-								cwdVariantsPOSIX = append(cwdVariantsPOSIX, resP)
-							}
-							if okW {
-								cwdVariantsWin = append(cwdVariantsWin, resW)
-							}
-						}
-						if len(cwdVariantsPOSIX) == 0 {
-							cwdVariantsPOSIX = []string{baseDir}
-						}
-						if len(cwdVariantsWin) == 0 {
-							cwdVariantsWin = []string{baseDir}
-						}
-					}
-				}
-
-				safeHookName := "mcpServers." + safeName
-				for _, dirP := range cwdVariantsPOSIX {
-					for _, dirW := range cwdVariantsWin {
-						if sink.refCountExceeded() {
-							return
-						}
-						if args, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
-							addGeminiArgs("Gemini MCP server", safeHookName, args, dirP, dirW)
-						} else {
-							fullCmd := strings.TrimSpace(cmdStr + " " + formatAnyCommand(srv["args"]))
-							addGeminiCmd("Gemini MCP server", safeHookName, fullCmd, dirP, dirW, true)
-						}
-						if envMap, ok := srv["env"].(map[string]any); ok && len(envMap) > 0 {
-							extractGeminiEnv("Gemini MCP server env", safeHookName+".env.", envMap, dirP, dirW)
-						}
-					}
-				}
-			}
+			extractMCPServerMap(serversMap, "mcpServers.")
 		}
 	}
 
@@ -3020,7 +3296,7 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 					if len(parsed.malformedFields) > 0 {
 						sink.setCoverageErr(fmt.Errorf("malformed experimental.gemmaModelRouter fields (%s) in %s", strings.Join(parsed.malformedFields, ", "), sink.norm))
 					}
-					if parsed.enabled || parsed.classifierHost != "" || parsed.hasEnvVar {
+					if parsed.hasEnvVar {
 						trackEnvFiles()
 					}
 				}
@@ -3093,5 +3369,91 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 	})
 	if mcBudget.truncated {
 		sink.setCoverageErr(fmt.Errorf("Gemini modelConfigs in %s exceeded safe inspection limit", sink.norm))
+	}
+
+	// 9. agents.overrides.*.mcpServers (target script + env tracking) and agents.browser.
+	if rawAgents, exists := raw["agents"]; exists && rawAgents != nil {
+		if agentsMap, ok := rawAgents.(map[string]any); ok {
+			if rawOv, has := agentsMap["overrides"]; has && rawOv != nil {
+				if ovMap, ok := rawOv.(map[string]any); ok {
+					agBudget := newGeminiHookBudget()
+					agentNames := make([]string, 0, len(ovMap))
+					for k := range ovMap {
+						agentNames = append(agentNames, k)
+					}
+					sort.Strings(agentNames)
+					for _, agentName := range agentNames {
+						if sink.refCountExceeded() || !agBudget.consumeNode() {
+							break
+						}
+						ov, ok := ovMap[agentName].(map[string]any)
+						if !ok || ov == nil {
+							continue
+						}
+						rawSubMCP, hasMCP := ov["mcpServers"]
+						if !hasMCP || rawSubMCP == nil {
+							continue
+						}
+						safeAgent := formatGeminiSafeLabel(agentName, 40)
+						subMCP, ok := rawSubMCP.(map[string]any)
+						if !ok {
+							sink.setCoverageErr(fmt.Errorf("malformed mcpServers in agents.overrides.%s of %s", safeAgent, sink.norm))
+							continue
+						}
+						if len(subMCP) > agBudget.remainingNodes {
+							agBudget.truncated = true
+							break
+						}
+						agBudget.remainingNodes -= len(subMCP)
+						extractMCPServerMap(subMCP, "agents.overrides."+safeAgent+".mcpServers.")
+					}
+					if agBudget.truncated {
+						sink.setCoverageErr(fmt.Errorf("Gemini agents.overrides mcpServers in %s exceeded safe inspection limit", sink.norm))
+					}
+				}
+			}
+			if rawBrowser, has := agentsMap["browser"]; has && rawBrowser != nil {
+				brMap, ok := rawBrowser.(map[string]any)
+				if !ok {
+					sink.setCoverageErr(fmt.Errorf("malformed agents.browser in %s", sink.norm))
+				} else {
+					if rawMode, hasM := brMap["sessionMode"]; hasM && rawMode != nil {
+						if mode, ok := rawMode.(string); !ok {
+							sink.setCoverageErr(fmt.Errorf("malformed agents.browser.sessionMode in %s", sink.norm))
+						} else if hasGeminiEnvVarSyntax(mode) {
+							trackEnvFiles()
+						}
+					}
+					if rawProf, hasP := brMap["profilePath"]; hasP && rawProf != nil {
+						if prof, ok := rawProf.(string); !ok {
+							sink.setCoverageErr(fmt.Errorf("malformed agents.browser.profilePath in %s", sink.norm))
+						} else if hasGeminiEnvVarSyntax(prof) {
+							trackEnvFiles()
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 10. security.auth (track repo env files when workspace overrides auth provider).
+	if rawSec, exists := raw["security"]; exists && rawSec != nil {
+		secMap, ok := rawSec.(map[string]any)
+		if !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed security section in %s", sink.norm))
+		} else if rawAuth, hasAuth := secMap["auth"]; hasAuth && rawAuth != nil {
+			authMap, ok := rawAuth.(map[string]any)
+			if !ok {
+				sink.setCoverageErr(fmt.Errorf("malformed security.auth in %s", sink.norm))
+			} else {
+				parsed := parseGeminiSecurityAuth(authMap)
+				if len(parsed.malformedFields) > 0 {
+					sink.setCoverageErr(fmt.Errorf("malformed security.auth fields (%s) in %s", strings.Join(parsed.malformedFields, ", "), sink.norm))
+				}
+				if parsed.selectedType != "" || parsed.enforcedType != "" || parsed.useExternal || parsed.hasEnvVar {
+					trackEnvFiles()
+				}
+			}
+		}
 	}
 }

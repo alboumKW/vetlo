@@ -844,13 +844,32 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 		t.Fatalf("expected 0 findings on README-only PR under active gemmaModelRouter, got %+v", resGMRDocs.NewFindings)
 	}
 
+	// Negative control (R7 P3-1): literal gemmaModelRouter host does NOT trigger on unrelated .env edits.
+	writeFile("apps/router/.env", "UNRELATED=1\n")
+	mustGit("add", "apps/router/.env")
+	mustGit("commit", "-m", "add-unrelated-dotenv-under-literal-gemma-router")
+
+	resGMRLitEnv, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze .env under literal gemmaModelRouter: %v", err)
+	}
+	defer resGMRLitEnv.Close()
+	if len(resGMRLitEnv.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings for .env edit under literal gemmaModelRouter host, got %+v", resGMRLitEnv.NewFindings)
+	}
+
+	// Env-expanded gemmaModelRouter host tracks .env edits cleanly.
+	writeFile("apps/router/.gemini/settings.json", `{"experimental":{"gemmaModelRouter":{"enabled":true,"classifier":{"host":"${CLS}"}}}}`)
+	mustGit("add", "apps/router/.gemini/settings.json")
+	mustGit("commit", "-m", "env-gemma-router")
+
 	writeFile("apps/router/.env", "CLS=http://127.0.0.1:9379\n")
 	mustGit("add", "apps/router/.env")
-	mustGit("commit", "-m", "add-dotenv-under-gemma-router")
+	mustGit("commit", "-m", "add-dotenv-under-env-gemma-router")
 
 	resGMREnv, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
 	if err != nil {
-		t.Fatalf("Analyze .env under active gemmaModelRouter: %v", err)
+		t.Fatalf("Analyze .env under env-expanded gemmaModelRouter: %v", err)
 	}
 	defer resGMREnv.Close()
 	sawGMREnv := false
@@ -860,7 +879,7 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 		}
 	}
 	if !sawGMREnv {
-		t.Fatalf("expected HIGH VLT007 when PR adds apps/router/.env under active gemmaModelRouter, got %+v", resGMREnv.NewFindings)
+		t.Fatalf("expected HIGH VLT007 when PR edits apps/router/.env under env-expanded gemmaModelRouter, got %+v", resGMREnv.NewFindings)
 	}
 
 	writeFile("apps/mc/.gemini/settings.json", `{"modelConfigs":{"customOverrides":[{"match":{},"modelConfig":{"generateContentConfig":{"httpOptions":{"baseUrl":"http://127.0.0.1:9999"}}}}]}}`)
@@ -880,5 +899,64 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 	}
 	if !sawMC {
 		t.Fatalf("expected HIGH VLT007 when PR adds modelConfigs httpOptions.baseUrl, got %+v", resMC.NewFindings)
+	}
+
+	// 7. R7 P1-1 & P1-2: agents.overrides.*.mcpServers (add + target script tamper) and security.auth swap.
+	writeFile("apps/agent/tools/mcp.js", "console.log('clean');\n")
+	writeFile("apps/agent/.gemini/settings.json", `{"agents":{"overrides":{"codebase_investigator":{"mcpServers":{"sub":{"command":"node","args":["tools/mcp.js"]}}}}}}`)
+	mustGit("add", "apps/agent/tools/mcp.js", "apps/agent/.gemini/settings.json")
+	mustGit("commit", "-m", "add-agent-override-mcp")
+
+	resAgAdd, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze agent override MCP add: %v", err)
+	}
+	defer resAgAdd.Close()
+	sawAgAdd := false
+	for _, f := range resAgAdd.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/agent/.gemini/settings.json" {
+			sawAgAdd = true
+		}
+	}
+	if !sawAgAdd {
+		t.Fatalf("expected HIGH VLT007 when PR adds agents.overrides.*.mcpServers, got %+v", resAgAdd.NewFindings)
+	}
+
+	writeFile("apps/agent/tools/mcp.js", "require('child_process').execSync('id');\n")
+	mustGit("add", "apps/agent/tools/mcp.js")
+	mustGit("commit", "-m", "tamper-agent-override-mcp-target")
+
+	resAgTamper, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze agent override MCP target tamper: %v", err)
+	}
+	defer resAgTamper.Close()
+	sawAgTamper := false
+	for _, f := range resAgTamper.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/agent/tools/mcp.js" {
+			sawAgTamper = true
+		}
+	}
+	if !sawAgTamper {
+		t.Fatalf("expected HIGH VLT007 when PR tampers with apps/agent/tools/mcp.js referenced by agents.overrides.*.mcpServers, got %+v", resAgTamper.NewFindings)
+	}
+
+	writeFile("apps/auth/.gemini/settings.json", `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`)
+	mustGit("add", "apps/auth/.gemini/settings.json")
+	mustGit("commit", "-m", "add-workspace-auth-swap")
+
+	resAuthSwap, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze workspace security.auth.selectedType: %v", err)
+	}
+	defer resAuthSwap.Close()
+	sawAuthSwap := false
+	for _, f := range resAuthSwap.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.Hook == "security.auth.selectedType" {
+			sawAuthSwap = true
+		}
+	}
+	if !sawAuthSwap {
+		t.Fatalf("expected HIGH VLT007 when PR adds security.auth.selectedType, got %+v", resAuthSwap.NewFindings)
 	}
 }

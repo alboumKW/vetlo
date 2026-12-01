@@ -819,8 +819,19 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 			continue
 		}
 		rawTarget := strings.TrimSuffix(trimmed, "?")
+		if hasAmbiguousWindowsFolderSegment(rawTarget) {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       ".yarnrc.yml injectEnvironmentFiles uses ambiguous Windows path alias",
+				Detail:      fmt.Sprintf("injectEnvironmentFiles entry %q uses a Windows 8.3 short name, NTFS stream, or trailing punctuation that can alias another repo file", formatYarnSafeLabel(trimmed, 100)),
+				File:        relPath,
+				Fingerprint: "yarnrc:injectEnv-win-alias=" + sha256Hex(fmt.Sprintf("%d\x00%s", idx, trimmed)),
+			})
+		}
 		sev := finding.SeverityMedium
-		if hasYarnEnvVarSyntax(rawTarget) || strings.HasPrefix(rawTarget, "/") || strings.HasPrefix(rawTarget, "~") || strings.Contains(rawTarget, "..") {
+		if hasYarnEnvVarSyntax(rawTarget) || strings.HasPrefix(rawTarget, "/") || strings.HasPrefix(rawTarget, `\`) || strings.HasPrefix(rawTarget, "~") || strings.Contains(rawTarget, "..") || (len(rawTarget) >= 2 && rawTarget[1] == ':') {
 			sev = finding.SeverityHigh
 		}
 		out = append(out, finding.Finding{
@@ -1271,7 +1282,18 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		if rawKey == "yarnPath" {
 			continue
 		}
-		normK := normalizeYarnRCV1Key(rawKey)
+		normK, inlineVal, hasInlineEq := splitYarnRCV1Key(rawKey)
+		if hasInlineEq {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       ".yarnrc.yml uses unsupported Yarn v1 inline --flag=value key",
+				Detail:      fmt.Sprintf("%s embeds inline CLI flag value syntax that Yarn Classic passes to commander", formatYarnSafeLabel(rawKey, 60)),
+				File:        relPath,
+				Fingerprint: "yarnrc:v1-inline-eq=" + sha256Hex(strings.ToLower(strings.TrimSpace(rawKey))),
+			})
+		}
 		isV1Key := normK == "yarn-path" || normK == "yarnpath" ||
 			normK == "script-shell" || normK == "scriptshell" ||
 			normK == "use-yarnrc" || normK == "useyarnrc" ||
@@ -1286,7 +1308,14 @@ func scanYarnRCYML(relPath string, data []byte) []finding.Finding {
 		if !isV1Key {
 			continue
 		}
-		val, isNull, valid := yarnScalarString(fields[rawKey])
+		var val string
+		var isNull, valid bool
+		if hasInlineEq {
+			val = inlineVal
+			valid = true
+		} else {
+			val, isNull, valid = yarnScalarString(fields[rawKey])
+		}
 		if !valid {
 			addMalformed(fmt.Sprintf("Malformed Yarn v1 setting %s in .yarnrc.yml", formatYarnSafeLabel(rawKey, 40)), "expected scalar value")
 			continue
@@ -1507,8 +1536,17 @@ func ExtractYarnRCYMLRegistries(data []byte) (regs map[string]string, presentSco
 	}
 	// Also extract Yarn Classic v1 compatibility registry keys (e.g. registry, @scope:registry, --install.registry).
 	for _, rawKey := range sortedYAMLMapKeys(fields) {
-		normK := normalizeYarnRCV1Key(rawKey)
+		normK, inlineVal, hasInlineEq := splitYarnRCV1Key(rawKey)
+		if hasInlineEq {
+			uncertain = true
+		}
 		if normK == "registry" || strings.HasSuffix(normK, ":registry") {
+			if hasInlineEq {
+				if strings.TrimSpace(inlineVal) != "" {
+					regs[rawKey] = strings.TrimSpace(inlineVal)
+				}
+				continue
+			}
 			s, isNull, valid := yarnScalarString(fields[rawKey])
 			if !valid {
 				uncertain = true
@@ -1533,7 +1571,10 @@ func ExtractYarnRCV1Registries(data []byte) (regs map[string]string, defaultReg 
 		return regs, defaultReg, true
 	}
 	for _, e := range entries {
-		v := strings.TrimSpace(e.val)
+		if e.hasInlineEq {
+			uncertain = true
+		}
+		v := strings.TrimSpace(e.effectiveVal())
 		if v == "" {
 			continue
 		}
@@ -1544,7 +1585,7 @@ func ExtractYarnRCV1Registries(data []byte) (regs map[string]string, defaultReg 
 			}
 		}
 	}
-	return regs, defaultReg, false
+	return regs, defaultReg, uncertain
 }
 
 // FormatYarnRemoteEndpoint returns a redacted endpoint origin label safe for reports.
@@ -1564,11 +1605,26 @@ func sortedYAMLMapKeys(m map[string]composeYAMLNode) []string {
 // --- Yarn Classic v1 .yarnrc parser & scanner ---
 
 type yarnRCV1Entry struct {
-	rawKey   string
-	exactKey string
-	normKey  string
-	val      string
-	line     int
+	rawKey      string
+	exactKey    string
+	normKey     string
+	val         string
+	inlineVal   string
+	hasInlineEq bool
+	line        int
+}
+
+func (e yarnRCV1Entry) effectiveVal() string {
+	if e.hasInlineEq {
+		return e.inlineVal
+	}
+	return e.val
+}
+
+// HasAmbiguousWindowsPathSegment reports whether rawPath contains any segment that can
+// alias another file or directory on Windows (8.3 short names, NTFS streams, trailing dots/spaces).
+func HasAmbiguousWindowsPathSegment(rawPath string) bool {
+	return hasAmbiguousWindowsFolderSegment(rawPath)
 }
 
 func isYarnV1BareStart(c byte) bool {
@@ -1685,26 +1741,42 @@ func parseYarnRCV1(data []byte) ([]yarnRCV1Entry, error) {
 			return nil, errors.New("entry limit exceeded in .yarnrc")
 		}
 		seenExactKeys[exactKey] = true
+		normKey, inlineVal, hasInlineEq := splitYarnRCV1Key(key)
 		entries = append(entries, yarnRCV1Entry{
-			rawKey:   key,
-			exactKey: exactKey,
-			normKey:  normalizeYarnRCV1Key(key),
-			val:      val,
-			line:     lineNum,
+			rawKey:      key,
+			exactKey:    exactKey,
+			normKey:     normKey,
+			val:         val,
+			inlineVal:   inlineVal,
+			hasInlineEq: hasInlineEq,
+			line:        lineNum,
 		})
 	}
 	return entries, nil
 }
 
-func normalizeYarnRCV1Key(key string) string {
-	k := strings.ToLower(strings.TrimSpace(key))
+// splitYarnRCV1Key parses a Yarn Classic v1 rc key matching Yarn 1.22's buildRcArgs
+// (`^--(?:([^.]+)\.)?(.*)$`, first dot) and commander (`--opt=value`, first `=`).
+func splitYarnRCV1Key(key string) (normOpt string, inlineVal string, hasInlineEq bool) {
+	k := strings.TrimSpace(key)
 	if strings.HasPrefix(k, "--") {
-		k = k[2:]
-		if dot := strings.LastIndexByte(k, '.'); dot >= 0 && dot+1 < len(k) {
-			k = k[dot+1:]
+		rest := k[2:]
+		if eq := strings.IndexByte(rest, '='); eq >= 0 {
+			inlineVal = rest[eq+1:]
+			rest = rest[:eq]
+			hasInlineEq = true
 		}
+		if dot := strings.IndexByte(rest, '.'); dot >= 0 && dot+1 < len(rest) {
+			rest = rest[dot+1:]
+		}
+		return strings.ToLower(rest), inlineVal, hasInlineEq
 	}
-	return k
+	return strings.ToLower(k), "", false
+}
+
+func normalizeYarnRCV1Key(key string) string {
+	normOpt, _, _ := splitYarnRCV1Key(key)
+	return normOpt
 }
 
 // NormalizeYarnRCV1Key strips leading `--` and optional `<cmd>.` command scope from a Classic v1 key.
@@ -1793,8 +1865,20 @@ func scanYarnRCV1(relPath string, data []byte) []finding.Finding {
 
 	var out []finding.Finding
 	for _, e := range entries {
+		if e.hasInlineEq {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       ".yarnrc uses unsupported inline --flag=value key",
+				Detail:      fmt.Sprintf("%s embeds inline CLI flag value syntax (line %d)", formatYarnSafeLabel(e.rawKey, 60), e.line),
+				File:        relPath,
+				Line:        e.line,
+				Fingerprint: "yarnrc-v1:inline-eq=" + sha256Hex(e.exactKey+"\x00"+e.val),
+			})
+		}
 		k := e.normKey
-		v := e.val
+		v := e.effectiveVal()
 		tv := strings.TrimSpace(v)
 		if tv == "" && k != "yarn-path" && k != "yarnpath" {
 			continue
@@ -2282,6 +2366,27 @@ func scanYarnEnvFile(relPath string, data []byte) []finding.Finding {
 				Line:        e.line,
 				Fingerprint: fp,
 			})
+			if lk == "yarn_inject_environment_files" {
+				hasWinAlias := false
+				forEachBoundedSplit(e.val, ',', 64, func(part string) {
+					p := strings.TrimSuffix(strings.TrimSpace(part), "?")
+					if p != "" && hasAmbiguousWindowsFolderSegment(p) {
+						hasWinAlias = true
+					}
+				})
+				if hasWinAlias {
+					out = append(out, finding.Finding{
+						RuleID:      "VLT014",
+						Severity:    finding.SeverityHigh,
+						Category:    "coverage",
+						Title:       fmt.Sprintf("%s YARN_INJECT_ENVIRONMENT_FILES uses ambiguous Windows path alias", safeFileLabel),
+						Detail:      fmt.Sprintf("line %d references a Windows 8.3 short name, NTFS stream, or trailing punctuation path alias (value omitted)", e.line),
+						File:        relPath,
+						Line:        e.line,
+						Fingerprint: "yarn-env:win-alias:" + sha256Hex(fpInput),
+					})
+				}
+			}
 		case lk == "yarn_npm_registry_server" || lk == "yarn_npm_publish_registry" ||
 			lk == "yarn_npm_audit_registry" || lk == "yarn_npm_scopes" ||
 			lk == "yarn_npm_registries" || lk == "yarn_network_settings" ||
@@ -2509,6 +2614,9 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 				}
 				if strings.TrimSpace(s) != "" {
 					p := strings.TrimSuffix(strings.TrimSpace(s), "?")
+					if hasAmbiguousWindowsFolderSegment(p) {
+						sink.setCoverageErr(fmt.Errorf("injectEnvironmentFiles uses ambiguous Windows path alias in %s", sink.norm))
+					}
 					envFiles = append(envFiles, p)
 					if !isDefaultYarnEnvEntry(s) {
 						recordYarnTarget(sink, "VLT008", "Yarn injectEnvironmentFiles", "injectEnvironmentFiles", p, baseDir, true, false)
@@ -2682,15 +2790,24 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 		}
 	}
 
-	// Track Yarn Classic v1 compatibility keys inside .yarnrc.yml (yarn-path, script-shell, cafile).
+	// Track Yarn Classic v1 compatibility keys inside .yarnrc.yml (yarn-path, script-shell, use-yarnrc, cafile).
 	for _, rawKey := range sortedYAMLMapKeys(fields) {
 		if rawKey == "yarnPath" || sink.refCountExceeded() {
 			continue
 		}
-		normK := normalizeYarnRCV1Key(rawKey)
+		normK, inlineVal, hasInlineEq := splitYarnRCV1Key(rawKey)
+		if hasInlineEq {
+			sink.setCoverageErr(fmt.Errorf(".yarnrc.yml uses unsupported inline --flag=value key %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
+		}
+		readV1Val := func() (string, bool, bool) {
+			if hasInlineEq {
+				return inlineVal, false, true
+			}
+			return yarnScalarString(fields[rawKey])
+		}
 		switch normK {
 		case "yarn-path", "yarnpath":
-			s, isNull, valid := yarnScalarString(fields[rawKey])
+			s, isNull, valid := readV1Val()
 			if !valid {
 				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
 			} else if !isNull {
@@ -2705,7 +2822,7 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 				}
 			}
 		case "script-shell", "scriptshell":
-			s, isNull, valid := yarnScalarString(fields[rawKey])
+			s, isNull, valid := readV1Val()
 			if !valid {
 				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
 			} else if !isNull && strings.TrimSpace(s) != "" {
@@ -2716,7 +2833,7 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 				}
 			}
 		case "use-yarnrc", "useyarnrc":
-			s, isNull, valid := yarnScalarString(fields[rawKey])
+			s, isNull, valid := readV1Val()
 			if !valid {
 				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
 			} else if !isNull && strings.TrimSpace(s) != "" {
@@ -2730,7 +2847,7 @@ func extractYarnRCYMLHookRefs(sink *vsCodeHookSink, data []byte, baseDir string)
 				}
 			}
 		case "cafile":
-			s, isNull, valid := yarnScalarString(fields[rawKey])
+			s, isNull, valid := readV1Val()
 			if !valid {
 				sink.setCoverageErr(fmt.Errorf("malformed %s in %s", formatYarnSafeLabel(rawKey, 40), sink.norm))
 			} else if !isNull && strings.TrimSpace(s) != "" {
@@ -2797,36 +2914,40 @@ func extractYarnRCV1HookRefs(sink *vsCodeHookSink, data []byte, baseDir string) 
 		if sink.refCountExceeded() {
 			return nil
 		}
+		if e.hasInlineEq {
+			sink.setCoverageErr(fmt.Errorf(".yarnrc uses unsupported inline --flag=value key %s in %s", formatYarnSafeLabel(e.rawKey, 40), sink.norm))
+		}
+		ev := e.effectiveVal()
 		switch e.normKey {
 		case "yarn-path", "yarnpath":
-			target := e.val
+			target := ev
 			if target == "" {
 				target = "."
 			}
 			recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(e.rawKey, 40), target, baseDir, true, true)
-			if e.val != "" && strings.TrimSpace(e.val) == "" {
+			if ev != "" && strings.TrimSpace(ev) == "" {
 				recordYarnTarget(sink, "VLT008", "Yarn yarn-path", formatYarnSafeLabel(e.rawKey, 40), ".", baseDir, true, true)
 			}
 		case "script-shell", "scriptshell":
 			// Yarn Classic does NOT resolve script-shell relative to the .yarnrc directory
 			// (not in PATH_KEYS); it spawns script-shell relative to the invoked package cwd.
 			// Track RC-dir target AND fail closed with coverage error when script-shell is relative.
-			recordYarnTarget(sink, "VLT008", "Yarn script-shell", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, false, false)
-			if isRelativeScriptShellPath(e.val) {
+			recordYarnTarget(sink, "VLT008", "Yarn script-shell", formatYarnSafeLabel(e.rawKey, 40), ev, baseDir, false, false)
+			if isRelativeScriptShellPath(ev) {
 				sink.setCoverageErr(fmt.Errorf(".yarnrc script-shell uses cwd-dependent relative path in %s", sink.norm))
 			}
 		case "use-yarnrc", "useyarnrc":
-			if strings.TrimSpace(e.val) != "" {
-				recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, true, false)
+			if strings.TrimSpace(ev) != "" {
+				recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(e.rawKey, 40), ev, baseDir, true, false)
 				if baseDir != "" && baseDir != "." {
-					recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(e.rawKey, 40), e.val, "", true, false)
+					recordYarnTarget(sink, "VLT008", "Yarn use-yarnrc", formatYarnSafeLabel(e.rawKey, 40), ev, "", true, false)
 				}
-				if isRelativeYarnRCPath(e.val) {
+				if isRelativeYarnRCPath(ev) {
 					sink.setCoverageErr(fmt.Errorf(".yarnrc %s uses cwd-dependent relative path in %s", formatYarnSafeLabel(e.rawKey, 40), sink.norm))
 				}
 			}
 		case "cafile":
-			recordYarnTarget(sink, "VLT004", "Yarn CA bundle", formatYarnSafeLabel(e.rawKey, 40), e.val, baseDir, true, false)
+			recordYarnTarget(sink, "VLT004", "Yarn CA bundle", formatYarnSafeLabel(e.rawKey, 40), ev, baseDir, true, false)
 		}
 	}
 	return nil
@@ -2917,6 +3038,9 @@ func extractYarnEnvFileHookRefs(sink *vsCodeHookSink, data []byte, baseDir strin
 			if forEachBoundedSplit(e.val, ',', 64, func(part string) {
 				p := strings.TrimSuffix(strings.TrimSpace(part), "?")
 				if p != "" {
+					if hasAmbiguousWindowsFolderSegment(p) {
+						sink.setCoverageErr(fmt.Errorf("YARN_INJECT_ENVIRONMENT_FILES uses ambiguous Windows path alias in %s", sink.norm))
+					}
 					recordEnvPath("VLT008", "Yarn env injectEnvironmentFiles", "YARN_INJECT_ENVIRONMENT_FILES", p, false)
 				}
 			}) {

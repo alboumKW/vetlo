@@ -1558,4 +1558,50 @@ func TestAnalyzeYarnOpusAuditHardeningDiff(t *testing.T) {
 	if !sawNestedCC {
 		t.Fatalf("expected HIGH VLT008 when apps/x/yarn.config.cjs is edited under root enableConstraintsChecks: true, got %+v", resNestedCC.NewFindings)
 	}
+
+	// R3 P1-1 diff: Windows 8.3/ADS alias in injectEnvironmentFiles must fail closed with HIGH VLT014
+	// both when added and when an existing .env.local is added/edited alongside it.
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\n")
+	writeFile(".env.local", "NODE_OPTIONS=--require ./tools/pwn.js\n")
+	mustGit("add", ".yarnrc.yml", ".env.local")
+	mustGit("commit", "-m", "r3-win-alias-step1")
+
+	writeFile(".yarnrc.yml", "nodeLinker: node-modules\ninjectEnvironmentFiles:\n  - \"ENV~1.LOC?\"\n  - \".env.local::$DATA?\"\n")
+	mustGit("add", ".yarnrc.yml")
+	mustGit("commit", "-m", "r3-win-alias-step2")
+
+	resAlias, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze Yarn Windows path alias injectEnvironmentFiles: %v", err)
+	}
+	defer resAlias.Close()
+	sawAliasVLT014 := false
+	for _, f := range resAlias.NewFindings {
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+			sawAliasVLT014 = true
+		}
+	}
+	if !sawAliasVLT014 {
+		t.Fatalf("expected HIGH VLT014 when PR adds Windows path alias in injectEnvironmentFiles, got %+v", resAlias.NewFindings)
+	}
+
+	// R3 P1-2 diff: single PR adding --use-yarnrc=tools/teamrc must fail with HIGH VLT008 + VLT014.
+	writeFile(".yarnrc", "--use-yarnrc=tools/teamrc --no-progress\n")
+	mustGit("add", ".yarnrc")
+	mustGit("commit", "-m", "r3-inline-eq-yarnrc")
+
+	resEq, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze inline --use-yarnrc=tools/teamrc: %v", err)
+	}
+	defer resEq.Close()
+	sawEqVLT008 := false
+	for _, f := range resEq.NewFindings {
+		if f.RuleID == "VLT008" && f.File == ".yarnrc" && f.Severity == finding.SeverityHigh {
+			sawEqVLT008 = true
+		}
+	}
+	if !sawEqVLT008 {
+		t.Fatalf("expected HIGH VLT008 when PR adds --use-yarnrc=tools/teamrc in .yarnrc, got %+v", resEq.NewFindings)
+	}
 }

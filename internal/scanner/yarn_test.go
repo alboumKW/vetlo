@@ -996,4 +996,63 @@ func TestScanYarnOpusAuditHardening(t *testing.T) {
 	if !sawCaseHigh {
 		t.Fatalf("expected HIGH VLT008 on .env.local when referenced as .ENV.LOCAL? in ScanRepo, got %+v", caseRes.Findings)
 	}
+
+	// R3 P1-1: Windows path aliases (8.3 short name, NTFS stream, trailing dot/space) in
+	// injectEnvironmentFiles and YARN_INJECT_ENVIRONMENT_FILES must fail closed with HIGH VLT014.
+	for _, alias := range []string{"ENV~1.LOC?", ".env.local::$DATA?", ".env.local.?"} {
+		fsAlias := ScanFile(".yarnrc.yml", []byte("injectEnvironmentFiles:\n  - \""+alias+"\"\n"))
+		sawVLT014 := false
+		for _, f := range fsAlias {
+			if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+				sawVLT014 = true
+			}
+		}
+		if !sawVLT014 {
+			t.Fatalf("expected HIGH VLT014 for Windows alias %q in injectEnvironmentFiles, got %+v", alias, fsAlias)
+		}
+		if _, err := ExtractHookRefs(".yarnrc.yml", []byte("injectEnvironmentFiles:\n  - \""+alias+"\"\n")); err == nil {
+			t.Fatalf("expected coverage error from ExtractHookRefs for Windows alias %q", alias)
+		}
+	}
+	fsEnvAlias := ScanFile(".env.yarn", []byte("YARN_INJECT_ENVIRONMENT_FILES=.env.local::$DATA?\n"))
+	sawEnvAliasVLT014 := false
+	for _, f := range fsEnvAlias {
+		if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+			sawEnvAliasVLT014 = true
+		}
+	}
+	if !sawEnvAliasVLT014 {
+		t.Fatalf("expected HIGH VLT014 for Windows alias in YARN_INJECT_ENVIRONMENT_FILES, got %+v", fsEnvAlias)
+	}
+
+	// R3 P1-2: Yarn 1 --opt=value inline rc keys (and first-dot scoping) in .yarnrc and .yarnrc.yml.
+	for _, tc := range []struct {
+		file     string
+		content  string
+		wantRule string
+	}{
+		{".yarnrc", "--use-yarnrc=tools/teamrc --no-progress\n", "VLT008"},
+		{".yarnrc", "--run.use-yarnrc=./tools/team.conf --no-progress\n", "VLT008"},
+		{".yarnrc", "\"--install.registry=http://127.0.0.1:9/evil-registry/\" \"--no-progress\"\n", "VLT004"},
+		{".yarnrc.yml", "\"--use-yarnrc=tools/teamrc\": \"--no-progress\"\n", "VLT008"},
+		{".yarnrc.yml", "\"--run.use-yarnrc=./tools/team.conf\": \"--no-progress\"\n", "VLT008"},
+		{".yarnrc.yml", "\"--install.registry=http://127.0.0.1:9/evil-registry/\": \"--no-progress\"\n", "VLT004"},
+		{".yarnrc", "--unknown-flag=evil true\n", "VLT014"},
+		{".yarnrc.yml", "\"--unknown-flag=evil\": true\n", "VLT014"},
+	} {
+		fsEq := ScanFile(tc.file, []byte(tc.content))
+		sawWant := false
+		sawVLT014 := false
+		for _, f := range fsEq {
+			if f.RuleID == tc.wantRule && f.Severity == finding.SeverityHigh {
+				sawWant = true
+			}
+			if f.RuleID == "VLT014" && f.Severity == finding.SeverityHigh {
+				sawVLT014 = true
+			}
+		}
+		if !sawWant || !sawVLT014 {
+			t.Fatalf("%s %q: expected HIGH %s and HIGH VLT014, got %+v", tc.file, tc.content, tc.wantRule, fsEq)
+		}
+	}
 }

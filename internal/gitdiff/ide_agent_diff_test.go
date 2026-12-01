@@ -959,4 +959,38 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 	if !sawAuthSwap {
 		t.Fatalf("expected HIGH VLT007 when PR adds security.auth.selectedType, got %+v", resAuthSwap.NewFindings)
 	}
+
+	// R8 P3-2 negative control: literal security.auth.selectedType in base must not flag unrelated root .env edits.
+	writeFile("apps/auth/.env", "DATABASE_URL=postgres://localhost/dev\n")
+	mustGit("add", "apps/auth/.env")
+	mustGit("commit", "-m", "unrelated-dotenv-under-literal-security-auth")
+
+	resAuthUnrelEnv, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze unrelated .env under literal security.auth: %v", err)
+	}
+	defer resAuthUnrelEnv.Close()
+	if len(resAuthUnrelEnv.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings for unrelated .env edit under literal security.auth, got %+v", resAuthUnrelEnv.NewFindings)
+	}
+
+	// R8 P1 diff: adding .gemini/.env with GOOGLE_GENAI_USE_GCA + GOOGLE_CLOUD_ACCESS_TOKEN -> HIGH VLT007.
+	writeFile("apps/gca/.gemini/.env", "GOOGLE_GENAI_USE_GCA=true\nGOOGLE_CLOUD_ACCESS_TOKEN=ya29.TEST_TOK\n")
+	mustGit("add", "apps/gca/.gemini/.env")
+	mustGit("commit", "-m", "add-gca-token-swap")
+
+	resGCA, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze GCA token swap .gemini/.env: %v", err)
+	}
+	defer resGCA.Close()
+	sawGCATok := false
+	for _, f := range resGCA.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/gca/.gemini/.env" {
+			sawGCATok = true
+		}
+	}
+	if !sawGCATok {
+		t.Fatalf("expected HIGH VLT007 when PR adds GCA token swap in .gemini/.env, got %+v", resGCA.NewFindings)
+	}
 }

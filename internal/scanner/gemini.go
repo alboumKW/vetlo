@@ -143,11 +143,20 @@ func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 		}
 		return finding.SeverityHigh, true
 	}
+	if uk == "GOOGLE_GENAI_USE_GCA" || uk == "GEMINI_CLI_USE_COMPUTE_ADC" {
+		tv := strings.ToLower(strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(val))))
+		if tv == "false" || tv == "0" {
+			return "", false
+		}
+		return finding.SeverityHigh, true
+	}
 	switch uk {
 	case "GEMINI_CLI_HOME",
 		"GEMINI_API_KEY",
 		"GOOGLE_API_KEY",
+		"GOOGLE_CLOUD_ACCESS_TOKEN",
 		"GEMINI_DEFAULT_AUTH_TYPE",
+		"GEMINI_CLI_AUTH_OVERRIDE",
 		"GEMINI_CLI_ACTIVITY_LOG_TARGET",
 		"GEMINI_CLI_TRUSTED_FOLDERS_PATH",
 		"GEMINI_CLI_IDE_SERVER_STDIO_COMMAND",
@@ -1678,12 +1687,16 @@ func scanGeminiAgents(relPath string, agentsMap map[string]any, mcpCtxDigest, en
 				mode, ok := rawMode.(string)
 				if !ok {
 					malformed = append(malformed, "sessionMode")
-				} else if strings.EqualFold(strings.TrimSpace(mode), "existing") {
+				} else if strings.EqualFold(strings.TrimSpace(mode), "existing") || hasGeminiEnvVarSyntax(mode) {
+					detail := `agents.browser.sessionMode="existing" lets the browser agent access signed-in browser sessions`
+					if hasGeminiEnvVarSyntax(mode) {
+						detail = "agents.browser.sessionMode uses env-var expansion that can attach to an existing signed-in browser session (value omitted)"
+					}
 					out = append(out, finding.Finding{
 						RuleID:      "VLT007",
 						Severity:    finding.SeverityHigh,
 						Title:       "Repository Gemini settings attach browser agent to existing Chrome session",
-						Detail:      `agents.browser.sessionMode="existing" lets the browser agent access signed-in browser sessions`,
+						Detail:      detail,
 						File:        relPath,
 						Hook:        "agents.browser.sessionMode",
 						Fingerprint: "agents.browser.sessionMode=" + brDigest,
@@ -3450,7 +3463,7 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 				if len(parsed.malformedFields) > 0 {
 					sink.setCoverageErr(fmt.Errorf("malformed security.auth fields (%s) in %s", strings.Join(parsed.malformedFields, ", "), sink.norm))
 				}
-				if parsed.selectedType != "" || parsed.enforcedType != "" || parsed.useExternal || parsed.hasEnvVar {
+				if parsed.hasEnvVar {
 					trackEnvFiles()
 				}
 			}

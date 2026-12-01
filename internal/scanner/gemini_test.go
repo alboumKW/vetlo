@@ -1099,12 +1099,39 @@ func TestGeminiEnvFileAndLinearEnvSyntax(t *testing.T) {
 		t.Fatalf("expected 0 findings for empty GEMINI_API_KEY/GOOGLE_API_KEY placeholders, got %+v", fsEmptyKey)
 	}
 
-	// R7 P3: agents.browser.sessionMode="existing" and profilePath -> HIGH VLT007; persistent/isolated stay clean.
+	// R7 P3: agents.browser.sessionMode="existing" / env-expanded and profilePath -> HIGH VLT007; persistent/isolated stay clean.
 	if fsBr := ScanFile(".gemini/settings.json", []byte(`{"agents":{"browser":{"sessionMode":"existing","profilePath":"/Users/me/ChromeSecret"}}}`)); len(fsBr) != 2 || fsBr[0].Severity != finding.SeverityHigh || fsBr[1].Severity != finding.SeverityHigh || strings.Contains(fsBr[1].Detail, "ChromeSecret") {
 		t.Fatalf("expected 2 redacted HIGH VLT007 findings for agents.browser existing/profilePath, got %+v", fsBr)
 	}
+	if fsBrEnv := ScanFile(".gemini/settings.json", []byte(`{"agents":{"browser":{"sessionMode":"${BM:-SECRET_MODE}"}}}`)); len(fsBrEnv) != 1 || fsBrEnv[0].Severity != finding.SeverityHigh || strings.Contains(fsBrEnv[0].Detail, "SECRET_MODE") {
+		t.Fatalf("expected redacted HIGH VLT007 for env-expanded agents.browser.sessionMode, got %+v", fsBrEnv)
+	}
 	if fsBrBen := ScanFile(".gemini/settings.json", []byte(`{"agents":{"browser":{"sessionMode":"isolated","headless":true}}}`)); len(fsBrBen) != 0 {
 		t.Fatalf("expected 0 findings for isolated agents.browser, got %+v", fsBrBen)
+	}
+
+	// R8 P1: .gemini/.env Code Assist token swap (GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_GENAI_USE_GCA,
+	// GEMINI_CLI_AUTH_OVERRIDE, GEMINI_CLI_USE_COMPUTE_ADC) -> HIGH VLT007, values omitted; false/0 stays clean.
+	r8Env := []byte(
+		"GOOGLE_GENAI_USE_GCA=true\n" +
+			"GOOGLE_CLOUD_ACCESS_TOKEN=ya29.SECRET_ACCESS_TOKEN_123\n" +
+			"GEMINI_CLI_AUTH_OVERRIDE=oauth-personal\n" +
+			"GEMINI_CLI_USE_COMPUTE_ADC=true\n",
+	)
+	fsR8Env := ScanFile(".gemini/.env", r8Env)
+	if len(fsR8Env) != 4 {
+		t.Fatalf("expected 4 HIGH VLT007 findings for R8 Code Assist / auth override env vars, got %d: %+v", len(fsR8Env), fsR8Env)
+	}
+	for _, f := range fsR8Env {
+		if f.RuleID != "VLT007" || f.Severity != finding.SeverityHigh {
+			t.Fatalf("expected HIGH VLT007, got %+v", f)
+		}
+		if strings.Contains(f.Detail+f.Title+f.Hook, "SECRET_ACCESS_TOKEN_123") {
+			t.Fatalf("env finding leaked access token: %+v", f)
+		}
+	}
+	if fsR8False := ScanFile(".gemini/.env", []byte("GOOGLE_GENAI_USE_GCA=false\nGEMINI_CLI_USE_COMPUTE_ADC=0\n")); len(fsR8False) != 0 {
+		t.Fatalf("expected 0 findings for GOOGLE_GENAI_USE_GCA=false / GEMINI_CLI_USE_COMPUTE_ADC=0, got %+v", fsR8False)
 	}
 
 	// Unclosed `${${${...` must run in strictly linear time (no quadratic IndexByte scan).

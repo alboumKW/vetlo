@@ -1695,6 +1695,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					)
 				}
 			}
+			// Expand Gemini CLI home overrides (e.g. GEMINI_CLI_HOME=. in .gemini/.env) so
+			// adding or editing user-scope extensions/settings under <home>/.gemini/ surfaces.
+			refs = expandGeminiHomeExtensionRefs(refs, touchedFiles)
 			for _, ref := range refs {
 				type hookMatch struct {
 					path       string
@@ -5660,6 +5663,54 @@ func loadNodeDirPkgMeta(rx repoExec, ref, pkgPath, requestDir string, windowsSep
 	res.mainRaw = mainNorm
 	res.mainResolved = strings.Join(segs, "/")
 	return res
+}
+
+func expandGeminiHomeExtensionRefs(refs []scanner.HookRef, touchedFiles map[string]bool) []scanner.HookRef {
+	if len(refs) == 0 || len(touchedFiles) == 0 {
+		return refs
+	}
+	var extra []scanner.HookRef
+	seen := map[string]bool{}
+	var sortedTouched []string
+	for _, ref := range refs {
+		if ref.Trigger != "Gemini CLI home override" {
+			continue
+		}
+		if sortedTouched == nil {
+			sortedTouched = make([]string, 0, len(touchedFiles))
+			for tp := range touchedFiles {
+				sortedTouched = append(sortedTouched, tp)
+			}
+			sort.Strings(sortedTouched)
+		}
+		home := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(ref.TargetPath), "/"), "./")
+		prefix := ".gemini/"
+		if home != "" && home != "." {
+			prefix = strings.ToLower(home) + "/.gemini/"
+		}
+		for _, tp := range sortedTouched {
+			if tp == ref.Manifest || !strings.HasPrefix(strings.ToLower(tp), prefix) {
+				continue
+			}
+			key := ref.Manifest + "|" + ref.HookName + "|" + tp
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			extra = append(extra, scanner.HookRef{
+				Manifest:        ref.Manifest,
+				RuleID:          "VLT007",
+				Trigger:         ref.Trigger,
+				HookName:        ref.HookName,
+				TargetPath:      tp,
+				CaseInsensitive: true,
+			})
+		}
+	}
+	if len(extra) == 0 {
+		return refs
+	}
+	return append(refs, extra...)
 }
 
 func findingKey(f finding.Finding) string {

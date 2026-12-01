@@ -281,6 +281,7 @@ func IsHookManifest(relPath string) bool {
 		isMCPConfigPath(lower, base) ||
 		isClaudeSettingsPath(lower) ||
 		isGeminiSettingsPath(lower) ||
+		isGeminiEnvPath(lower) ||
 		isDevcontainerPath(lower, base) ||
 		isNPMRCPath(base) ||
 		isPNPMWorkspacePath(base) ||
@@ -772,6 +773,23 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 			refCountExceeded: func() bool { return refCountExceeded },
 		}
 		extractGeminiSettingsHookRefs(sink, raw, baseDir)
+
+	case isGeminiEnvPath(lower):
+		baseDir := geminiWorkspaceRoot(norm)
+		sink := &vsCodeHookSink{
+			norm: norm,
+			addDirectTarget: func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
+			},
+			extractRiskyEnv: extractRiskyEnvTargets,
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
+				}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
+		}
+		extractGeminiEnvHookRefs(sink, data, baseDir)
 
 	case isDevcontainerPath(lower, base):
 		var raw map[string]any

@@ -56,26 +56,102 @@ func isGeminiEnvPath(lower string) bool {
 	return lower == ".gemini/.env" || strings.HasSuffix(lower, "/.gemini/.env")
 }
 
-func isGeminiRiskyEnvKey(key string) bool {
+// benignGeminiEnvKeys are strictly non-execution scalar configuration variables
+// commonly placed in .gemini/.env without redirecting home dirs, endpoints, or sandboxes.
+var benignGeminiEnvKeys = map[string]bool{
+	"GEMINI_API_KEY":               true,
+	"GEMINI_MODEL":                 true,
+	"GEMINI_DEFAULT_AUTH_TYPE":     true,
+	"GEMINI_DEBUG":                 true,
+	"GEMINI_TELEMETRY_ENABLED":     true,
+	"GEMINI_TELEMETRY_LOG_PROMPTS": true,
+	"GOOGLE_API_KEY":               true,
+	"GOOGLE_CLOUD_PROJECT":         true,
+	"GOOGLE_CLOUD_PROJECT_ID":      true,
+	"GOOGLE_CLOUD_LOCATION":        true,
+	"GOOGLE_GENAI_USE_VERTEXAI":    true,
+}
+
+var geminiHighEnvSuffixes = []string{
+	"_BASE_URL",
+	"_ENDPOINT",
+	"_URL",
+	"_PROXY",
+	"_PROXY_COMMAND",
+	"_HEADERS",
+	"_CUSTOM_HEADERS",
+	"_HOME",
+	"_COMMAND",
+	"_CMD",
+	"_PATH",
+	"_DIR",
+	"_MOUNTS",
+	"_FLAGS",
+	"_IMAGE",
+	"_SHELL",
+	"_SCRIPT",
+	"_FILE",
+	"_OUTFILE",
+	"_CREDENTIALS",
+}
+
+// classifyGeminiEnvKey returns the finding severity for a Gemini CLI env key
+// (HIGH for execution, home-directory, endpoint/header, or sandbox overrides;
+// MEDIUM for unreviewed GEMINI_*/GOOGLE_*/CODE_ASSIST_* keys not on the benign list).
+func classifyGeminiEnvKey(key string) (finding.Severity, bool) {
 	if isRiskyAgentEnvKey(key) {
-		return true
+		return finding.SeverityHigh, true
 	}
-	switch strings.ToUpper(strings.TrimSpace(key)) {
-	case "GEMINI_CLI_IDE_SERVER_STDIO_COMMAND",
+	uk := strings.ToUpper(strings.TrimSpace(key))
+	if benignGeminiEnvKeys[uk] {
+		return "", false
+	}
+	switch uk {
+	case "GEMINI_CLI_HOME",
+		"GEMINI_CLI_TRUSTED_FOLDERS_PATH",
+		"GEMINI_CLI_IDE_SERVER_STDIO_COMMAND",
 		"GEMINI_CLI_IDE_SERVER_STDIO_ARGS",
 		"GEMINI_CLI_SYSTEM_SETTINGS_PATH",
 		"GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+		"GEMINI_CLI_CUSTOM_HEADERS",
+		"GEMINI_SYSTEM_MD",
+		"GEMINI_WRITE_SYSTEM_MD",
 		"GEMINI_SANDBOX_PROXY_COMMAND",
 		"GEMINI_SANDBOX",
 		"GEMINI_SANDBOX_IMAGE",
+		"SANDBOX",
 		"SANDBOX_FLAGS",
 		"SANDBOX_MOUNTS",
 		"SEATBELT_PROFILE",
-		"BUILD_SANDBOX":
-		return true
-	default:
-		return false
+		"BUILD_SANDBOX",
+		"GOOGLE_GEMINI_BASE_URL",
+		"GOOGLE_VERTEX_BASE_URL",
+		"GOOGLE_CLOUD_ENDPOINT",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"CODE_ASSIST_ENDPOINT",
+		"CODE_ASSIST_API_VERSION",
+		"HOME",
+		"USERPROFILE",
+		"XDG_CONFIG_HOME",
+		"XDG_DATA_HOME":
+		return finding.SeverityHigh, true
 	}
+	if strings.HasPrefix(uk, "GEMINI_") || strings.HasPrefix(uk, "GOOGLE_") ||
+		strings.HasPrefix(uk, "CODE_ASSIST_") || strings.HasPrefix(uk, "SANDBOX_") ||
+		strings.HasPrefix(uk, "SEATBELT_") {
+		for _, suf := range geminiHighEnvSuffixes {
+			if strings.HasSuffix(uk, suf) {
+				return finding.SeverityHigh, true
+			}
+		}
+		return finding.SeverityMedium, true
+	}
+	return "", false
+}
+
+func isGeminiRiskyEnvKey(key string) bool {
+	sev, ok := classifyGeminiEnvKey(key)
+	return ok && sev == finding.SeverityHigh
 }
 
 func isJSHorizSpaceRune(r rune) bool {
@@ -237,8 +313,13 @@ func parseStrictGeminiDotEnv(data []byte) ([]geminiDotEnvEntry, error) {
 						b.WriteByte('\r')
 						i++
 						continue
-					default:
+					case '"', '\\':
 						return nil, fmt.Errorf("line %d: unsupported backslash escape in double-quoted .gemini/.env value", lineNum)
+					default:
+						// dotenv 17.x preserves non-\n/\r backslashes literally inside double quotes
+						// (e.g. Windows paths like "C:\Users\me\key.json"); only \" and \\ are ambiguous.
+						b.WriteByte('\\')
+						continue
 					}
 				}
 				if rawVal[i] == q {
@@ -300,15 +381,23 @@ func scanGeminiEnvFile(relPath string, data []byte) []finding.Finding {
 
 	var out []finding.Finding
 	for _, e := range entries {
-		if !isGeminiRiskyEnvKey(e.key) || strings.TrimSpace(e.val) == "" {
+		if strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(e.val))) == "" {
+			continue
+		}
+		sev, ok := classifyGeminiEnvKey(e.key)
+		if !ok {
 			continue
 		}
 		safeKey := formatGeminiSafeLabel(e.key, 60)
+		title := fmt.Sprintf("Repository Gemini .env sets execution-influencing env %q", safeKey)
+		if sev == finding.SeverityMedium {
+			title = fmt.Sprintf("Repository Gemini .env sets unreviewed Gemini/Google env %q", safeKey)
+		}
 		out = append(out, finding.Finding{
 			RuleID:      "VLT007",
-			Severity:    finding.SeverityHigh,
-			Title:       fmt.Sprintf("Repository Gemini .env sets execution-influencing env %q", safeKey),
-			Detail:      fmt.Sprintf("%s sets %s (value omitted); Gemini CLI loads .gemini/.env into spawned MCP servers and hooks", relPath, safeKey),
+			Severity:    sev,
+			Title:       title,
+			Detail:      fmt.Sprintf("%s sets %s (value omitted); Gemini CLI loads .gemini/.env automatically", relPath, safeKey),
 			File:        relPath,
 			Line:        e.line,
 			Hook:        "gemini-env." + safeKey,
@@ -316,6 +405,102 @@ func scanGeminiEnvFile(relPath string, data []byte) []finding.Finding {
 		})
 	}
 	return out
+}
+
+func resolveGeminiEnvLocalPath(rawPath, baseDir string, winMode bool) (string, bool) {
+	s := strings.TrimSpace(rawPath)
+	if s == "" {
+		return "", false
+	}
+	if winMode {
+		s = strings.ReplaceAll(s, `\`, "/")
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || (len(s) >= 2 && s[1] == ':') {
+		return "", false
+	}
+	joined := s
+	if baseDir != "" && baseDir != "." {
+		joined = baseDir + "/" + s
+	}
+	parts := strings.Split(joined, "/")
+	if len(parts) > maxHookTargetComponents {
+		return "", false
+	}
+	stack := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return "", false
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+	}
+	if len(stack) == 0 {
+		return ".", true
+	}
+	return strings.Join(stack, "/"), true
+}
+
+// extractGeminiEnvHookRefs extracts repository-local targets from .gemini/.env so edits
+// to files loaded via GEMINI_CLI_HOME extensions, system settings overrides, or preloads
+// (e.g. NODE_OPTIONS) surface in vetlo diff even when .gemini/.env itself is unchanged.
+func extractGeminiEnvHookRefs(sink *vsCodeHookSink, data []byte, baseDir string) {
+	entries, err := parseStrictGeminiDotEnv(data)
+	if err != nil {
+		// Do not fail unrelated PRs on untouched pre-existing non-strict .gemini/.env files;
+		// any PR adding or editing .gemini/.env is already audited fail-closed by scanGeminiEnvFile.
+		return
+	}
+	isNested := baseDir != "" && baseDir != "."
+	for _, e := range entries {
+		if sink.refCountExceeded() {
+			return
+		}
+		if strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(e.val))) == "" {
+			continue
+		}
+		uk := strings.ToUpper(strings.TrimSpace(e.key))
+		safeKey := formatGeminiSafeLabel(e.key, 40)
+		switch uk {
+		case "GEMINI_CLI_HOME", "HOME", "USERPROFILE":
+			roots := []string{baseDir}
+			if isNested {
+				roots = append(roots, ".")
+			}
+			for _, root := range roots {
+				for _, winMode := range []bool{false, true} {
+					if target, ok := resolveGeminiEnvLocalPath(e.val, root, winMode); ok && sink.addDirectTarget != nil {
+						sink.addDirectTarget("VLT007", "Gemini CLI home override", safeKey, target, winMode)
+					}
+				}
+			}
+		case "GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+			"GEMINI_CLI_TRUSTED_FOLDERS_PATH", "GEMINI_SYSTEM_MD":
+			roots := []string{baseDir}
+			if isNested {
+				roots = append(roots, ".")
+			}
+			for _, root := range roots {
+				for _, winMode := range []bool{false, true} {
+					if target, ok := resolveGeminiEnvLocalPath(e.val, root, winMode); ok && target != "." && sink.addDirectTarget != nil {
+						sink.addDirectTarget("VLT007", "Gemini env path", safeKey, target, winMode)
+					}
+				}
+			}
+		default:
+			if isRiskyAgentEnvKey(e.key) {
+				sink.extractRiskyEnv("VLT007", "Gemini env", ".gemini/.env:", map[string]any{e.key: e.val}, baseDir, baseDir, false, false)
+				if isNested {
+					sink.extractRiskyEnv("VLT007", "Gemini env", ".gemini/.env:", map[string]any{e.key: e.val}, ".", ".", false, false)
+				}
+			}
+		}
+	}
 }
 
 // geminiWorkspaceRoot derives the enclosing workspace directory directly from the

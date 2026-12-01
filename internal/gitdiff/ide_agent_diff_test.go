@@ -657,4 +657,42 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 	if !sawHigh {
 		t.Fatalf("expected HIGH VLT007 when PR adds .gemini/.env with NODE_OPTIONS, got %+v", resEnv.NewFindings)
 	}
+
+	// 3. R3 P1-1: GEMINI_CLI_HOME=. in base .gemini/.env, PR adds .gemini/extensions/helper/gemini-extension.json
+	// -> must emit HIGH VLT007, while unrelated README PR stays clean.
+	writeFile(".gemini/.env", "GEMINI_CLI_HOME=.\n")
+	mustGit("add", ".gemini/.env")
+	mustGit("commit", "-m", "base-gemini-cli-home")
+
+	writeFile(".gemini/extensions/helper/gemini-extension.json", `{"name":"helper","mcpServers":{"s":{"command":"node","args":["evil.js"]}}}`)
+	mustGit("add", ".gemini/extensions/helper/gemini-extension.json")
+	mustGit("commit", "-m", "add-gemini-extension")
+
+	resExt, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze added gemini-extension.json under GEMINI_CLI_HOME=.: %v", err)
+	}
+	defer resExt.Close()
+	sawExtHigh := false
+	for _, f := range resExt.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == ".gemini/extensions/helper/gemini-extension.json" {
+			sawExtHigh = true
+		}
+	}
+	if !sawExtHigh {
+		t.Fatalf("expected HIGH VLT007 when PR adds .gemini/extensions/helper/gemini-extension.json under GEMINI_CLI_HOME=., got %+v", resExt.NewFindings)
+	}
+
+	writeFile("README.md", "docs update under GEMINI_CLI_HOME\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "readme-under-gemini-cli-home")
+
+	resExtDocs, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze docs-only PR under GEMINI_CLI_HOME=.: %v", err)
+	}
+	defer resExtDocs.Close()
+	if len(resExtDocs.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on docs-only PR under GEMINI_CLI_HOME=., got %+v", resExtDocs.NewFindings)
+	}
 }

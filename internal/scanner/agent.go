@@ -34,11 +34,20 @@ var shellCommands = map[string]bool{
 var riskyAgentEnvKeys = map[string]bool{
 	"path":                         true,
 	"ld_preload":                   true,
+	"ld_audit":                     true,
 	"ld_library_path":              true,
 	"dyld_insert_libraries":        true,
 	"node_options":                 true,
+	"java_tool_options":            true,
+	"perl5opt":                     true,
+	"rubyopt":                      true,
 	"pythonpath":                   true,
 	"pythonstartup":                true,
+	"pip_index_url":                true,
+	"pip_extra_index_url":          true,
+	"uv_index_url":                 true,
+	"uv_default_index":             true,
+	"uv_extra_index_url":           true,
 	"bash_env":                     true,
 	"env":                          true,
 	"shell":                        true,
@@ -54,6 +63,10 @@ var riskyAgentEnvKeys = map[string]bool{
 	"git_exec_path":                true,
 	"git_external_diff":            true,
 	"git_config_parameters":        true,
+	"git_config_count":             true,
+	"git_ssh":                      true,
+	"git_askpass":                  true,
+	"ssh_askpass":                  true,
 	"anthropic_base_url":           true,
 	"anthropic_custom_headers":     true,
 	"openai_base_url":              true,
@@ -66,7 +79,9 @@ func isRiskyAgentEnvKey(k string) bool {
 	}
 	return strings.HasPrefix(lk, "npm_config_") ||
 		strings.HasPrefix(lk, "cargo_build_") ||
-		strings.HasPrefix(lk, "cargo_target_")
+		strings.HasPrefix(lk, "cargo_target_") ||
+		strings.HasPrefix(lk, "git_config_key_") ||
+		strings.HasPrefix(lk, "git_config_value_")
 }
 
 func scanMCPConfig(relPath string, data []byte) []finding.Finding {

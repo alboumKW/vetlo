@@ -99,12 +99,18 @@ func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *
 	}
 
 	inheritedDigest, hasInherited, inheritedObj := extractVSCodeInheritedContextDigest(doc)
+	var inheritedCfgKeys []string
+	var inheritedOtherExec bool
+	if inheritedObj != nil {
+		inheritedCfgKeys, inheritedOtherExec = extractVSCodeVarRefs(inheritedObj)
+	}
+	inheritedCfgDigest, inheritedCfgOtherExec, inheritedCfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, inheritedCfgKeys)
 	idx := newVSCodeTaskIndex(allTasks)
 	depSummary := computeVSCodeTaskDepDigests(idx, seedIndices, settingsCache)
 
 	out := make([]finding.Finding, 0, len(seedIndices))
 	var hasUnresolvedDep bool
-	var hasConfigOverflow bool
+	hasConfigOverflow := inheritedCfgOverflow
 	for _, seed := range seedIndices {
 		x := allTasks[seed]
 		label, _ := x["label"].(string)
@@ -131,56 +137,36 @@ func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *
 			safeDisplay = redactCommandSecrets(fullCmd)
 		}
 
-		// Collect ${config:...} and other execution-affecting VS Code variables across
-		// the task and inherited container fields; reachable dependsOn variables are
-		// propagated in linear O(V+E) time by computeVSCodeTaskDepDigests.
-		cfgSeen := map[string]bool{}
-		hasExecVar := depSummary.hasExecVar[seed]
-		collectVars := func(node any) {
-			keys, other := extractVSCodeVarRefs(node)
-			if other {
-				hasExecVar = true
-			}
-			for _, k := range keys {
-				cfgSeen[k] = true
-			}
-		}
-		collectVars(x)
-		if inheritedObj != nil {
-			collectVars(inheritedObj)
-		}
-		var cfgKeys []string
-		if len(cfgSeen) > 0 {
-			cfgKeys = make([]string, 0, len(cfgSeen))
-			for k := range cfgSeen {
-				cfgKeys = append(cfgKeys, k)
-			}
-			sort.Strings(cfgKeys)
-		}
-		ownCfgDigest, cfgOtherExec, cfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
-		if cfgOtherExec {
-			hasExecVar = true
-		}
-		if cfgOverflow || depSummary.hasConfigOverflow[seed] {
+		// Reuse per-task variable/config digests computed once in computeVSCodeTaskDepDigests
+		// and the hoisted inherited-context digest computed once per file.
+		hasExecVar := depSummary.ownHasExecVar[seed] || depSummary.hasExecVar[seed] ||
+			inheritedOtherExec || inheritedCfgOtherExec || len(inheritedCfgKeys) > 0
+		if depSummary.ownCfgOverflow[seed] || depSummary.hasConfigOverflow[seed] {
 			hasConfigOverflow = true
 		}
-		depCfgDigest := depSummary.depConfigDigest[seed]
-		cfgDigest := ownCfgDigest
-		if depCfgDigest != "" {
-			if cfgDigest == "" {
-				cfgDigest = depCfgDigest
-			} else {
-				cfgDigest = sha256Hex(cfgDigest + "|" + depCfgDigest)
-			}
+		var cfgParts []string
+		if d := depSummary.ownCfgDigest[seed]; d != "" {
+			cfgParts = append(cfgParts, "own="+d)
+		}
+		if inheritedCfgDigest != "" {
+			cfgParts = append(cfgParts, "inh="+inheritedCfgDigest)
+		}
+		if d := depSummary.depConfigDigest[seed]; d != "" {
+			cfgParts = append(cfgParts, "dep="+d)
+		}
+		cfgDigest := ""
+		if len(cfgParts) == 1 {
+			cfgDigest = cfgParts[0]
+		} else if len(cfgParts) > 1 {
+			cfgDigest = sha256Hex(strings.Join(cfgParts, "|"))
 		}
 
 		approvalCmd := ""
-		if !hasInherited && len(cfgKeys) == 0 && !hasExecVar {
+		if !hasInherited && !depSummary.ownHasCfgKeys[seed] && len(inheritedCfgKeys) == 0 && !hasExecVar {
 			approvalCmd = buildVSCodeTaskApprovalCommand(x)
 		}
-		taskJSON, _ := json.Marshal(x)
 		depDigest := depSummary.depDigest[seed]
-		fp := "vscode-task=" + sha256Hex(string(taskJSON)+"|"+inheritedDigest+"|"+depDigest)
+		fp := "vscode-task=" + sha256Hex(depSummary.ownDigest[seed]+"|"+inheritedDigest+"|"+depDigest)
 		if cfgDigest != "" {
 			fp += "|cfg=" + cfgDigest
 		}
@@ -524,6 +510,10 @@ func scanVSCodeSettingsMap(relPath string, raw map[string]any) []finding.Finding
 }
 
 func scanVSCodeSettingsTree(relPath string, settingsCache *vsCodeSettingsCache) []finding.Finding {
+	return scanVSCodeSettingsTreeOpts(relPath, settingsCache, false)
+}
+
+func scanVSCodeSettingsTreeOpts(relPath string, settingsCache *vsCodeSettingsCache, skipTasks bool) []finding.Finding {
 	if settingsCache == nil || settingsCache.tree == nil {
 		return nil
 	}
@@ -629,26 +619,28 @@ func scanVSCodeSettingsTree(relPath string, settingsCache *vsCodeSettingsCache) 
 		out = append(out, scanMCPConfigMapWithSettings(relPath, mcpMap, settingsCache)...)
 	}
 	// VS Code merges a `tasks` section of settings.json with tasks.json.
-	if rawTasks, exists := tree["tasks"]; exists && rawTasks != nil {
-		var tasksDoc map[string]any
-		switch t := rawTasks.(type) {
-		case map[string]any:
-			tasksDoc = t
-		case []any:
-			tasksDoc = map[string]any{"tasks": t}
-		}
-		if tasksDoc != nil {
-			normTasks, err := normalizeVSCodeTaskContainer(tasksDoc)
-			if err != nil {
-				out = append(out, finding.Finding{
-					RuleID:   "VLT014",
-					Severity: finding.SeverityHigh,
-					Title:    "Conflicting task configuration keys in VS Code settings",
-					Detail:   err.Error(),
-					File:     relPath,
-				})
-			} else {
-				out = append(out, folderOpenTaskFindingsWithSettings(relPath, normTasks, settingsCache)...)
+	if !skipTasks {
+		if rawTasks, exists := tree["tasks"]; exists && rawTasks != nil {
+			var tasksDoc map[string]any
+			switch t := rawTasks.(type) {
+			case map[string]any:
+				tasksDoc = t
+			case []any:
+				tasksDoc = map[string]any{"tasks": t}
+			}
+			if tasksDoc != nil {
+				normTasks, err := normalizeVSCodeTaskContainer(tasksDoc)
+				if err != nil {
+					out = append(out, finding.Finding{
+						RuleID:   "VLT014",
+						Severity: finding.SeverityHigh,
+						Title:    "Conflicting task configuration keys in VS Code settings",
+						Detail:   err.Error(),
+						File:     relPath,
+					})
+				} else {
+					out = append(out, folderOpenTaskFindingsWithSettings(relPath, normTasks, settingsCache)...)
+				}
 			}
 		}
 	}

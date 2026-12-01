@@ -153,6 +153,9 @@ func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("expected JSON object key string, got %T", keyTok)
 			}
+			if key == "__proto__" {
+				return nil, fmt.Errorf("disallowed JSON object key %q near byte offset %d", key, dec.InputOffset())
+			}
 			if _, dup := obj[key]; dup {
 				return nil, fmt.Errorf("duplicate JSON object key near byte offset %d", dec.InputOffset())
 			}

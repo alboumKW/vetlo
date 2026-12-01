@@ -102,6 +102,7 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 	}
 	head := parts[0]
 	curPath := append(append([]string(nil), prefix...), head)
+	failClosedConflict := !isSettings || (len(curPath) > 0 && vsCodeSecuritySettingNamespaces[curPath[0]])
 
 	if len(parts) > 1 {
 		nextMap, exists := dst[head]
@@ -112,7 +113,12 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 		}
 		child, ok := nextMap.(map[string]any)
 		if !ok {
-			return errVSCodeConfigConflict
+			if failClosedConflict {
+				return errVSCodeConfigConflict
+			}
+			// Match VS Code's addToValueTree on non-security extension namespaces:
+			// ignore conflicting sub-keys instead of failing closed.
+			return nil
 		}
 		return insertVSCodeTreeValue(child, curPath, parts[1:], val, isSettings, depth+1)
 	}
@@ -121,7 +127,10 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 	valMap, valIsMap := val.(map[string]any)
 	if !valIsMap {
 		if _, exists := dst[head]; exists {
-			return errVSCodeConfigConflict
+			if failClosedConflict {
+				return errVSCodeConfigConflict
+			}
+			return nil
 		}
 		dst[head] = val
 		return nil
@@ -148,7 +157,10 @@ func insertVSCodeTreeValue(dst map[string]any, prefix, parts []string, val any, 
 	} else {
 		m, ok := existing.(map[string]any)
 		if !ok {
-			return errVSCodeConfigConflict
+			if failClosedConflict {
+				return errVSCodeConfigConflict
+			}
+			return nil
 		}
 		targetMap = m
 	}
@@ -576,6 +588,11 @@ func (idx *vsCodeTaskIndex) resolveDep(ref vsCodeDepRef) ([]int, bool) {
 }
 
 type vsCodeTaskDepSummary struct {
+	ownDigest         map[int]string
+	ownCfgDigest      map[int]string
+	ownHasCfgKeys     map[int]bool
+	ownHasExecVar     map[int]bool
+	ownCfgOverflow    map[int]bool
 	depDigest         map[int]string
 	depConfigDigest   map[int]string
 	hasUnresolved     map[int]bool
@@ -583,20 +600,59 @@ type vsCodeTaskDepSummary struct {
 	hasConfigOverflow map[int]bool
 }
 
-// vsCodeSettingsCache lazily computes and caches the canonical full-tree SHA-256
-// digest of a normalized settings tree at most once per scanned file so repeated
-// ${config:...} closure overflows across many tasks never re-serialize the tree.
+type vsCodeSettingEntry struct {
+	found     bool
+	valDigest string
+	nextKeys  []string
+	otherExec bool
+}
+
+const maxVSCodeConfigWorkSteps = 500000
+
+// vsCodeSettingsCache lazily computes and caches per-key setting digests, nested
+// variable references, and the canonical full-tree SHA-256 digest at most once per
+// scanned file so many tasks referencing a large setting never re-marshal or re-walk it.
 type vsCodeSettingsCache struct {
 	tree       map[string]any
+	entries    map[string]vsCodeSettingEntry
 	fullDigest string
 	computed   bool
+	workSteps  int
 }
 
 func newVSCodeSettingsCache(tree map[string]any) *vsCodeSettingsCache {
 	if tree == nil {
 		return nil
 	}
-	return &vsCodeSettingsCache{tree: tree}
+	return &vsCodeSettingsCache{
+		tree:    tree,
+		entries: make(map[string]vsCodeSettingEntry),
+	}
+}
+
+func (c *vsCodeSettingsCache) lookupEntry(key string) vsCodeSettingEntry {
+	if c == nil || c.tree == nil {
+		return vsCodeSettingEntry{}
+	}
+	if ent, ok := c.entries[key]; ok {
+		return ent
+	}
+	val, found := lookupVSCodeSettingValue(c.tree, key)
+	if !found {
+		ent := vsCodeSettingEntry{found: false}
+		c.entries[key] = ent
+		return ent
+	}
+	b, _ := json.Marshal(val)
+	nextKeys, other := extractVSCodeVarRefs(val)
+	ent := vsCodeSettingEntry{
+		found:     true,
+		valDigest: sha256Hex(string(b)),
+		nextKeys:  nextKeys,
+		otherExec: other,
+	}
+	c.entries[key] = ent
+	return ent
 }
 
 func (c *vsCodeSettingsCache) digest() string {
@@ -617,6 +673,11 @@ func (c *vsCodeSettingsCache) digest() string {
 // overflow flags, and unresolved-dependency flags without per-root graph traversals.
 func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settingsCache *vsCodeSettingsCache) vsCodeTaskDepSummary {
 	res := vsCodeTaskDepSummary{
+		ownDigest:         make(map[int]string, len(seedIndices)),
+		ownCfgDigest:      make(map[int]string, len(seedIndices)),
+		ownHasCfgKeys:     make(map[int]bool, len(seedIndices)),
+		ownHasExecVar:     make(map[int]bool, len(seedIndices)),
+		ownCfgOverflow:    make(map[int]bool),
 		depDigest:         make(map[int]string, len(seedIndices)),
 		depConfigDigest:   make(map[int]string, len(seedIndices)),
 		hasUnresolved:     make(map[int]bool),
@@ -627,10 +688,10 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		return res
 	}
 
-	ownDigest := make(map[int]string)
-	ownCfgDigest := make(map[int]string)
-	ownHasExecVar := make(map[int]bool)
-	ownCfgOverflow := make(map[int]bool)
+	ownDigest := res.ownDigest
+	ownCfgDigest := res.ownCfgDigest
+	ownHasExecVar := res.ownHasExecVar
+	ownCfgOverflow := res.ownCfgOverflow
 	adjIdx := make(map[int][]int)
 	adjUnres := make(map[int][]vsCodeDepRef)
 
@@ -643,6 +704,7 @@ func computeVSCodeTaskDepDigests(idx *vsCodeTaskIndex, seedIndices []int, settin
 		cfgKeys, otherExec := extractVSCodeVarRefs(idx.tasks[v])
 		cfgDig, cfgOtherExec, cfgOverflow := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
 		ownCfgDigest[v] = cfgDig
+		res.ownHasCfgKeys[v] = len(cfgKeys) > 0
 		ownHasExecVar[v] = len(cfgKeys) > 0 || otherExec || cfgOtherExec
 		ownCfgOverflow[v] = cfgOverflow
 
@@ -914,10 +976,6 @@ func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []st
 	if len(keys) == 0 {
 		return "", false, false
 	}
-	var settingsTree map[string]any
-	if settingsCache != nil {
-		settingsTree = settingsCache.tree
-	}
 	visited := map[string]bool{}
 	queue := make([]string, 0, len(keys))
 	for _, k := range keys {
@@ -934,20 +992,27 @@ func computeVSCodeConfigRefsDigest(settingsCache *vsCodeSettingsCache, keys []st
 	}
 	var parts []string
 	for len(queue) > 0 {
+		if settingsCache != nil {
+			settingsCache.workSteps++
+			if settingsCache.workSteps > maxVSCodeConfigWorkSteps {
+				hasOtherExec = true
+				overflowed = true
+				parts = append(parts, "<config-work-limit>")
+				break
+			}
+		}
 		k := queue[0]
 		queue = queue[1:]
-		val, found := lookupVSCodeSettingValue(settingsTree, k)
-		if !found {
+		ent := settingsCache.lookupEntry(k)
+		if !ent.found {
 			parts = append(parts, k+"=<unset>")
 			continue
 		}
-		b, _ := json.Marshal(val)
-		parts = append(parts, k+"="+string(b))
-		nextKeys, other := extractVSCodeVarRefs(val)
-		if other {
+		parts = append(parts, k+"="+ent.valDigest)
+		if ent.otherExec {
 			hasOtherExec = true
 		}
-		for _, nk := range nextKeys {
+		for _, nk := range ent.nextKeys {
 			if nk == "" || visited[nk] {
 				continue
 			}

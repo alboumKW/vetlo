@@ -1065,6 +1065,7 @@ func extractVSCodeWorkspaceHookRefs(sink *vsCodeHookSink, data []byte) error {
 				baseDir = "."
 			}
 
+			var mergedTasksDoc map[string]any
 			if settingsTree != nil {
 				rwSettings, err := rewriteVSCodeWorkspaceSettingsTree(settingsTree, rwOpts)
 				if errors.Is(err, errVSCodeWorkspaceExpandBudget) {
@@ -1077,34 +1078,16 @@ func extractVSCodeWorkspaceHookRefs(sink *vsCodeHookSink, data []byte) error {
 					extractVSCodeSettingsHookRefs(sink, rwSettings, baseDir, ".")
 				}
 
-				if rawTasks, exists := settingsTree["tasks"]; exists && rawTasks != nil {
-					var sTasksDoc map[string]any
-					switch t := rawTasks.(type) {
-					case map[string]any:
-						sTasksDoc = t
-					case []any:
-						sTasksDoc = map[string]any{"tasks": t}
-					}
-					if sTasksDoc != nil {
-						normSTasks, normErr := normalizeVSCodeTaskContainer(sTasksDoc)
-						if normErr != nil {
-							return fmt.Errorf("parse %s: %w", sink.norm, normErr)
-						}
-						rwSettingsTasks, err := rewriteVSCodeWorkspaceTasksDoc(normSTasks, normSTasks, rwOpts)
-						if errors.Is(err, errVSCodeWorkspaceExpandBudget) {
-							return err
-						}
-						if err != nil {
-							sink.setCoverageErr(err)
-						}
-						if rwSettingsTasks != nil {
-							extractVSCodeTasksHookRefs(sink, rwSettingsTasks, rwSettingsTasks, baseDir, ".")
-						}
-					}
+				normSTasks, normErr := extractNormalizedSettingsTasksDoc(settingsTree)
+				if normErr != nil {
+					return fmt.Errorf("parse %s: %w", sink.norm, normErr)
 				}
+				mergedTasksDoc = mergeVSCodeWorkspaceTasksDocs(normSTasks, tasksDoc)
+			} else {
+				mergedTasksDoc = tasksDoc
 			}
-			if tasksDoc != nil {
-				rwTasks, err := rewriteVSCodeWorkspaceTasksDoc(tasksDoc, tasksDoc, rwOpts)
+			if mergedTasksDoc != nil {
+				rwTasks, err := rewriteVSCodeWorkspaceTasksDoc(mergedTasksDoc, mergedTasksDoc, rwOpts)
 				if errors.Is(err, errVSCodeWorkspaceExpandBudget) {
 					return err
 				}
@@ -1133,6 +1116,9 @@ func extractVSCodeWorkspaceHookRefs(sink *vsCodeHookSink, data []byte) error {
 		}
 	}
 
+	if wsFolders.hasAmbiguousPath {
+		sink.setCoverageErr(fmt.Errorf("VS Code workspace %s defines ambiguous Windows short-name or trailing-punctuation folder path", sink.norm))
+	}
 	if wsFolders.hasUnresolved && (usedUnscopedFolder || len(roots) == 0) {
 		sink.setCoverageErr(fmt.Errorf("VS Code workspace %s defines external or URI folder(s) outside repository", sink.norm))
 	}

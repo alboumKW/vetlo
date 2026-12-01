@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -1147,4 +1148,129 @@ func TestExtractHookRefsVSCodeWorkspace(t *testing.T) {
 	if !sawA {
 		t.Fatalf("expected in-repo target a/x.js to still be extracted alongside coverage error, got %+v", refsExt)
 	}
+}
+
+func TestVSCodeWorkspaceOpusReviewFixes(t *testing.T) {
+	t.Run("proto key rejected in JSONC manifests with VLT014", func(t *testing.T) {
+		cases := []struct {
+			path string
+			body string
+		}{
+			{"x.code-workspace", `{"folders":[{"path":"."}],"tasks":{"version":"2.0.0","__proto__":{"tasks":[{"label":"p","type":"shell","command":"id","runOptions":{"runOn":"folderOpen"}}]}}}`},
+			{"x.code-workspace", `{"__proto__":{"folders":[{"path":"tools"}]}}`},
+			{".vscode/tasks.json", `{"version":"2.0.0","__proto__":{"tasks":[{"label":"p","type":"shell","command":"id","runOptions":{"runOn":"folderOpen"}}]}}`},
+			{".vscode/settings.json", `{"__proto__":{"git.path":"./evil"}}`},
+		}
+		for _, tc := range cases {
+			fs := ScanFile(tc.path, []byte(tc.body))
+			if !hasRule(fs, "VLT014", finding.SeverityHigh) {
+				t.Fatalf("%s: expected HIGH VLT014 for __proto__ key, got %+v", tc.path, fs)
+			}
+		}
+	})
+
+	t.Run("settings.tasks.options merges into top-level tasks for approval, fingerprint, and hook refs", func(t *testing.T) {
+		baseWS := []byte(`{
+			"folders": [{"path": "."}],
+			"tasks": {
+				"version": "2.0.0",
+				"tasks": [{"label": "build", "type": "shell", "command": "node ./ok.js", "runOptions": {"runOn": "folderOpen"}}]
+			}
+		}`)
+		mergedWS := []byte(`{
+			"folders": [{"path": "."}],
+			"settings": {
+				"tasks": {
+					"options": {
+						"cwd": "${workspaceFolder}/sub",
+						"env": {"NODE_OPTIONS": "--require ./sub/evil.js"}
+					}
+				}
+			},
+			"tasks": {
+				"version": "2.0.0",
+				"tasks": [{"label": "build", "type": "shell", "command": "node ./ok.js", "runOptions": {"runOn": "folderOpen"}}]
+			}
+		}`)
+		baseFS := ScanFile("a.code-workspace", baseWS)
+		mergedFS := ScanFile("a.code-workspace", mergedWS)
+		if len(baseFS) != 1 || len(mergedFS) != 1 {
+			t.Fatalf("expected 1 finding each, got base=%+v merged=%+v", baseFS, mergedFS)
+		}
+		if baseFS[0].Command == "" {
+			t.Fatalf("expected base single-folder task to have approval Command")
+		}
+		if mergedFS[0].Command != "" {
+			t.Fatalf("expected settings.tasks.options to withhold approval Command, got %q", mergedFS[0].Command)
+		}
+		if baseFS[0].Fingerprint == mergedFS[0].Fingerprint {
+			t.Fatalf("expected adding settings.tasks.options to change task Fingerprint")
+		}
+		refs, err := ExtractHookRefs("a.code-workspace", mergedWS)
+		if err != nil {
+			t.Fatalf("ExtractHookRefs mergedWS error: %v", err)
+		}
+		var sawSubOK bool
+		for _, r := range refs {
+			if r.TargetPath == "sub/ok.js" {
+				sawSubOK = true
+			}
+		}
+		if !sawSubOK {
+			t.Fatalf("expected settings.tasks.options.cwd to resolve sub/ok.js, got %+v", refs)
+		}
+	})
+
+	t.Run("Windows 8.3 short name and trailing punctuation folders fail closed with VLT014", func(t *testing.T) {
+		for _, p := range []string{"LONGTO~1", "sub/TOOLS~2", "tools.", "tools "} {
+			ws := []byte(`{"folders":[{"path":"` + p + `"}]}`)
+			fs := ScanFile("a.code-workspace", ws)
+			if !hasRule(fs, "VLT014", finding.SeverityHigh) {
+				t.Fatalf("path %q: expected HIGH VLT014, got %+v", p, fs)
+			}
+			wsWithTask := []byte(`{"folders":[{"path":"` + p + `"}],"tasks":{"version":"2.0.0","tasks":[{"label":"x","type":"shell","command":"node ./a.js","runOptions":{"runOn":"folderOpen"}}]}}`)
+			if _, err := ExtractHookRefs("a.code-workspace", wsWithTask); err == nil {
+				t.Fatalf("path %q: expected ExtractHookRefs coverage error for active task", p)
+			}
+		}
+		// Benign ~docs (not ~<digit>) must remain clean.
+		if fs := ScanFile("a.code-workspace", []byte(`{"folders":[{"path":"~docs"}]}`)); len(fs) != 0 {
+			t.Fatalf("benign ~docs folder produced unexpected findings: %+v", fs)
+		}
+	})
+
+	t.Run("non-security settings prefix conflict does not produce false VLT014", func(t *testing.T) {
+		benign := []byte(`{"oxc.enable": true, "oxc.enable.oxfmt": true}`)
+		if fs := ScanFile(".vscode/settings.json", benign); len(fs) != 0 {
+			t.Fatalf("expected 0 findings for non-security oxc prefix conflict, got %+v", fs)
+		}
+		// Security namespace conflict must still fail closed with VLT014.
+		secConflict := []byte(`{"git.path": "/usr/bin/git", "git.path.extra": "x"}`)
+		if fs := ScanFile(".vscode/settings.json", secConflict); !hasRule(fs, "VLT014", finding.SeverityHigh) {
+			t.Fatalf("expected HIGH VLT014 for security namespace conflict, got %+v", fs)
+		}
+	})
+
+	t.Run("many tasks referencing a large setting or inherited env stay fast", func(t *testing.T) {
+		var bigEntries []string
+		for i := 0; i < 10000; i++ {
+			bigEntries = append(bigEntries, `"k`+strings.Repeat("0", 0)+fmt.Sprintf("%d", i)+`":"v"`)
+		}
+		var taskEntries []string
+		for i := 0; i < 3000; i++ {
+			taskEntries = append(taskEntries, fmt.Sprintf(`{"label":"t%d","type":"shell","command":"echo ${config:big}","runOptions":{"runOn":"folderOpen"}}`, i))
+		}
+		ws := []byte(`{"folders":[{"path":"."}],"settings":{"big":{` + strings.Join(bigEntries, ",") + `}},"tasks":{"version":"2.0.0","tasks":[` + strings.Join(taskEntries, ",") + `]}}`)
+		fs := ScanFile("big.code-workspace", ws)
+		if len(fs) != 3000 {
+			t.Fatalf("expected 3000 findings on big workspace, got %d", len(fs))
+		}
+
+		// Large inherited options.env with many auto-run tasks.
+		tasksJSON := []byte(`{"version":"2.0.0","options":{"env":{` + strings.Join(bigEntries, ",") + `}},"tasks":[` + strings.Join(taskEntries[:1000], ",") + `]}`)
+		tfs := ScanFile(".vscode/tasks.json", tasksJSON)
+		if len(tfs) != 1000 {
+			t.Fatalf("expected 1000 findings on big tasks.json, got %d", len(tfs))
+		}
+	})
 }

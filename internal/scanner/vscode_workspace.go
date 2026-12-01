@@ -22,10 +22,105 @@ type vsCodeWorkspaceFolders struct {
 	namedFolders      map[string][]vsCodeNamedFolder
 	hasNoFolders      bool
 	hasUnresolved     bool
+	hasAmbiguousPath  bool
 	singleLocalFolder bool
 	singleFolderPath  string
 	foldersDigest     string
 	parseErr          error
+}
+
+// hasAmbiguousWindowsFolderSegment reports true when a workspace folder path
+// contains a segment that can alias another directory on Windows (8.3 short names
+// such as LONGTO~1, or trailing dots/spaces stripped by Win32 path normalization).
+func hasAmbiguousWindowsFolderSegment(rawPath string) bool {
+	slashed := strings.ReplaceAll(rawPath, `\`, "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return true
+		}
+		for i := 0; i+1 < len(seg); i++ {
+			if seg[i] == '~' && seg[i+1] >= '0' && seg[i+1] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mergeVSCodeWorkspaceTasksDocs deep-merges a workspace's `settings.tasks` base
+// with top-level `tasks` matching VS Code's workspace configuration merge
+// (`settingsModel.merge(launchModel, tasksModel)`), while concatenating any
+// `tasks` arrays present in both so no folderOpen task in either section is dropped.
+func mergeVSCodeWorkspaceTasksDocs(base, override map[string]any) map[string]any {
+	if base == nil && override == nil {
+		return nil
+	}
+	if base == nil {
+		return override
+	}
+	if override == nil {
+		return base
+	}
+	return mergeVSCodeTaskMap(base, override, 0)
+}
+
+func mergeVSCodeTaskMap(base, override map[string]any, depth int) map[string]any {
+	if depth > maxJSONCDepth {
+		return override
+	}
+	out := make(map[string]any, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, ov := range override {
+		bv, exists := out[k]
+		if !exists || bv == nil {
+			out[k] = ov
+			continue
+		}
+		if k == "tasks" {
+			bArr, bOK := bv.([]any)
+			oArr, oOK := ov.([]any)
+			if bOK && oOK {
+				combined := make([]any, 0, len(bArr)+len(oArr))
+				combined = append(combined, bArr...)
+				combined = append(combined, oArr...)
+				out[k] = combined
+				continue
+			}
+		}
+		bMap, bOK := bv.(map[string]any)
+		oMap, oOK := ov.(map[string]any)
+		if bOK && oOK {
+			out[k] = mergeVSCodeTaskMap(bMap, oMap, depth+1)
+			continue
+		}
+		out[k] = ov
+	}
+	return out
+}
+
+func extractNormalizedSettingsTasksDoc(settingsTree map[string]any) (map[string]any, error) {
+	if settingsTree == nil {
+		return nil, nil
+	}
+	rawTasks, exists := settingsTree["tasks"]
+	if !exists || rawTasks == nil {
+		return nil, nil
+	}
+	var rawMap map[string]any
+	switch t := rawTasks.(type) {
+	case map[string]any:
+		rawMap = t
+	case []any:
+		rawMap = map[string]any{"tasks": t}
+	default:
+		return nil, nil
+	}
+	return normalizeVSCodeTaskContainer(rawMap)
 }
 
 func isVSCodeWorkspacePath(base string) bool {
@@ -218,6 +313,10 @@ func parseVSCodeWorkspaceFolders(relPath string, root map[string]any) vsCodeWork
 		if strings.Contains(pathStr, `\`) {
 			hasBackslash = true
 		}
+		if hasAmbiguousWindowsFolderSegment(pathStr) {
+			res.hasAmbiguousPath = true
+			res.hasUnresolved = true
+		}
 
 		winPath, winInRepo := resolveVSCodeWorkspaceFolderPath(pathStr, wsFileDir)
 		posixPath, posixInRepo := winPath, winInRepo
@@ -406,13 +505,42 @@ func scanVSCodeWorkspace(relPath string, data []byte) []finding.Finding {
 		})
 	}
 
+	if wsFolders.hasAmbiguousPath {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code workspace folder path uses ambiguous Windows short name or trailing punctuation",
+			Detail:      "workspace folders[] contains a Windows 8.3 short-name (~N) or trailing dot/space segment that can alias another directory; inspect workspace folders manually",
+			File:        relPath,
+			Fingerprint: "vscode-ws-ambiguous-folder=" + wsFolders.foldersDigest,
+		})
+	}
+
 	settingsCache := newVSCodeSettingsCache(settingsTree)
+	var settingsTasksDoc map[string]any
+	if settingsTree != nil {
+		st, err := extractNormalizedSettingsTasksDoc(settingsTree)
+		if err != nil {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Title:    "Conflicting task configuration keys in VS Code workspace settings",
+				Detail:   err.Error(),
+				File:     relPath,
+			})
+		} else {
+			settingsTasksDoc = st
+		}
+	}
+	mergedTasksDoc := mergeVSCodeWorkspaceTasksDocs(settingsTasksDoc, tasksDoc)
+
 	var detected []finding.Finding
-	if tasksDoc != nil {
-		detected = append(detected, folderOpenTaskFindingsWithSettings(relPath, tasksDoc, settingsCache)...)
+	if mergedTasksDoc != nil {
+		detected = append(detected, folderOpenTaskFindingsWithSettings(relPath, mergedTasksDoc, settingsCache)...)
 	}
 	if settingsTree != nil {
-		detected = append(detected, scanVSCodeSettingsTree(relPath, settingsCache)...)
+		detected = append(detected, scanVSCodeSettingsTreeOpts(relPath, settingsCache, true)...)
 	}
 	if mcpMap != nil {
 		detected = append(detected, scanMCPConfigMapWithSettings(relPath, mcpMap, settingsCache)...)

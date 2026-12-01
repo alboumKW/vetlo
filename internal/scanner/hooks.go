@@ -98,7 +98,11 @@ var nodeFileExtensionFallbacks = []string{".js", ".mjs", ".cjs", ".ts", ".mts", 
 var nodeIndexFallbacks = []string{"index.js", "index.cjs", "index.mjs", "index.ts", "index.mts", "index.cts", "index.jsx", "index.tsx", "index.json", "index.node"}
 
 func isNodePreloadFlag(flag string) bool {
-	switch strings.ToLower(flag) {
+	lf := strings.ToLower(flag)
+	if strings.HasPrefix(lf, "--") {
+		lf = "--" + strings.ReplaceAll(lf[2:], "_", "-")
+	}
+	switch lf {
 	case "-r", "--require", "--import", "--loader", "--experimental-loader", "--preload":
 		return true
 	default:
@@ -240,6 +244,7 @@ var hookConfigDirNames = []string{
 	".devcontainer",
 	".cargo",
 	".gemini",
+	".yarn",
 }
 
 var hookConfigDirNameSet = map[string]bool{
@@ -249,6 +254,7 @@ var hookConfigDirNameSet = map[string]bool{
 	".devcontainer": true,
 	".cargo":        true,
 	".gemini":       true,
+	".yarn":         true,
 }
 
 // HookConfigDirNames returns the list of top-level hook configuration directory names
@@ -284,6 +290,9 @@ func IsHookManifest(relPath string) bool {
 		isGeminiEnvPath(lower) ||
 		isDevcontainerPath(lower, base) ||
 		isNPMRCPath(base) ||
+		isYarnRCYMLPath(base) ||
+		isYarnRCV1Path(base) ||
+		isYarnEnvFilePath(base) ||
 		isPNPMWorkspacePath(base) ||
 		isCargoConfigPath(lower)
 }
@@ -293,6 +302,14 @@ func IsHookManifest(relPath string) bool {
 // manifest cannot be parsed safely so callers can emit a coverage finding (fail-closed).
 func ExtractHookRefs(manifestRelPath string, data []byte) ([]HookRef, error) {
 	return ExtractHookRefsWithOptions(manifestRelPath, data, HookExtractOptions{})
+}
+
+// ExtractYarnDotEnvHookRefs extracts repository-local execution targets from a custom
+// Yarn injected environment file (e.g. `.env.custom` referenced by `injectEnvironmentFiles`
+// in `.yarnrc.yml`), applying the exact same bounded dotenv parser and target extraction
+// as `.env.yarn`.
+func ExtractYarnDotEnvHookRefs(manifestRelPath string, data []byte) ([]HookRef, error) {
+	return ExtractHookRefsWithOptions(manifestRelPath, data, HookExtractOptions{TreatAsYarnDotEnv: true})
 }
 
 // ExtractHookRefsWithOptions parses manifestRelPath using optional snapshot-resolved context
@@ -545,6 +562,47 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 	}
 
 	switch {
+	case opts.TreatAsYarnDotEnv || isYarnRCYMLPath(base) || isYarnRCV1Path(base) || isYarnEnvFilePath(base):
+		baseDir := path.Dir(norm)
+		sink := &vsCodeHookSink{
+			norm:            norm,
+			opts:            opts,
+			addCmd:          addCmd,
+			addArgs:         addArgs,
+			extractRiskyEnv: extractRiskyEnvTargets,
+			addDirectTarget: func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
+			},
+			addNodeModuleTarget: func(ruleID, trigger, hookName, targetPath string, dirOnly, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{
+					path:            targetPath,
+					nodeModule:      true,
+					nodeDirOnly:     dirOnly,
+					nodeDirManifest: targetPath == ".",
+				}}, nil, caseInsensitive)
+			},
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
+				}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
+		}
+		var yarnErr error
+		switch {
+		case opts.TreatAsYarnDotEnv:
+			yarnErr = extractYarnEnvFileHookRefs(sink, data, baseDir)
+		case isYarnRCYMLPath(base):
+			yarnErr = extractYarnRCYMLHookRefs(sink, data, baseDir)
+		case isYarnRCV1Path(base):
+			yarnErr = extractYarnRCV1HookRefs(sink, data, baseDir)
+		default:
+			yarnErr = extractYarnEnvFileHookRefs(sink, data, baseDir)
+		}
+		if yarnErr != nil {
+			return nil, yarnErr
+		}
+
 	case base == "package.json":
 		trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 		var root map[string]any

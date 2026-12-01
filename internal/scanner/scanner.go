@@ -1,8 +1,11 @@
 package scanner
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -41,6 +44,7 @@ var securitySensitiveDirNames = map[string]bool{
 	".husky":        true,
 	".devcontainer": true,
 	".cargo":        true,
+	".yarn":         true,
 	".clinerules":   true,
 	".windsurf":     true,
 	".roo":          true,
@@ -127,6 +131,8 @@ var unicodeExactNames = map[string]bool{
 	"brewfile":      true,
 	"procfile":      true,
 	"jenkinsfile":   true,
+	".yarnrc":       true,
+	".env.yarn":     true,
 }
 
 // IsUnicodeTextPath reports whether a path is scanned by VLT005.
@@ -202,6 +208,8 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	res.Findings = append(res.Findings, gitHookFindings...)
 
 	var jobs []scanJob
+	filesByLower := map[string][]string{}
+	symlinksByLower := map[string][]string{}
 	var walk func(cur *safefs.Dir, prefix string) error
 	walk = func(cur *safefs.Dir, prefix string) error {
 		entries, err := cur.ReadEntries()
@@ -222,6 +230,8 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			// Never follow symlinks or Windows junctions: avoids reading outside the repo,
 			// FIFOs, /dev/zero, and redirected config directories.
 			if ent.Kind == safefs.EntrySymlink {
+				low := strings.ToLower(norm)
+				symlinksByLower[low] = append(symlinksByLower[low], norm)
 				if lockfile.IsUnsupportedLockfile(norm) {
 					res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, norm)
 				}
@@ -253,6 +263,8 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				}
 				sub, isSym, subErr := cur.OpenSubdirNoFollow(name)
 				if isSym {
+					low := strings.ToLower(norm)
+					symlinksByLower[low] = append(symlinksByLower[low], norm)
 					if lockfile.IsUnsupportedLockfile(norm) {
 						res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, norm)
 					}
@@ -283,6 +295,12 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				}
 				continue
 			}
+
+			// Record every non-directory, non-symlink entry in the lowercase index BEFORE
+			// shouldReadFile filtering so custom Yarn injected env files (e.g. `.env.local`)
+			// resolve case-insensitively on ext4/APFS/NTFS and case collisions fail closed.
+			lowNorm := strings.ToLower(norm)
+			filesByLower[lowNorm] = append(filesByLower[lowNorm], norm)
 
 			if lockfile.IsUnsupportedLockfile(norm) {
 				res.UnsupportedLockfiles = append(res.UnsupportedLockfiles, norm)
@@ -383,6 +401,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	jobCh := make(chan scanJob, workers*2)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var yarnEnvQueue []yarnEnvTargetSpec
 
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -391,6 +410,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			var localFindings []finding.Finding
 			var localPackages []lockfile.Package
 			var localLocks []string
+			var localYarnEnvTargets []yarnEnvTargetSpec
 
 			for job := range jobCh {
 				data, err := readRegularFileFromRoot(safeDir, filepath.FromSlash(job.relPath), job.maxBytes)
@@ -434,12 +454,19 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				if fs := ScanFile(job.relPath, data); len(fs) > 0 {
 					localFindings = append(localFindings, fs...)
 				}
+				base := strings.ToLower(path.Base(job.relPath))
+				if isYarnRCYMLPath(base) {
+					localYarnEnvTargets = append(localYarnEnvTargets, extractCustomYarnEnvTargetsFromYML(job.relPath, data)...)
+				} else if isYarnEnvFilePath(base) {
+					localYarnEnvTargets = append(localYarnEnvTargets, extractCustomYarnEnvTargetsFromDotEnv(job.relPath, data)...)
+				}
 			}
 
 			mu.Lock()
 			res.Findings = append(res.Findings, localFindings...)
 			res.Packages = append(res.Packages, localPackages...)
 			res.Lockfiles = append(res.Lockfiles, localLocks...)
+			yarnEnvQueue = append(yarnEnvQueue, localYarnEnvTargets...)
 			mu.Unlock()
 		}()
 	}
@@ -449,6 +476,164 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	}
 	close(jobCh)
 	wg.Wait()
+
+	// Scan committed custom Yarn injected environment files (e.g. `.env.local` referenced by
+	// `injectEnvironmentFiles` or `YARN_INJECT_ENVIRONMENT_FILES`) through safeDir, resolving
+	// case-insensitively (for NTFS/APFS portability) and failing closed on case collisions.
+	if len(yarnEnvQueue) > 0 {
+		sort.Slice(yarnEnvQueue, func(i, j int) bool {
+			if yarnEnvQueue[i].sourceFile != yarnEnvQueue[j].sourceFile {
+				return yarnEnvQueue[i].sourceFile < yarnEnvQueue[j].sourceFile
+			}
+			return yarnEnvQueue[i].targetPath < yarnEnvQueue[j].targetPath
+		})
+		const maxDynamicYarnEnvScan = 64
+		visited := map[string]bool{}
+		reportedCollision := map[string]bool{}
+		reportedSymTarget := map[string]bool{}
+		scannedCount := 0
+		overflow := false
+		for qi := 0; qi < len(yarnEnvQueue); qi++ {
+			spec := yarnEnvQueue[qi]
+			if HasAmbiguousYarnEnvPath(spec.targetPath) {
+				aliasKey := "win-alias:" + strings.ToLower(spec.targetPath)
+				if !reportedSymTarget[aliasKey] {
+					reportedSymTarget[aliasKey] = true
+					res.Findings = append(res.Findings, finding.Finding{
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Yarn injected environment file uses ambiguous path alias",
+						Detail:        fmt.Sprintf("referenced by %s: %q uses a Windows path alias or non-ASCII filename", spec.sourceFile, formatYarnSafeLabel(spec.targetPath, 100)),
+						File:          spec.sourceFile,
+						CoverageCheck: "static",
+					})
+				}
+				continue
+			}
+			lowTarget := strings.ToLower(spec.targetPath)
+			symMatched := false
+			if syms := symlinksByLower[lowTarget]; len(syms) > 0 {
+				symMatched = true
+				if !reportedSymTarget[lowTarget] {
+					reportedSymTarget[lowTarget] = true
+					sortedSyms := append([]string(nil), syms...)
+					sort.Strings(sortedSyms)
+					res.Findings = append(res.Findings, finding.Finding{
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Symlinked Yarn injected environment file skipped",
+						Detail:        fmt.Sprintf("referenced by %s; vetlo does not follow symlinks", spec.sourceFile),
+						File:          sortedSyms[0],
+						CoverageCheck: "static",
+					})
+				}
+			} else {
+				for slash := strings.IndexByte(lowTarget, '/'); slash >= 0; {
+					anc := lowTarget[:slash]
+					if syms := symlinksByLower[anc]; len(syms) > 0 {
+						symMatched = true
+						if !reportedSymTarget[lowTarget] {
+							reportedSymTarget[lowTarget] = true
+							res.Findings = append(res.Findings, finding.Finding{
+								RuleID:        "VLT014",
+								Severity:      finding.SeverityHigh,
+								Title:         "Symlinked Yarn injected environment file skipped",
+								Detail:        fmt.Sprintf("referenced by %s via symlinked directory; vetlo does not follow symlinks", spec.sourceFile),
+								File:          spec.targetPath,
+								CoverageCheck: "static",
+							})
+						}
+						break
+					}
+					next := strings.IndexByte(lowTarget[slash+1:], '/')
+					if next < 0 {
+						break
+					}
+					slash += 1 + next
+				}
+			}
+
+			matches := append([]string(nil), filesByLower[lowTarget]...)
+			sort.Strings(matches)
+			if len(matches) > 1 && !reportedCollision[lowTarget] {
+				reportedCollision[lowTarget] = true
+				res.Findings = append(res.Findings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Title:         "Case-colliding Yarn injected environment files detected",
+					Detail:        fmt.Sprintf("referenced by %s: multiple paths match %q case-insensitively (%s)", spec.sourceFile, spec.targetPath, strings.Join(matches, ", ")),
+					File:          spec.sourceFile,
+					CoverageCheck: "static",
+				})
+			}
+			if len(matches) == 0 {
+				if symMatched {
+					continue
+				}
+				matches = []string{spec.targetPath}
+			}
+
+			for _, actualPath := range matches {
+				if visited[actualPath] || isYarnEnvFilePath(strings.ToLower(path.Base(actualPath))) {
+					continue
+				}
+				visited[actualPath] = true
+				relFS := filepath.FromSlash(actualPath)
+				if safeDir.IsSymlink(relFS) {
+					res.Findings = append(res.Findings, finding.Finding{
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Symlinked Yarn injected environment file skipped",
+						Detail:        fmt.Sprintf("referenced by %s; vetlo does not follow symlinks", spec.sourceFile),
+						File:          actualPath,
+						CoverageCheck: "static",
+					})
+					continue
+				}
+				data, err := readRegularFileFromRoot(safeDir, relFS, maxScanFileBytes)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					res.Findings = append(res.Findings, finding.Finding{
+						RuleID:        "VLT014",
+						Severity:      finding.SeverityHigh,
+						Title:         "Yarn injected environment file could not be read safely",
+						Detail:        fmt.Sprintf("referenced by %s: %v", spec.sourceFile, err),
+						File:          actualPath,
+						CoverageCheck: "static",
+					})
+					continue
+				}
+				if scannedCount >= maxDynamicYarnEnvScan {
+					if !overflow {
+						overflow = true
+						res.Findings = append(res.Findings, finding.Finding{
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityHigh,
+							Title:         "Yarn injected environment file scan exceeded safety limit",
+							Detail:        fmt.Sprintf("more than %d custom Yarn injected env files referenced; inspect remaining env files manually", maxDynamicYarnEnvScan),
+							File:          spec.sourceFile,
+							CoverageCheck: "static",
+						})
+					}
+					continue
+				}
+				scannedCount++
+				envFindings := scanYarnEnvFile(actualPath, data)
+				if !shouldReadFile(actualPath) {
+					envFindings = append(envFindings, scanHiddenUnicode(actualPath, data)...)
+				}
+				for i := range envFindings {
+					if envFindings[i].RuleID == "VLT014" && envFindings[i].CoverageCheck == "" {
+						envFindings[i].CoverageCheck = "static"
+					}
+				}
+				res.Findings = append(res.Findings, envFindings...)
+				yarnEnvQueue = append(yarnEnvQueue, extractCustomYarnEnvTargetsFromDotEnv(actualPath, data)...)
+			}
+		}
+	}
 
 	sort.Strings(res.Lockfiles)
 	res.Packages = lockfile.DeduplicateByFile(res.Packages)
@@ -507,6 +692,18 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	}
 	if isNPMRCPath(base) {
 		out = append(out, scanNPMRC(norm, data)...)
+	}
+	if isYarnRCYMLPath(base) {
+		out = append(out, scanYarnRCYML(norm, data)...)
+	}
+	if isYarnRCV1Path(base) {
+		out = append(out, scanYarnRCV1(norm, data)...)
+	}
+	if isYarnEnvFilePath(base) {
+		out = append(out, scanYarnEnvFile(norm, data)...)
+	}
+	if isYarnPnPFilePath(base) {
+		out = append(out, scanYarnPnPFile(norm, data)...)
 	}
 	if base == ".gitmodules" {
 		out = append(out, scanGitmodules(norm, data)...)
@@ -590,7 +787,9 @@ func IsSecurityRelevant(norm string) bool {
 	base := strings.ToLower(filepath.Base(lower))
 	if base == "package.json" || base == "package.yaml" || base == "package.json5" || base == "binding.gyp" ||
 		base == "build.rs" || base == ".vetlo.json" || base == ".gitmodules" ||
-		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) || isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
+		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) ||
+		isYarnRCYMLPath(base) || isYarnRCV1Path(base) || isYarnEnvFilePath(base) || isYarnPnPFilePath(base) ||
+		isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
 		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) || isGeminiEnvPath(lower) ||
 		isGitHubWorkflowPath(lower) ||
 		lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||

@@ -592,7 +592,7 @@ func (c Config) Filter(findings []finding.Finding) ([]finding.Finding, int) {
 		if policySrc == "" {
 			policySrc = f.Source
 		}
-		if strings.EqualFold(f.RuleID, "VLT004") && f.Severity != finding.SeverityCritical && policySrc != "" && c.IsRegistryAllowed(policySrc) {
+		if strings.EqualFold(f.RuleID, "VLT004") && f.Severity != finding.SeverityCritical && !f.NoRegistryAllow && policySrc != "" && c.IsRegistryAllowed(policySrc) {
 			suppressed++
 			continue
 		}

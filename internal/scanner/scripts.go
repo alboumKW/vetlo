@@ -490,7 +490,17 @@ func extractNodePreloadTargets(nodeOptsVal string, windowsSep bool) ([]string, b
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		lf := strings.ToLower(tok)
-		if lf == "-r" || lf == "--require" || lf == "--import" || lf == "--loader" || lf == "--experimental-loader" {
+		// Node.js accepts underscores interchangeably with dashes in `--` options
+		// (e.g. `--experimental_loader` == `--experimental-loader`).
+		normFlag := lf
+		if strings.HasPrefix(normFlag, "--") {
+			if eq := strings.IndexByte(normFlag, '='); eq >= 0 {
+				normFlag = "--" + strings.ReplaceAll(normFlag[2:eq], "_", "-") + normFlag[eq:]
+			} else {
+				normFlag = "--" + strings.ReplaceAll(normFlag[2:], "_", "-")
+			}
+		}
+		if normFlag == "-r" || normFlag == "--require" || normFlag == "--import" || normFlag == "--loader" || normFlag == "--experimental-loader" {
 			if i+1 >= len(tokens) {
 				unresolvable = true
 				break
@@ -500,7 +510,7 @@ func extractNodePreloadTargets(nodeOptsVal string, windowsSep bool) ([]string, b
 			continue
 		}
 		for _, pfx := range []string{"--require=", "--import=", "--loader=", "--experimental-loader=", "-r="} {
-			if strings.HasPrefix(lf, pfx) {
+			if strings.HasPrefix(normFlag, pfx) {
 				addTarget(tok[len(pfx):])
 				goto nextTok
 			}

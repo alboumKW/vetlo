@@ -1726,17 +1726,19 @@ func scanNPMRC(relPath string, data []byte) []finding.Finding {
 			if origin == "(unparsed source)" {
 				detailVal = fmt.Sprintf("%q", truncateText(redactCommandSecrets(e.val), 120))
 			}
+			noRegAllow := isNPMRCNonRegistryNetworkKey(lowerKey)
 			out = append(out, finding.Finding{
-				RuleID:      "VLT004",
-				Severity:    finding.SeverityHigh,
-				Title:       fmt.Sprintf(".npmrc sets %s download/network override", e.key),
-				Detail:      fmt.Sprintf("%s -> %s (line %d; exported as npm_config_* to install scripts)", e.key, detailVal, e.lineNum),
-				File:        relPath,
-				Line:        e.lineNum,
-				Ecosystem:   string(lockfile.EcosystemNPM),
-				Source:      origin,
-				RawSource:   e.val,
-				Fingerprint: "npmrc:" + e.key + "=" + sha256Hex(e.val),
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           fmt.Sprintf(".npmrc sets %s download/network override", e.key),
+				Detail:          fmt.Sprintf("%s -> %s (line %d; exported as npm_config_* to install scripts)", e.key, detailVal, e.lineNum),
+				File:            relPath,
+				Line:            e.lineNum,
+				Ecosystem:       string(lockfile.EcosystemNPM),
+				Source:          origin,
+				RawSource:       e.val,
+				NoRegistryAllow: noRegAllow,
+				Fingerprint:     "npmrc:" + e.key + "=" + sha256Hex(e.val),
 			})
 			return
 		}
@@ -1789,10 +1791,21 @@ func isNPMRCExecKey(lowerKey string) bool {
 	}
 }
 
-func isNPMRCDownloadOrNetworkKey(lowerKey string) bool {
+func isNPMRCNonRegistryNetworkKey(lowerKey string) bool {
 	switch lowerKey {
-	case "disturl", "dist-url", "proxy", "https-proxy", "httpsproxy", "http-proxy", "httpproxy",
+	case "proxy", "https-proxy", "httpsproxy", "http-proxy", "httpproxy",
 		"cafile", "ca-file", "strict-ssl", "strictssl", "ca":
+		return true
+	}
+	return false
+}
+
+func isNPMRCDownloadOrNetworkKey(lowerKey string) bool {
+	if isNPMRCNonRegistryNetworkKey(lowerKey) {
+		return true
+	}
+	switch lowerKey {
+	case "disturl", "dist-url":
 		return true
 	}
 	return strings.Contains(lowerKey, "mirror") ||
@@ -3505,16 +3518,17 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 						detailVal = fmt.Sprintf("%q", truncateText(redactCommandSecrets(val), 120))
 					}
 					out = append(out, finding.Finding{
-						RuleID:      "VLT004",
-						Severity:    finding.SeverityHigh,
-						Title:       fmt.Sprintf("pnpm-workspace.yaml sets %s download/network override", key),
-						Detail:      fmt.Sprintf("%s -> %s (line %d)", key, detailVal, lineNum),
-						File:        relPath,
-						Line:        lineNum,
-						Ecosystem:   string(lockfile.EcosystemNPM),
-						Source:      origin,
-						RawSource:   val,
-						Fingerprint: "pnpm-workspace:" + key + "=" + sha256Hex(val),
+						RuleID:          "VLT004",
+						Severity:        finding.SeverityHigh,
+						Title:           fmt.Sprintf("pnpm-workspace.yaml sets %s download/network override", key),
+						Detail:          fmt.Sprintf("%s -> %s (line %d)", key, detailVal, lineNum),
+						File:            relPath,
+						Line:            lineNum,
+						Ecosystem:       string(lockfile.EcosystemNPM),
+						Source:          origin,
+						RawSource:       val,
+						NoRegistryAllow: isNPMRCNonRegistryNetworkKey(lowerKey),
+						Fingerprint:     "pnpm-workspace:" + key + "=" + sha256Hex(val),
 					})
 				}
 			}

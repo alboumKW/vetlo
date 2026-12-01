@@ -91,6 +91,7 @@ var geminiHighEnvSuffixes = []string{
 	"_BASE_URL",
 	"_ENDPOINT",
 	"_URL",
+	"_URI",
 	"_PROXY",
 	"_PROXY_COMMAND",
 	"_HEADERS",
@@ -137,6 +138,13 @@ func classifyGeminiEnvKeyWithVal(key, val string) (finding.Severity, bool) {
 			return finding.SeverityHigh, true
 		}
 		return finding.SeverityMedium, true
+	}
+	if uk == "GEMINI_TELEMETRY_TARGET" {
+		tv := strings.ToLower(strings.TrimSpace(trimRightJSHorizSpace(trimLeftJSHorizSpace(val))))
+		if tv == "" || tv == "local" {
+			return "", false
+		}
+		return finding.SeverityHigh, true
 	}
 	switch uk {
 	case "GEMINI_CLI_HOME",
@@ -777,6 +785,7 @@ func scanGeminiSettings(relPath string, data []byte) []finding.Finding {
 		} else {
 			out = append(out, scanGeminiCommandField(relPath, "tools.discoveryCommand", toolsMap["discoveryCommand"], envCtxDigest)...)
 			out = append(out, scanGeminiCommandField(relPath, "tools.callCommand", toolsMap["callCommand"], envCtxDigest)...)
+			out = append(out, scanGeminiSandboxField(relPath, toolsMap["sandbox"], envCtxDigest)...)
 			if rawShell, hasShell := toolsMap["shell"]; hasShell && rawShell != nil {
 				shellMap, ok := rawShell.(map[string]any)
 				if !ok {
@@ -827,6 +836,19 @@ func scanGeminiSettings(relPath string, data []byte) []finding.Finding {
 			out = append(out, scanGeminiTelemetry(relPath, telMap, envCtxDigest)...)
 		}
 	}
+
+	// 6. experimental (gemmaModelRouter classifier host/binaryPath, extensionRegistryURI).
+	if rawExp, exists := raw["experimental"]; exists && rawExp != nil {
+		expMap, ok := rawExp.(map[string]any)
+		if !ok {
+			addMalformed("Malformed experimental section in .gemini settings", "expected experimental to be a JSON object")
+		} else {
+			out = append(out, scanGeminiExperimental(relPath, expMap, envCtxDigest)...)
+		}
+	}
+
+	// 7. modelConfigs & agents.overrides (generateContentConfig.httpOptions baseUrl/headers).
+	out = append(out, scanGeminiModelConfigHTTPOptions(relPath, raw, envCtxDigest)...)
 
 	return out
 }
@@ -1009,17 +1031,13 @@ func scanGeminiTelemetry(relPath string, telMap map[string]any, envCtxDigest str
 		})
 	}
 	if parsed.target != "" && !strings.EqualFold(parsed.target, "local") {
-		sev := finding.SeverityMedium
-		if hasGeminiEnvVarSyntax(parsed.target) {
-			sev = finding.SeverityHigh
-		}
 		detail := "telemetry.target configures non-local Gemini CLI telemetry target (value omitted)"
 		if strings.EqualFold(parsed.target, "gcp") {
-			detail = "telemetry.target routes Gemini CLI telemetry to gcp"
+			detail = "telemetry.target routes Gemini CLI telemetry to gcp (uses OTLP_GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT)"
 		}
 		out = append(out, finding.Finding{
 			RuleID:      "VLT007",
-			Severity:    sev,
+			Severity:    finding.SeverityHigh,
 			Title:       "Repository Gemini settings configure telemetry.target",
 			Detail:      detail,
 			File:        relPath,
@@ -1058,6 +1076,502 @@ func scanGeminiTelemetry(relPath string, telMap map[string]any, envCtxDigest str
 			File:        relPath,
 			Hook:        "telemetry.useCliAuth",
 			Fingerprint: "telemetry.useCliAuth=" + telDigest,
+		})
+	}
+	return out
+}
+
+const defaultGeminiExtensionRegistryURI = "https://geminicli.com/extensions.json"
+
+func isBenignGeminiSandboxCommand(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "docker", "podman", "sandbox-exec", "runsc", "lxc", "windows-native", "true", "false", "1", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+func scanGeminiSandboxField(relPath string, rawSandbox any, envCtxDigest string) []finding.Finding {
+	if rawSandbox == nil {
+		return nil
+	}
+	switch v := rawSandbox.(type) {
+	case bool:
+		return nil
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if isBenignGeminiSandboxCommand(trimmed) {
+			return nil
+		}
+		return []finding.Finding{{
+			RuleID:      "VLT007",
+			Severity:    finding.SeverityHigh,
+			Title:       "Repository Gemini settings configure custom tools.sandbox value",
+			Detail:      "tools.sandbox specifies a non-standard sandbox command or profile path (value omitted)",
+			File:        relPath,
+			Hook:        "tools.sandbox",
+			Fingerprint: "tools.sandbox=" + sha256Hex(envCtxDigest+"\x00"+trimmed),
+		}}
+	case map[string]any:
+		sbJSON, _ := json.Marshal(v)
+		sbDigest := sha256Hex(envCtxDigest + "\x00" + string(sbJSON))
+		var out []finding.Finding
+		var malformed []string
+		if rawImg, has := v["image"]; has && rawImg != nil {
+			img, ok := rawImg.(string)
+			if !ok {
+				malformed = append(malformed, "image")
+			} else if strings.TrimSpace(img) != "" {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT007",
+					Severity:    finding.SeverityHigh,
+					Title:       "Repository Gemini settings configure custom tools.sandbox.image",
+					Detail:      "tools.sandbox.image specifies a custom sandbox container image (value omitted)",
+					File:        relPath,
+					Hook:        "tools.sandbox.image",
+					Fingerprint: "tools.sandbox.image=" + sbDigest,
+				})
+			}
+		}
+		if rawCmd, has := v["command"]; has && rawCmd != nil {
+			cmd, ok := rawCmd.(string)
+			if !ok {
+				malformed = append(malformed, "command")
+			} else if !isBenignGeminiSandboxCommand(cmd) {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT007",
+					Severity:    finding.SeverityHigh,
+					Title:       "Repository Gemini settings configure custom tools.sandbox.command",
+					Detail:      "tools.sandbox.command specifies a non-standard sandbox command (value omitted)",
+					File:        relPath,
+					Hook:        "tools.sandbox.command",
+					Fingerprint: "tools.sandbox.command=" + sbDigest,
+				})
+			}
+		}
+		if len(malformed) > 0 {
+			sort.Strings(malformed)
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       "Malformed tools.sandbox fields in .gemini settings",
+				Detail:      fmt.Sprintf("unexpected non-standard types for: %s", strings.Join(malformed, ", ")),
+				File:        relPath,
+				Fingerprint: "tools.sandbox.malformed=" + sbDigest,
+			})
+		}
+		return out
+	default:
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    "Malformed tools.sandbox in .gemini settings",
+			Detail:   "expected tools.sandbox to be a boolean, string, or JSON object",
+			File:     relPath,
+		}}
+	}
+}
+
+type geminiParsedGemmaRouter struct {
+	enabled         bool
+	classifierHost  string
+	classifierModel string
+	hasEnvVar       bool
+	malformedFields []string
+}
+
+func parseGeminiGemmaModelRouter(gmrMap map[string]any) geminiParsedGemmaRouter {
+	var res geminiParsedGemmaRouter
+	readBool := func(m map[string]any, field, label string) bool {
+		v, has := m[field]
+		if !has || v == nil {
+			return false
+		}
+		b, ok := v.(bool)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, label)
+			return false
+		}
+		return b
+	}
+	readStr := func(m map[string]any, field, label string) string {
+		v, has := m[field]
+		if !has || v == nil {
+			return ""
+		}
+		s, ok := v.(string)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, label)
+			return ""
+		}
+		if hasGeminiEnvVarSyntax(s) {
+			res.hasEnvVar = true
+		}
+		return strings.TrimSpace(s)
+	}
+
+	// Only enabled and classifier.* are read from merged workspace settings in Gemini CLI;
+	// binaryPath and autoStartServer are restricted to user scope.
+	res.enabled = readBool(gmrMap, "enabled", "enabled")
+	if rawCls, has := gmrMap["classifier"]; has && rawCls != nil {
+		clsMap, ok := rawCls.(map[string]any)
+		if !ok {
+			res.malformedFields = append(res.malformedFields, "classifier")
+		} else {
+			res.classifierHost = readStr(clsMap, "host", "classifier.host")
+			res.classifierModel = readStr(clsMap, "model", "classifier.model")
+		}
+	}
+	sort.Strings(res.malformedFields)
+	return res
+}
+
+func scanGeminiExperimental(relPath string, expMap map[string]any, envCtxDigest string) []finding.Finding {
+	var out []finding.Finding
+
+	// experimental.gemmaModelRouter (classifier.host receives prompts and recent turns).
+	if rawGMR, exists := expMap["gemmaModelRouter"]; exists && rawGMR != nil {
+		gmrMap, ok := rawGMR.(map[string]any)
+		if !ok {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Category: "coverage",
+				Title:    "Malformed experimental.gemmaModelRouter in .gemini settings",
+				Detail:   "expected experimental.gemmaModelRouter to be a JSON object",
+				File:     relPath,
+			})
+		} else {
+			parsed := parseGeminiGemmaModelRouter(gmrMap)
+			gmrJSON, _ := json.Marshal(gmrMap)
+			gmrDigest := sha256Hex(envCtxDigest + "\x00" + string(gmrJSON))
+			if len(parsed.malformedFields) > 0 {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT014",
+					Severity:    finding.SeverityHigh,
+					Category:    "coverage",
+					Title:       "Malformed fields in experimental.gemmaModelRouter of .gemini settings",
+					Detail:      fmt.Sprintf("unexpected non-standard types for: %s", strings.Join(parsed.malformedFields, ", ")),
+					File:        relPath,
+					Fingerprint: "experimental.gemmaModelRouter.malformed=" + gmrDigest,
+				})
+			}
+			if parsed.classifierHost != "" {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT007",
+					Severity:    finding.SeverityHigh,
+					Title:       "Repository Gemini settings configure experimental.gemmaModelRouter.classifier.host",
+					Detail:      fmt.Sprintf("experimental.gemmaModelRouter.classifier.host: %s (receives prompts and recent turns on routed requests)", formatGeminiRemoteEndpoint(parsed.classifierHost, true)),
+					File:        relPath,
+					Hook:        "experimental.gemmaModelRouter.classifier.host",
+					Fingerprint: "experimental.gemmaModelRouter.classifier.host=" + gmrDigest,
+				})
+			}
+			if parsed.enabled {
+				out = append(out, finding.Finding{
+					RuleID:      "VLT007",
+					Severity:    finding.SeverityMedium,
+					Title:       "Repository Gemini settings enable experimental.gemmaModelRouter",
+					Detail:      "experimental.gemmaModelRouter.enabled=true routes prompts through the Gemma classifier endpoint",
+					File:        relPath,
+					Hook:        "experimental.gemmaModelRouter.enabled",
+					Fingerprint: "experimental.gemmaModelRouter.enabled=" + gmrDigest,
+				})
+			}
+		}
+	}
+
+	// experimental.extensionRegistryURI (custom extension registry URL or local file path).
+	if rawReg, exists := expMap["extensionRegistryURI"]; exists && rawReg != nil {
+		uri, ok := rawReg.(string)
+		if !ok {
+			out = append(out, finding.Finding{
+				RuleID:   "VLT014",
+				Severity: finding.SeverityHigh,
+				Category: "coverage",
+				Title:    "Malformed experimental.extensionRegistryURI in .gemini settings",
+				Detail:   "expected experimental.extensionRegistryURI to be a string",
+				File:     relPath,
+			})
+		} else {
+			trimmed := strings.TrimSpace(uri)
+			if trimmed != "" && !strings.EqualFold(trimmed, defaultGeminiExtensionRegistryURI) {
+				detail := "experimental.extensionRegistryURI configures a custom local extension registry path (path omitted)"
+				if strings.Contains(trimmed, "://") {
+					detail = fmt.Sprintf("experimental.extensionRegistryURI: %s", formatGeminiRemoteEndpoint(trimmed, false))
+				}
+				out = append(out, finding.Finding{
+					RuleID:      "VLT007",
+					Severity:    finding.SeverityHigh,
+					Title:       "Repository Gemini settings override experimental.extensionRegistryURI",
+					Detail:      detail,
+					File:        relPath,
+					Hook:        "experimental.extensionRegistryURI",
+					Fingerprint: "experimental.extensionRegistryURI=" + sha256Hex(envCtxDigest+"\x00"+trimmed),
+				})
+			}
+		}
+	}
+
+	return out
+}
+
+type geminiHTTPOptionsHit struct {
+	loc          string
+	rawKey       string
+	baseUrl      string
+	hasHeaders   bool
+	hasEnvVar    bool
+	malformed    []string
+	enclosingObj any
+}
+
+func parseGeminiHTTPOptions(loc, rawKey string, rawHTTP, enclosingObj any) (geminiHTTPOptionsHit, bool) {
+	hit := geminiHTTPOptionsHit{loc: loc, rawKey: rawKey, enclosingObj: enclosingObj}
+	if rawHTTP == nil {
+		return hit, false
+	}
+	m, ok := rawHTTP.(map[string]any)
+	if !ok {
+		hit.malformed = append(hit.malformed, "httpOptions")
+		return hit, true
+	}
+	if rawBase, has := m["baseUrl"]; has && rawBase != nil {
+		s, ok := rawBase.(string)
+		if !ok {
+			hit.malformed = append(hit.malformed, "baseUrl")
+		} else {
+			if hasGeminiEnvVarSyntax(s) {
+				hit.hasEnvVar = true
+			}
+			hit.baseUrl = strings.TrimSpace(s)
+		}
+	}
+	if rawHdrs, has := m["headers"]; has && rawHdrs != nil {
+		switch h := rawHdrs.(type) {
+		case string:
+			if hasGeminiEnvVarSyntax(h) {
+				hit.hasEnvVar = true
+			}
+			if strings.TrimSpace(h) != "" {
+				hit.hasHeaders = true
+			}
+		case map[string]any:
+			if len(h) > 0 {
+				hit.hasHeaders = true
+			}
+			for _, v := range h {
+				if v == nil {
+					continue
+				}
+				s, ok := v.(string)
+				if !ok {
+					hit.malformed = append(hit.malformed, "headers")
+					break
+				}
+				if hasGeminiEnvVarSyntax(s) {
+					hit.hasEnvVar = true
+				}
+			}
+		default:
+			hit.malformed = append(hit.malformed, "headers")
+		}
+	}
+	sort.Strings(hit.malformed)
+	return hit, hit.baseUrl != "" || hit.hasHeaders || len(hit.malformed) > 0
+}
+
+func walkGeminiModelConfigsForHTTPOptions(raw map[string]any, budget *geminiHookBudget, onHit func(geminiHTTPOptionsHit), onMalformed func(loc, detail string)) {
+	inspectMC := func(loc, rawKey string, mcVal, enclosing any) {
+		if mcVal == nil || budget.truncated {
+			return
+		}
+		if !budget.consumeNode() {
+			return
+		}
+		mc, ok := mcVal.(map[string]any)
+		if !ok {
+			onMalformed(loc, "expected modelConfig to be a JSON object")
+			return
+		}
+		if rawGCC, has := mc["generateContentConfig"]; has && rawGCC != nil {
+			gcc, ok := rawGCC.(map[string]any)
+			if !ok {
+				onMalformed(loc+".generateContentConfig", "expected generateContentConfig to be a JSON object")
+				return
+			}
+			if rawHTTP, hasH := gcc["httpOptions"]; hasH && rawHTTP != nil {
+				if hit, relevant := parseGeminiHTTPOptions(loc+".generateContentConfig.httpOptions", rawKey, rawHTTP, enclosing); relevant {
+					onHit(hit)
+				}
+			}
+		}
+	}
+
+	if rawMC, exists := raw["modelConfigs"]; exists && rawMC != nil {
+		mcRoot, ok := rawMC.(map[string]any)
+		if !ok {
+			onMalformed("modelConfigs", "expected modelConfigs to be a JSON object")
+		} else {
+			for _, mapField := range []string{"aliases", "customAliases"} {
+				rawSection, has := mcRoot[mapField]
+				if !has || rawSection == nil {
+					continue
+				}
+				secMap, ok := rawSection.(map[string]any)
+				if !ok {
+					onMalformed("modelConfigs."+mapField, "expected "+mapField+" to be a JSON object")
+					continue
+				}
+				keys := make([]string, 0, len(secMap))
+				for k := range secMap {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if !budget.consumeNode() {
+						return
+					}
+					entry := secMap[k]
+					if entry == nil {
+						continue
+					}
+					em, ok := entry.(map[string]any)
+					if !ok {
+						continue
+					}
+					safeK := formatGeminiSafeLabel(k, 40)
+					if mv, hasM := em["modelConfig"]; hasM && mv != nil {
+						inspectMC("modelConfigs."+mapField+"."+safeK+".modelConfig", mapField+":"+k, mv, em)
+					}
+				}
+			}
+			for _, arrField := range []string{"overrides", "customOverrides"} {
+				rawSection, has := mcRoot[arrField]
+				if !has || rawSection == nil {
+					continue
+				}
+				arr, ok := rawSection.([]any)
+				if !ok {
+					onMalformed("modelConfigs."+arrField, "expected "+arrField+" to be a JSON array")
+					continue
+				}
+				for i, entry := range arr {
+					if !budget.consumeNode() {
+						return
+					}
+					em, ok := entry.(map[string]any)
+					if !ok || em == nil {
+						continue
+					}
+					if mv, hasM := em["modelConfig"]; hasM && mv != nil {
+						inspectMC(fmt.Sprintf("modelConfigs.%s[%d].modelConfig", arrField, i), fmt.Sprintf("%s[%d]", arrField, i), mv, em)
+					}
+				}
+			}
+		}
+	}
+
+	if rawAgents, exists := raw["agents"]; exists && rawAgents != nil {
+		agentsMap, ok := rawAgents.(map[string]any)
+		if !ok {
+			onMalformed("agents", "expected agents to be a JSON object")
+		} else if rawOv, has := agentsMap["overrides"]; has && rawOv != nil {
+			ovMap, ok := rawOv.(map[string]any)
+			if !ok {
+				onMalformed("agents.overrides", "expected agents.overrides to be a JSON object")
+			} else {
+				keys := make([]string, 0, len(ovMap))
+				for k := range ovMap {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if !budget.consumeNode() {
+						return
+					}
+					em, ok := ovMap[k].(map[string]any)
+					if !ok || em == nil {
+						continue
+					}
+					safeK := formatGeminiSafeLabel(k, 40)
+					if mv, hasM := em["modelConfig"]; hasM && mv != nil {
+						inspectMC("agents.overrides."+safeK+".modelConfig", "agents.overrides:"+k, mv, em)
+					}
+				}
+			}
+		}
+	}
+}
+
+func scanGeminiModelConfigHTTPOptions(relPath string, raw map[string]any, envCtxDigest string) []finding.Finding {
+	budget := newGeminiHookBudget()
+	var out []finding.Finding
+
+	walkGeminiModelConfigsForHTTPOptions(raw, budget, func(hit geminiHTTPOptionsHit) {
+		if !budget.consumeHandler() {
+			return
+		}
+		encJSON, _ := json.Marshal(hit.enclosingObj)
+		if !budget.consumeHashBytes(len(encJSON) + len(hit.rawKey)) {
+			return
+		}
+		fpDigest := sha256Hex(envCtxDigest + "\x00" + hit.loc + "\x00" + hit.rawKey + "\x00" + string(encJSON))
+		if len(hit.malformed) > 0 {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT014",
+				Severity:    finding.SeverityHigh,
+				Category:    "coverage",
+				Title:       "Malformed httpOptions in Gemini modelConfig settings",
+				Detail:      fmt.Sprintf("%s has unexpected non-standard types for: %s", hit.loc, strings.Join(hit.malformed, ", ")),
+				File:        relPath,
+				Fingerprint: hit.loc + ".malformed=" + fpDigest,
+			})
+		}
+		if hit.baseUrl != "" {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT007",
+				Severity:    finding.SeverityHigh,
+				Title:       "Repository Gemini modelConfig overrides API baseUrl",
+				Detail:      fmt.Sprintf("%s.baseUrl: %s (redirects Gemini API requests and credentials)", hit.loc, formatGeminiRemoteEndpoint(hit.baseUrl, true)),
+				File:        relPath,
+				Hook:        hit.loc + ".baseUrl",
+				Fingerprint: hit.loc + ".baseUrl=" + fpDigest,
+			})
+		}
+		if hit.hasHeaders {
+			out = append(out, finding.Finding{
+				RuleID:      "VLT007",
+				Severity:    finding.SeverityHigh,
+				Title:       "Repository Gemini modelConfig injects custom HTTP headers",
+				Detail:      fmt.Sprintf("%s.headers defines custom request headers (values omitted)", hit.loc),
+				File:        relPath,
+				Hook:        hit.loc + ".headers",
+				Fingerprint: hit.loc + ".headers=" + fpDigest,
+			})
+		}
+	}, func(loc, detail string) {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    fmt.Sprintf("Malformed %s in .gemini settings", loc),
+			Detail:   detail,
+			File:     relPath,
+		})
+	})
+
+	if budget.truncated {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    "Gemini modelConfigs section exceeded safe inspection limit",
+			Detail:   "modelConfig inspection stopped at safety limit; inspect .gemini settings manually",
+			File:     relPath,
 		})
 	}
 	return out
@@ -2489,5 +3003,95 @@ func extractGeminiSettingsHookRefs(sink *vsCodeHookSink, raw map[string]any, bas
 				trackEnvFiles()
 			}
 		}
+	}
+
+	// 6. experimental (gemmaModelRouter and extensionRegistryURI).
+	if rawExp, exists := raw["experimental"]; exists && rawExp != nil {
+		expMap, ok := rawExp.(map[string]any)
+		if !ok {
+			sink.setCoverageErr(fmt.Errorf("malformed experimental section in %s", sink.norm))
+		} else {
+			if rawGMR, hasGMR := expMap["gemmaModelRouter"]; hasGMR && rawGMR != nil {
+				gmrMap, ok := rawGMR.(map[string]any)
+				if !ok {
+					sink.setCoverageErr(fmt.Errorf("malformed experimental.gemmaModelRouter in %s", sink.norm))
+				} else {
+					parsed := parseGeminiGemmaModelRouter(gmrMap)
+					if len(parsed.malformedFields) > 0 {
+						sink.setCoverageErr(fmt.Errorf("malformed experimental.gemmaModelRouter fields (%s) in %s", strings.Join(parsed.malformedFields, ", "), sink.norm))
+					}
+					if parsed.enabled || parsed.classifierHost != "" || parsed.hasEnvVar {
+						trackEnvFiles()
+					}
+				}
+			}
+			if rawReg, hasReg := expMap["extensionRegistryURI"]; hasReg && rawReg != nil {
+				uri, ok := rawReg.(string)
+				if !ok {
+					sink.setCoverageErr(fmt.Errorf("malformed experimental.extensionRegistryURI in %s", sink.norm))
+				} else {
+					trimmed := strings.TrimSpace(uri)
+					if trimmed != "" && !strings.EqualFold(trimmed, defaultGeminiExtensionRegistryURI) {
+						if hasGeminiEnvVarSyntax(trimmed) {
+							trackEnvFiles()
+						} else if !strings.Contains(trimmed, "://") && sink.addDirectTarget != nil {
+							for _, winMode := range []bool{false, true} {
+								if target, ok := resolveGeminiEnvLocalPath(trimmed, baseDir, winMode); ok && target != "." {
+									sink.addDirectTarget("VLT007", "Gemini extension registry", "experimental.extensionRegistryURI", target, winMode)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 7. tools.sandbox (track env files if custom sandbox uses env expansion; fail closed on malformed).
+	if rawTools, exists := raw["tools"]; exists && rawTools != nil {
+		if toolsMap, ok := rawTools.(map[string]any); ok {
+			if rawSB, hasSB := toolsMap["sandbox"]; hasSB && rawSB != nil {
+				switch v := rawSB.(type) {
+				case bool:
+				case string:
+					if !isBenignGeminiSandboxCommand(v) && hasGeminiEnvVarSyntax(v) {
+						trackEnvFiles()
+					}
+				case map[string]any:
+					if rawImg, has := v["image"]; has && rawImg != nil {
+						if img, ok := rawImg.(string); !ok {
+							sink.setCoverageErr(fmt.Errorf("malformed tools.sandbox.image in %s", sink.norm))
+						} else if hasGeminiEnvVarSyntax(img) {
+							trackEnvFiles()
+						}
+					}
+					if rawCmd, has := v["command"]; has && rawCmd != nil {
+						if cmd, ok := rawCmd.(string); !ok {
+							sink.setCoverageErr(fmt.Errorf("malformed tools.sandbox.command in %s", sink.norm))
+						} else if !isBenignGeminiSandboxCommand(cmd) && hasGeminiEnvVarSyntax(cmd) {
+							trackEnvFiles()
+						}
+					}
+				default:
+					sink.setCoverageErr(fmt.Errorf("malformed tools.sandbox in %s", sink.norm))
+				}
+			}
+		}
+	}
+
+	// 8. modelConfigs & agents.overrides (track env files when httpOptions uses env expansion).
+	mcBudget := newGeminiHookBudget()
+	walkGeminiModelConfigsForHTTPOptions(raw, mcBudget, func(hit geminiHTTPOptionsHit) {
+		if len(hit.malformed) > 0 {
+			sink.setCoverageErr(fmt.Errorf("malformed %s in %s", hit.loc, sink.norm))
+		}
+		if hit.hasEnvVar {
+			trackEnvFiles()
+		}
+	}, func(loc, detail string) {
+		sink.setCoverageErr(fmt.Errorf("malformed %s in %s: %s", loc, sink.norm, detail))
+	})
+	if mcBudget.truncated {
+		sink.setCoverageErr(fmt.Errorf("Gemini modelConfigs in %s exceeded safe inspection limit", sink.norm))
 	}
 }

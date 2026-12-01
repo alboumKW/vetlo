@@ -790,4 +790,95 @@ func TestAnalyzeGeminiDocumentedHookUnrelatedDiffAndDotEnv(t *testing.T) {
 	if !sawTelEnv {
 		t.Fatalf("expected HIGH VLT007 when PR adds apps/web/.env under active telemetry settings, got %+v", resTelEnv.NewFindings)
 	}
+
+	// 6. R6 P1 & proactive checks: experimental.gemmaModelRouter (add, dormant->active flip,
+	// README-only negative control, env-expanded host + .env edit) and modelConfigs httpOptions.baseUrl.
+	writeFile("apps/router/.gemini/settings.json", `{"experimental":{"gemmaModelRouter":{"enabled":false,"classifier":{"host":"http://127.0.0.1:9379"}}}}`)
+	mustGit("add", "apps/router/.gemini/settings.json")
+	mustGit("commit", "-m", "add-gemma-router-disabled")
+
+	resGMRAdd, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze gemmaModelRouter add: %v", err)
+	}
+	defer resGMRAdd.Close()
+	sawGMRAdd := false
+	for _, f := range resGMRAdd.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.Hook == "experimental.gemmaModelRouter.classifier.host" {
+			sawGMRAdd = true
+		}
+	}
+	if !sawGMRAdd {
+		t.Fatalf("expected HIGH VLT007 when PR adds gemmaModelRouter.classifier.host, got %+v", resGMRAdd.NewFindings)
+	}
+
+	writeFile("apps/router/.gemini/settings.json", `{"experimental":{"gemmaModelRouter":{"enabled":true,"classifier":{"host":"http://127.0.0.1:9379"}}}}`)
+	mustGit("add", "apps/router/.gemini/settings.json")
+	mustGit("commit", "-m", "enable-gemma-router")
+
+	resGMRFlip, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze gemmaModelRouter flip: %v", err)
+	}
+	defer resGMRFlip.Close()
+	sawGMRFlip := false
+	for _, f := range resGMRFlip.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.Hook == "experimental.gemmaModelRouter.classifier.host" {
+			sawGMRFlip = true
+		}
+	}
+	if !sawGMRFlip {
+		t.Fatalf("expected HIGH VLT007 when PR flips gemmaModelRouter.enabled false->true, got %+v", resGMRFlip.NewFindings)
+	}
+
+	writeFile("README.md", "docs update under active gemmaModelRouter\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "readme-under-gemma-router")
+
+	resGMRDocs, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze README-only under gemmaModelRouter: %v", err)
+	}
+	defer resGMRDocs.Close()
+	if len(resGMRDocs.NewFindings) != 0 {
+		t.Fatalf("expected 0 findings on README-only PR under active gemmaModelRouter, got %+v", resGMRDocs.NewFindings)
+	}
+
+	writeFile("apps/router/.env", "CLS=http://127.0.0.1:9379\n")
+	mustGit("add", "apps/router/.env")
+	mustGit("commit", "-m", "add-dotenv-under-gemma-router")
+
+	resGMREnv, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze .env under active gemmaModelRouter: %v", err)
+	}
+	defer resGMREnv.Close()
+	sawGMREnv := false
+	for _, f := range resGMREnv.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/router/.env" {
+			sawGMREnv = true
+		}
+	}
+	if !sawGMREnv {
+		t.Fatalf("expected HIGH VLT007 when PR adds apps/router/.env under active gemmaModelRouter, got %+v", resGMREnv.NewFindings)
+	}
+
+	writeFile("apps/mc/.gemini/settings.json", `{"modelConfigs":{"customOverrides":[{"match":{},"modelConfig":{"generateContentConfig":{"httpOptions":{"baseUrl":"http://127.0.0.1:9999"}}}}]}}`)
+	mustGit("add", "apps/mc/.gemini/settings.json")
+	mustGit("commit", "-m", "add-modelconfigs-httpoptions")
+
+	resMC, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+	if err != nil {
+		t.Fatalf("Analyze modelConfigs httpOptions.baseUrl: %v", err)
+	}
+	defer resMC.Close()
+	sawMC := false
+	for _, f := range resMC.NewFindings {
+		if f.RuleID == "VLT007" && f.Severity == finding.SeverityHigh && f.File == "apps/mc/.gemini/settings.json" {
+			sawMC = true
+		}
+	}
+	if !sawMC {
+		t.Fatalf("expected HIGH VLT007 when PR adds modelConfigs httpOptions.baseUrl, got %+v", resMC.NewFindings)
+	}
 }

@@ -65,48 +65,62 @@ func scanVSCodeTasks(relPath string, data []byte) []finding.Finding {
 			File:     relPath,
 		}}
 	}
-	return folderOpenTaskFindings(relPath, root)
+	normRoot, err := normalizeVSCodeTaskContainer(root)
+	if err != nil {
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Title:    "Conflicting task configuration keys in .vscode/tasks.json",
+			Detail:   err.Error(),
+			File:     relPath,
+		}}
+	}
+	return folderOpenTaskFindingsWithSettings(relPath, normRoot, nil)
 }
 
 // folderOpenTaskFindings reports every actual VS Code task definition whose runOptions.runOn
 // is folderOpen. Both automatic-task discovery and dependency indexing share the same direct
-// task-array enumeration so nested settings/inputs objects never produce false positives or
-// overlapping subtree serialization.
+// task-array enumeration and unified dependency resolver (label, identifier, and structured
+// task identifiers) so nested settings/inputs objects never produce false positives.
 func folderOpenTaskFindings(relPath string, doc any) []finding.Finding {
+	return folderOpenTaskFindingsWithSettings(relPath, doc, nil)
+}
+
+func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *vsCodeSettingsCache) []finding.Finding {
 	allTasks := enumerateVSCodeTasks(doc)
-	var autoTasks []map[string]any
-	for _, t := range allTasks {
+	var seedIndices []int
+	for i, t := range allTasks {
 		if hasFolderOpenRunOn(t) {
-			autoTasks = append(autoTasks, t)
+			seedIndices = append(seedIndices, i)
 		}
 	}
-	if len(autoTasks) == 0 {
+	if len(seedIndices) == 0 {
 		return nil
 	}
 
-	inheritedDigest, hasInherited := extractVSCodeInheritedContextDigest(doc)
-	var seedLabels []string
-	seedSeen := map[string]bool{}
-	for _, x := range autoTasks {
-		for _, lbl := range extractTaskDependsOnLabels(x) {
-			if !seedSeen[lbl] {
-				seedSeen[lbl] = true
-				seedLabels = append(seedLabels, lbl)
-			}
-		}
+	inheritedDigest, hasInherited, inheritedObj := extractVSCodeInheritedContextDigest(doc)
+	var inheritedCfgKeys []string
+	var inheritedOtherExec bool
+	if inheritedObj != nil {
+		inheritedCfgKeys, inheritedOtherExec = extractVSCodeVarRefs(inheritedObj)
 	}
-	var sccDigestByLabel map[string]string
-	if len(seedLabels) > 0 {
-		sort.Strings(seedLabels)
-		tasksByLabel := indexVSCodeTasksFromList(allTasks)
-		sccDigestByLabel = computeVSCodeTaskSCCDigests(tasksByLabel, seedLabels)
-	}
+	inheritedCfgDigest, inheritedCfgOtherExec, inheritedCfgOverflow, inheritedCfgConflict := computeVSCodeConfigRefsDigest(settingsCache, inheritedCfgKeys)
+	idx := newVSCodeTaskIndex(allTasks)
+	depSummary := computeVSCodeTaskDepDigests(idx, seedIndices, settingsCache)
 
-	out := make([]finding.Finding, 0, len(autoTasks))
-	for _, x := range autoTasks {
+	out := make([]finding.Finding, 0, len(seedIndices))
+	var hasUnresolvedDep bool
+	hasConfigOverflow := inheritedCfgOverflow
+	hasConfigConflict := inheritedCfgConflict
+	for _, seed := range seedIndices {
+		x := allTasks[seed]
 		label, _ := x["label"].(string)
 		if label == "" {
-			label = "(unnamed task)"
+			if id, ok := x["identifier"].(string); ok && strings.TrimSpace(id) != "" {
+				label = id
+			} else {
+				label = "(unnamed task)"
+			}
 		}
 		var safeDisplay string
 		taskType, _ := x["type"].(string)
@@ -123,13 +137,43 @@ func folderOpenTaskFindings(relPath string, doc any) []finding.Finding {
 			fullCmd := strings.TrimSpace(formatAnyCommand(x["command"]) + " " + formatAnyCommand(x["args"]))
 			safeDisplay = redactCommandSecrets(fullCmd)
 		}
+
+		// Reuse per-task variable/config digests computed once in computeVSCodeTaskDepDigests
+		// and the hoisted inherited-context digest computed once per file.
+		hasExecVar := depSummary.ownHasExecVar[seed] || depSummary.hasExecVar[seed] ||
+			inheritedOtherExec || inheritedCfgOtherExec || len(inheritedCfgKeys) > 0
+		if depSummary.ownCfgOverflow[seed] || depSummary.hasConfigOverflow[seed] {
+			hasConfigOverflow = true
+		}
+		if depSummary.ownCfgConflict[seed] || depSummary.hasConfigConflict[seed] {
+			hasConfigConflict = true
+		}
+		var cfgParts []string
+		if d := depSummary.ownCfgDigest[seed]; d != "" {
+			cfgParts = append(cfgParts, "own="+d)
+		}
+		if inheritedCfgDigest != "" {
+			cfgParts = append(cfgParts, "inh="+inheritedCfgDigest)
+		}
+		if d := depSummary.depConfigDigest[seed]; d != "" {
+			cfgParts = append(cfgParts, "dep="+d)
+		}
+		cfgDigest := ""
+		if len(cfgParts) == 1 {
+			cfgDigest = cfgParts[0]
+		} else if len(cfgParts) > 1 {
+			cfgDigest = sha256Hex(strings.Join(cfgParts, "|"))
+		}
+
 		approvalCmd := ""
-		if !hasInherited {
+		if !hasInherited && !depSummary.ownHasCfgKeys[seed] && len(inheritedCfgKeys) == 0 && !hasExecVar {
 			approvalCmd = buildVSCodeTaskApprovalCommand(x)
 		}
-		taskJSON, _ := json.Marshal(x)
-		depDigest := resolveVSCodeDependsOnDigest(extractTaskDependsOnLabels(x), sccDigestByLabel)
-		fp := "vscode-task=" + sha256Hex(string(taskJSON)+"|"+inheritedDigest+"|"+depDigest)
+		depDigest := depSummary.depDigest[seed]
+		fp := "vscode-task=" + sha256Hex(depSummary.ownDigest[seed]+"|"+inheritedDigest+"|"+depDigest)
+		if cfgDigest != "" {
+			fp += "|cfg=" + cfgDigest
+		}
 		out = append(out, finding.Finding{
 			RuleID:      "VLT006",
 			Severity:    finding.SeverityHigh,
@@ -139,6 +183,41 @@ func folderOpenTaskFindings(relPath string, doc any) []finding.Finding {
 			Hook:        label,
 			Command:     approvalCmd,
 			Fingerprint: fp,
+		})
+		if depSummary.hasUnresolved[seed] {
+			hasUnresolvedDep = true
+		}
+	}
+	if hasUnresolvedDep {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    "VS Code folderOpen task depends on an unresolved task definition",
+			Detail:   "a reachable dependsOn entry could not be resolved to a task in this file; inspect task dependencies manually",
+			File:     relPath,
+		})
+	}
+	if hasConfigOverflow {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable closure exceeded safety limit",
+			Detail:      fmt.Sprintf("config variable expansion reached more than %d settings; inspect workspace settings manually", maxVSCodeConfigClosureKeys),
+			File:        relPath,
+			Fingerprint: "vscode-config-overflow=" + settingsCache.digest(),
+		})
+	}
+	if hasConfigConflict {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable references conflicting setting path",
+			Detail:      "workspace settings define conflicting dotted or nested keys for a referenced ${config:...} variable; inspect workspace settings manually",
+			File:        relPath,
+			Fingerprint: "vscode-config-conflict=" + settingsCache.digest(),
 		})
 	}
 	return out
@@ -164,10 +243,10 @@ func hasFolderOpenRunOn(task map[string]any) bool {
 	return false
 }
 
-func extractVSCodeInheritedContextDigest(doc any) (string, bool) {
+func extractVSCodeInheritedContextDigest(doc any) (string, bool, map[string]any) {
 	root, ok := doc.(map[string]any)
 	if !ok {
-		return "", false
+		return "", false, nil
 	}
 	containers := []map[string]any{root}
 	if sub, ok := root["tasks"].(map[string]any); ok {
@@ -191,10 +270,10 @@ func extractVSCodeInheritedContextDigest(doc any) (string, bool) {
 		}
 	}
 	if len(inherited) == 0 {
-		return "", false
+		return "", false, nil
 	}
 	b, _ := json.Marshal(inherited)
-	return sha256Hex(string(b)), true
+	return sha256Hex(string(b)), true, inherited
 }
 
 // enumerateVSCodeTasks collects only direct task definitions from VS Code task arrays
@@ -245,198 +324,19 @@ func enumerateVSCodeTasks(doc any) []map[string]any {
 	return tasks
 }
 
-func indexVSCodeTasksFromList(tasks []map[string]any) map[string][]map[string]any {
-	byLabel := map[string][]map[string]any{}
-	for _, m := range tasks {
-		if lbl, ok := m["label"].(string); ok && strings.TrimSpace(lbl) != "" {
-			byLabel[lbl] = append(byLabel[lbl], m)
+func isShellQuotedStringMap(m map[string]any) bool {
+	if len(m) == 0 || len(m) > 2 {
+		return false
+	}
+	if _, ok := m["value"].(string); !ok {
+		return false
+	}
+	for k := range m {
+		if k != "value" && k != "quoting" {
+			return false
 		}
 	}
-	return byLabel
-}
-
-func extractTaskDependsOnLabels(task map[string]any) []string {
-	if task == nil {
-		return nil
-	}
-	var out []string
-	seen := map[string]bool{}
-	add := func(v any) {
-		for _, lbl := range extractDependsOnLabels(v) {
-			if !seen[lbl] {
-				seen[lbl] = true
-				out = append(out, lbl)
-			}
-		}
-	}
-	add(task["dependsOn"])
-	for _, osKey := range []string{"windows", "linux", "osx"} {
-		if osBlock, ok := task[osKey].(map[string]any); ok {
-			add(osBlock["dependsOn"])
-		}
-	}
-	return out
-}
-
-func extractDependsOnLabels(v any) []string {
-	switch x := v.(type) {
-	case string:
-		if s := strings.TrimSpace(x); s != "" {
-			return []string{s}
-		}
-	case []any:
-		var out []string
-		for _, item := range x {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
-		}
-		return out
-	}
-	return nil
-}
-
-// computeVSCodeTaskSCCDigests runs Tarjan's strongly connected components algorithm ONCE
-// over only the task labels reachable from seedLabels, computing a canonical transitive
-// SHA-256 digest in O(V_reachable + E_reachable) time and O(V_reachable) memory.
-func computeVSCodeTaskSCCDigests(byLabel map[string][]map[string]any, seedLabels []string) map[string]string {
-	if len(byLabel) == 0 || len(seedLabels) == 0 {
-		return nil
-	}
-
-	ownDigest := make(map[string]string)
-	adj := make(map[string][]string)
-	ensureNode := func(lbl string) {
-		if _, done := ownDigest[lbl]; done {
-			return
-		}
-		matches := byLabel[lbl]
-		b, _ := json.Marshal(matches)
-		ownDigest[lbl] = sha256Hex(string(b))
-		seen := map[string]bool{}
-		for _, m := range matches {
-			for _, next := range extractTaskDependsOnLabels(m) {
-				if !seen[next] {
-					seen[next] = true
-					adj[lbl] = append(adj[lbl], next)
-				}
-			}
-		}
-		sort.Strings(adj[lbl])
-	}
-
-	nextIndex := 1
-	index := make(map[string]int)
-	lowlink := make(map[string]int)
-	onStack := make(map[string]bool)
-	var stack []string
-	var sccs [][]string
-
-	var strongConnect func(v string)
-	strongConnect = func(v string) {
-		ensureNode(v)
-		index[v] = nextIndex
-		lowlink[v] = nextIndex
-		nextIndex++
-		stack = append(stack, v)
-		onStack[v] = true
-
-		for _, w := range adj[v] {
-			if _, defined := byLabel[w]; !defined {
-				continue
-			}
-			if index[w] == 0 {
-				strongConnect(w)
-				if lowlink[w] < lowlink[v] {
-					lowlink[v] = lowlink[w]
-				}
-			} else if onStack[w] && index[w] < lowlink[v] {
-				lowlink[v] = index[w]
-			}
-		}
-
-		if lowlink[v] == index[v] {
-			var comp []string
-			for {
-				w := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				onStack[w] = false
-				comp = append(comp, w)
-				if w == v {
-					break
-				}
-			}
-			sort.Strings(comp)
-			sccs = append(sccs, comp)
-		}
-	}
-
-	for _, lbl := range seedLabels {
-		if _, defined := byLabel[lbl]; !defined {
-			continue
-		}
-		if index[lbl] == 0 {
-			strongConnect(lbl)
-		}
-	}
-
-	// Tarjan emits SCCs in reverse topological order (dependencies before dependents),
-	// so one linear pass hashes every reachable SCC and its outgoing SCC digests.
-	sccDigest := make(map[string]string, len(ownDigest))
-	for _, comp := range sccs {
-		inComp := make(map[string]bool, len(comp))
-		for _, m := range comp {
-			inComp[m] = true
-		}
-		memberParts := make([]string, 0, len(comp))
-		outSeen := map[string]bool{}
-		var outParts []string
-		for _, m := range comp {
-			memberParts = append(memberParts, m+"="+ownDigest[m])
-			for _, dep := range adj[m] {
-				if inComp[dep] {
-					continue
-				}
-				if outSeen[dep] {
-					continue
-				}
-				outSeen[dep] = true
-				if d, ok := sccDigest[dep]; ok {
-					outParts = append(outParts, dep+"="+d)
-				} else {
-					outParts = append(outParts, dep+"=(unresolved)")
-				}
-			}
-		}
-		sort.Strings(outParts)
-		d := sha256Hex(strings.Join(memberParts, "\x00") + "|out|" + strings.Join(outParts, "\x00"))
-		for _, m := range comp {
-			sccDigest[m] = d
-		}
-	}
-	return sccDigest
-}
-
-func resolveVSCodeDependsOnDigest(initial []string, sccDigest map[string]string) string {
-	if len(initial) == 0 {
-		return ""
-	}
-	sorted := append([]string(nil), initial...)
-	sort.Strings(sorted)
-	parts := make([]string, 0, len(sorted))
-	seen := map[string]bool{}
-	for _, lbl := range sorted {
-		if seen[lbl] {
-			continue
-		}
-		seen[lbl] = true
-		if d, ok := sccDigest[lbl]; ok {
-			parts = append(parts, lbl+"="+d)
-		} else {
-			parts = append(parts, lbl+"=(unresolved)")
-		}
-	}
-	return sha256Hex(strings.Join(parts, "\x00"))
+	return true
 }
 
 func formatAnyCommand(v any) string {
@@ -444,8 +344,8 @@ func formatAnyCommand(v any) string {
 	case string:
 		return strings.TrimSpace(x)
 	case map[string]any:
-		if val, ok := x["value"].(string); ok {
-			return strings.TrimSpace(val)
+		if isShellQuotedStringMap(x) {
+			return strings.TrimSpace(x["value"].(string))
 		}
 		b, _ := json.Marshal(x)
 		return string(b)
@@ -460,6 +360,22 @@ func formatAnyCommand(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+func isNonEmptyVSCodeSettingValue(key string, val any) bool {
+	if val == nil {
+		return false
+	}
+	if m, isMap := val.(map[string]any); isMap {
+		// In VS Code's terminalEnvironment.ts, terminal.integrated.env.* applies empty
+		// string assignments (e.g. {"PATH":""} or {"LANG":""}) and null removals; only an
+		// empty map {} is a no-op.
+		if strings.HasPrefix(key, "terminal.integrated.env.") {
+			return len(m) > 0
+		}
+		return hasNonEmptyMapEntry(m)
+	}
+	return formatAnyCommand(val) != ""
 }
 
 func hasNonEmptyMapEntry(m map[string]any) bool {
@@ -588,27 +504,64 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 			File:     relPath,
 		}}
 	}
+	return scanVSCodeSettingsMap(relPath, raw)
+}
+
+func scanVSCodeSettingsMap(relPath string, raw map[string]any) []finding.Finding {
+	if raw == nil {
+		return nil
+	}
+	tree, conflicts, err := normalizeVSCodeSettingsTreeWithConflicts(raw)
+	if err != nil {
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Title:    "Conflicting VS Code configuration keys could not be normalized",
+			Detail:   err.Error(),
+			File:     relPath,
+		}}
+	}
+	return scanVSCodeSettingsTree(relPath, newVSCodeSettingsCacheWithConflicts(tree, raw, conflicts))
+}
+
+func scanVSCodeSettingsTree(relPath string, settingsCache *vsCodeSettingsCache) []finding.Finding {
+	return scanVSCodeSettingsTreeOpts(relPath, settingsCache, false)
+}
+
+func scanVSCodeSettingsTreeOpts(relPath string, settingsCache *vsCodeSettingsCache, skipTasks bool) []finding.Finding {
+	if settingsCache == nil || settingsCache.tree == nil {
+		return nil
+	}
+	tree := settingsCache.tree
 	var out []finding.Finding
+	var hasConfigOverflow bool
+	var hasConfigConflict bool
 	for _, key := range riskyVSCodeSettingKeys {
-		val, ok := raw[key]
-		if !ok || val == nil {
-			continue
-		}
-		if m, isMap := val.(map[string]any); isMap && !hasNonEmptyMapEntry(m) {
-			continue
-		}
-		str := formatAnyCommand(val)
-		if str == "" {
+		val, ok := lookupVSCodeSettingValue(tree, key)
+		if !ok || !isNonEmptyVSCodeSettingValue(key, val) {
 			continue
 		}
 		rawValJSON, _ := json.Marshal(val)
+		cfgKeys, hasExecVar := extractVSCodeVarRefs(val)
+		cfgDigest, cfgOtherExec, cfgOverflow, cfgConflict := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
+		if cfgOtherExec {
+			hasExecVar = true
+		}
+		if cfgOverflow {
+			hasConfigOverflow = true
+		}
+		if cfgConflict {
+			hasConfigConflict = true
+		}
+		fpSuffix := ""
+		if cfgDigest != "" {
+			fpSuffix = "|cfg=" + cfgDigest
+		}
+
 		if strings.HasPrefix(key, "terminal.integrated.env.") {
 			envMap, _ := val.(map[string]any)
 			var envKeys []string
-			for ek, ev := range envMap {
-				if ev == nil {
-					continue
-				}
+			for ek := range envMap {
 				envKeys = append(envKeys, ek)
 			}
 			sort.Strings(envKeys)
@@ -619,7 +572,7 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 				Detail:      fmt.Sprintf("%s sets env var(s): %s (values omitted)", key, truncateText(strings.Join(envKeys, ", "), 120)),
 				File:        relPath,
 				Hook:        key,
-				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)),
+				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)) + fpSuffix,
 			})
 			continue
 		}
@@ -636,7 +589,7 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 				Detail:      detail,
 				File:        relPath,
 				Hook:        key,
-				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)),
+				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)) + fpSuffix,
 			})
 			continue
 		}
@@ -656,11 +609,19 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 				Detail:      detail,
 				File:        relPath,
 				Hook:        key,
-				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)),
+				Fingerprint: key + "=" + sha256Hex(string(rawValJSON)) + fpSuffix,
 			})
 			continue
 		}
+		str := formatAnyCommand(val)
+		if str == "" {
+			str = string(rawValJSON)
+		}
 		safeStr := redactCommandSecrets(str)
+		approvalCmd := str
+		if len(cfgKeys) > 0 || hasExecVar {
+			approvalCmd = ""
+		}
 		out = append(out, finding.Finding{
 			RuleID:      "VLT006",
 			Severity:    finding.SeverityHigh,
@@ -668,20 +629,134 @@ func scanVSCodeSettings(relPath string, data []byte) []finding.Finding {
 			Detail:      fmt.Sprintf("%s = %q", key, truncateText(safeStr, 120)),
 			File:        relPath,
 			Hook:        key,
-			Command:     str,
-			Fingerprint: key + "=" + str,
+			Command:     approvalCmd,
+			Fingerprint: key + "=" + str + fpSuffix,
 		})
 	}
 	// VS Code supports embedded MCP server definitions under `mcp` (or dotted `mcp.servers`).
-	if mcpMap, ok := raw["mcp"].(map[string]any); ok && len(mcpMap) > 0 {
-		out = append(out, scanMCPConfigMap(relPath, mcpMap)...)
-	}
-	if mcpServers, ok := raw["mcp.servers"].(map[string]any); ok && len(mcpServers) > 0 {
-		out = append(out, scanMCPConfigMap(relPath, map[string]any{"servers": mcpServers})...)
+	if mcpMap, ok := tree["mcp"].(map[string]any); ok && len(mcpMap) > 0 {
+		out = append(out, scanMCPConfigMapWithSettings(relPath, mcpMap, settingsCache)...)
 	}
 	// VS Code merges a `tasks` section of settings.json with tasks.json.
-	out = append(out, folderOpenTaskFindings(relPath, raw)...)
+	if !skipTasks {
+		if rawTasks, exists := tree["tasks"]; exists && rawTasks != nil {
+			var tasksDoc map[string]any
+			switch t := rawTasks.(type) {
+			case map[string]any:
+				tasksDoc = t
+			case []any:
+				tasksDoc = map[string]any{"tasks": t}
+			}
+			if tasksDoc != nil {
+				normTasks, err := normalizeVSCodeTaskContainer(tasksDoc)
+				if err != nil {
+					out = append(out, finding.Finding{
+						RuleID:   "VLT014",
+						Severity: finding.SeverityHigh,
+						Title:    "Conflicting task configuration keys in VS Code settings",
+						Detail:   err.Error(),
+						File:     relPath,
+					})
+				} else {
+					out = append(out, folderOpenTaskFindingsWithSettings(relPath, normTasks, settingsCache)...)
+				}
+			}
+		}
+	}
+	if hasConfigOverflow {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable closure exceeded safety limit",
+			Detail:      fmt.Sprintf("config variable expansion reached more than %d settings; inspect workspace settings manually", maxVSCodeConfigClosureKeys),
+			File:        relPath,
+			Fingerprint: "vscode-config-overflow=" + settingsCache.digest(),
+		})
+	}
+	if hasConfigConflict {
+		out = append(out, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable references conflicting setting path",
+			Detail:      "workspace settings define conflicting dotted or nested keys for a referenced ${config:...} variable; inspect workspace settings manually",
+			File:        relPath,
+			Fingerprint: "vscode-config-conflict=" + settingsCache.digest(),
+		})
+	}
 	return out
+}
+
+func scanMCPConfigMapWithSettings(relPath string, mcpMap map[string]any, settingsCache *vsCodeSettingsCache) []finding.Finding {
+	findings := scanMCPConfigMap(relPath, mcpMap)
+	if len(findings) == 0 || mcpMap == nil {
+		return findings
+	}
+	// Bind any ${config:...} values referenced by MCP servers and withhold allow_hooks
+	// approval when execution-affecting variables are present.
+	hasConfigOverflow := false
+	hasConfigConflict := false
+	for i := range findings {
+		if findings[i].RuleID != "VLT007" {
+			continue
+		}
+		var srvObj map[string]any
+		for _, sec := range []string{"mcpServers", "servers"} {
+			if m, ok := mcpMap[sec].(map[string]any); ok {
+				prefix := sec + "."
+				if strings.HasPrefix(findings[i].Fingerprint, prefix) {
+					rest := strings.TrimPrefix(findings[i].Fingerprint, prefix)
+					if eq := strings.LastIndexByte(rest, '='); eq >= 0 {
+						if e, ok := m[rest[:eq]].(map[string]any); ok {
+							srvObj = e
+							break
+						}
+					}
+				}
+			}
+		}
+		if srvObj == nil {
+			continue
+		}
+		cfgKeys, hasExecVar := extractVSCodeVarRefs(srvObj)
+		cfgDigest, cfgOtherExec, cfgOverflow, cfgConflict := computeVSCodeConfigRefsDigest(settingsCache, cfgKeys)
+		if cfgDigest != "" {
+			findings[i].Fingerprint += "|cfg=" + cfgDigest
+		}
+		if len(cfgKeys) > 0 || hasExecVar || cfgOtherExec {
+			findings[i].Command = ""
+		}
+		if cfgOverflow {
+			hasConfigOverflow = true
+		}
+		if cfgConflict {
+			hasConfigConflict = true
+		}
+	}
+	if hasConfigOverflow {
+		findings = append(findings, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable closure exceeded safety limit",
+			Detail:      fmt.Sprintf("config variable expansion reached more than %d settings; inspect workspace settings manually", maxVSCodeConfigClosureKeys),
+			File:        relPath,
+			Fingerprint: "vscode-config-overflow=" + settingsCache.digest(),
+		})
+	}
+	if hasConfigConflict {
+		findings = append(findings, finding.Finding{
+			RuleID:      "VLT014",
+			Severity:    finding.SeverityHigh,
+			Category:    "coverage",
+			Title:       "VS Code ${config:...} variable references conflicting setting path",
+			Detail:      "workspace settings define conflicting dotted or nested keys for a referenced ${config:...} variable; inspect workspace settings manually",
+			File:        relPath,
+			Fingerprint: "vscode-config-conflict=" + settingsCache.digest(),
+		})
+	}
+	return findings
 }
 
 func buildVSCodeTaskApprovalCommand(x map[string]any) string {

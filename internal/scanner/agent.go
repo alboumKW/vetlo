@@ -145,7 +145,7 @@ func scanMCPConfigMap(relPath string, root map[string]any) []finding.Finding {
 				File:        relPath,
 				Hook:        section + "." + name,
 				Command:     approvalCmd,
-				Fingerprint: section + "." + name + "=" + string(srvJSON),
+				Fingerprint: section + "." + name + "=" + sha256Hex(string(srvJSON)),
 			})
 			continue
 		}
@@ -157,7 +157,7 @@ func scanMCPConfigMap(relPath string, root map[string]any) []finding.Finding {
 				Title:       fmt.Sprintf("Repository MCP server %q connects to remote URL", name),
 				Detail:      fmt.Sprintf("url: %q", truncateText(safeURL, 140)),
 				File:        relPath,
-				Fingerprint: section + "." + name + "=" + string(srvJSON),
+				Fingerprint: section + "." + name + "=" + sha256Hex(string(srvJSON)),
 			})
 		}
 	}

@@ -256,6 +256,7 @@ func IsHookManifest(relPath string) bool {
 	return base == "package.json" ||
 		lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||
 		lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") ||
+		isVSCodeWorkspacePath(base) ||
 		isMCPConfigPath(lower, base) ||
 		isClaudeSettingsPath(lower) ||
 		isDevcontainerPath(lower, base) ||
@@ -349,7 +350,7 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 		}
 		return false
 	}
-	extractMCPServersFromMap := func(root map[string]any, wsRoot string) {
+	extractMCPServersFromMapWithBase := func(root map[string]any, baseDir, wsRoot string) {
 		if root == nil {
 			return
 		}
@@ -365,11 +366,11 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				if !ok {
 					continue
 				}
-				srvDirPOSIX := wsRoot
-				srvDirWin := wsRoot
+				srvDirPOSIX := baseDir
+				srvDirWin := baseDir
 				if cwdStr, ok := srv["cwd"].(string); ok && strings.TrimSpace(cwdStr) != "" {
-					resolvedPOSIX, errPOSIX := resolveEffectiveBaseDir(cwdStr, wsRoot, false)
-					resolvedWin, errWin := resolveEffectiveBaseDir(cwdStr, wsRoot, true)
+					resolvedPOSIX, errPOSIX := resolveEffectiveBaseDirWithWS(cwdStr, baseDir, wsRoot, false)
+					resolvedWin, errWin := resolveEffectiveBaseDirWithWS(cwdStr, baseDir, wsRoot, true)
 					if errPOSIX != nil && !(strings.Contains(cwdStr, `\`) && errWin == nil) && coverageErr == nil {
 						coverageErr = errPOSIX
 					}
@@ -383,6 +384,59 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 						srvDirWin = resolvedWin
 					}
 				}
+				if rawEnvFile, hasEnvFile := srv["envFile"]; hasEnvFile && rawEnvFile != nil {
+					var envFiles []string
+					switch ef := rawEnvFile.(type) {
+					case string:
+						if strings.TrimSpace(ef) != "" {
+							envFiles = append(envFiles, strings.TrimSpace(ef))
+						}
+					case []any:
+						for _, item := range ef {
+							if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+								envFiles = append(envFiles, strings.TrimSpace(s))
+							} else if item != nil && coverageErr == nil {
+								coverageErr = fmt.Errorf("MCP server %s.%s has non-string envFile entry", section, name)
+							}
+						}
+					default:
+						if coverageErr == nil {
+							coverageErr = fmt.Errorf("MCP server %s.%s has non-string envFile", section, name)
+						}
+					}
+					for _, ef := range envFiles {
+						// VS Code reads MCP envFile in the extension host relative to the
+						// workspace folder (baseDir) before applying child-process cwd.
+						// Do not suppress POSIX resolution errors on backslash paths so
+						// unrepresentable POSIX targets fail closed.
+						pPOSIX, errPOSIX := resolveEffectiveBaseDirWithWS(ef, baseDir, wsRoot, false)
+						pWin, errWin := resolveEffectiveBaseDirWithWS(ef, baseDir, wsRoot, true)
+						if errPOSIX != nil && coverageErr == nil {
+							coverageErr = fmt.Errorf("MCP server %s.%s envFile could not be resolved within repository on POSIX", section, name)
+						}
+						if errWin != nil && coverageErr == nil {
+							coverageErr = fmt.Errorf("MCP server %s.%s envFile could not be resolved within repository on Windows", section, name)
+						}
+						if errPOSIX == nil && pPOSIX != "" && pPOSIX != "." {
+							recordTargets("VLT007", "MCP server", section+"."+name+" (envFile)", []extractedTarget{{path: pPOSIX}}, nil, false)
+						}
+						if errWin == nil && pWin != "" && pWin != "." {
+							recordTargets("VLT007", "MCP server", section+"."+name+" (envFile)", []extractedTarget{{path: pWin}}, nil, true)
+						}
+						// Also track relative envFile under child-process cwd when it differs
+						// from baseDir for agents that resolve envFile relative to cwd.
+						if srvDirPOSIX != baseDir {
+							if cPOSIX, errCP := resolveEffectiveBaseDirWithWS(ef, srvDirPOSIX, wsRoot, false); errCP == nil && cPOSIX != "" && cPOSIX != "." && cPOSIX != pPOSIX {
+								recordTargets("VLT007", "MCP server", section+"."+name+" (envFile)", []extractedTarget{{path: cPOSIX}}, nil, false)
+							}
+						}
+						if srvDirWin != baseDir {
+							if cWin, errCW := resolveEffectiveBaseDirWithWS(ef, srvDirWin, wsRoot, true); errCW == nil && cWin != "" && cWin != "." && cWin != pWin {
+								recordTargets("VLT007", "MCP server", section+"."+name+" (envFile)", []extractedTarget{{path: cWin}}, nil, true)
+							}
+						}
+					}
+				}
 				if args, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
 					addArgs("VLT007", "MCP server", section+"."+name, args, srvDirPOSIX, wsRoot, true, false, true)
 					addArgs("VLT007", "MCP server", section+"."+name, args, srvDirWin, wsRoot, true, true)
@@ -393,6 +447,9 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				}
 			}
 		}
+	}
+	extractMCPServersFromMap := func(root map[string]any, wsRoot string) {
+		extractMCPServersFromMapWithBase(root, wsRoot, wsRoot)
 	}
 	extractRiskyEnvTargets := func(ruleID, trigger, hookPrefix string, envMap map[string]any, baseDir, wsRoot string, platformOnlyWin, platformOnlyPOSIX bool) {
 		if len(envMap) == 0 {
@@ -515,178 +572,8 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 		}
 
 	case lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||
-		lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json"):
-		var doc any
-		if err := decodeJSONC(data, &doc); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", norm, err)
-		}
-		wsRoot := workspaceRootForDotDir(norm, ".vscode")
-		topContainer := map[string]any{}
-		if rootMap, ok := doc.(map[string]any); ok {
-			topContainer = rootMap
-			if tasksMap, ok := rootMap["tasks"].(map[string]any); ok {
-				topContainer = tasksMap
-			}
-			// Also watch repository-local executable paths configured by risky workspace
-			// settings (e.g. git.path, python.defaultInterpreterPath, terminal.integrated.profiles.*,
-			// terminal.integrated.automationProfile.*, terminal.integrated.env.*, go.alternateTools,
-			// typescript.tsdk, eslint.runtime, prettier.prettierPath, rust-analyzer.server.path, mcp).
-			if lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") {
-				extractProfileObj := func(key string, prof map[string]any, isWin, isPOSIX bool) {
-					if prof == nil {
-						return
-					}
-					var pPaths []string
-					switch px := prof["path"].(type) {
-					case string:
-						if strings.TrimSpace(px) != "" {
-							pPaths = append(pPaths, strings.TrimSpace(px))
-						}
-					case []any:
-						for _, item := range px {
-							if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-								pPaths = append(pPaths, strings.TrimSpace(s))
-							}
-						}
-					}
-					var pArgs []string
-					if argsArr, ok := prof["args"].([]any); ok {
-						for _, a := range argsArr {
-							if s, ok := a.(string); ok {
-								pArgs = append(pArgs, s)
-							}
-						}
-					} else if argsStr, ok := prof["args"].(string); ok && strings.TrimSpace(argsStr) != "" {
-						pArgs = splitShellTokens(argsStr, isWin)
-					}
-					for _, pp := range pPaths {
-						argv := append([]string{pp}, pArgs...)
-						if isWin {
-							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, true)
-						} else if isPOSIX {
-							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, false)
-						} else {
-							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, false, true)
-							addArgs("VLT006", "VS Code workspace setting", key, argv, wsRoot, wsRoot, true, true)
-						}
-					}
-					if envSub, ok := prof["env"].(map[string]any); ok {
-						extractRiskyEnvTargets("VLT006", "VS Code workspace setting", key+".env.", envSub, wsRoot, wsRoot, isWin, isPOSIX)
-					}
-				}
-
-				for _, key := range riskyVSCodeSettingKeys {
-					val, exists := rootMap[key]
-					if !exists || val == nil {
-						continue
-					}
-					isWin := strings.HasSuffix(key, ".windows")
-					isPOSIX := strings.HasSuffix(key, ".linux") || strings.HasSuffix(key, ".osx")
-					if strings.HasPrefix(key, "terminal.integrated.env.") {
-						if envMap, ok := val.(map[string]any); ok {
-							extractRiskyEnvTargets("VLT006", "VS Code workspace setting", key+".", envMap, wsRoot, wsRoot, isWin, isPOSIX)
-						}
-						continue
-					}
-					if strings.HasPrefix(key, "terminal.integrated.automationProfile.") {
-						if prof, ok := val.(map[string]any); ok {
-							extractProfileObj(key, prof, isWin, isPOSIX)
-						}
-						continue
-					}
-					if strings.HasPrefix(key, "terminal.integrated.profiles.") {
-						if profs, ok := val.(map[string]any); ok {
-							pNames := make([]string, 0, len(profs))
-							for pn := range profs {
-								pNames = append(pNames, pn)
-							}
-							sort.Strings(pNames)
-							for _, pn := range pNames {
-								if prof, ok := profs[pn].(map[string]any); ok {
-									extractProfileObj(key+"."+pn, prof, isWin, isPOSIX)
-								}
-							}
-						}
-						continue
-					}
-					if key == "go.alternateTools" {
-						if tools, ok := val.(map[string]any); ok {
-							tNames := make([]string, 0, len(tools))
-							for tn := range tools {
-								tNames = append(tNames, tn)
-							}
-							sort.Strings(tNames)
-							for _, tn := range tNames {
-								if ep, ok := tools[tn].(string); ok && strings.TrimSpace(ep) != "" {
-									addArgs("VLT006", "VS Code workspace setting", key+"."+tn, []string{strings.TrimSpace(ep)}, wsRoot, wsRoot, true, false, true)
-									addArgs("VLT006", "VS Code workspace setting", key+"."+tn, []string{strings.TrimSpace(ep)}, wsRoot, wsRoot, true, true)
-								}
-							}
-						}
-						continue
-					}
-
-					var execPaths []string
-					switch x := val.(type) {
-					case string:
-						if strings.TrimSpace(x) != "" {
-							execPaths = append(execPaths, strings.TrimSpace(x))
-						}
-					case []any:
-						for _, item := range x {
-							if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-								execPaths = append(execPaths, strings.TrimSpace(s))
-							}
-						}
-					}
-					for _, ep := range execPaths {
-						switch {
-						case isWin:
-							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, true)
-						case isPOSIX:
-							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, false)
-						default:
-							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, false, true)
-							addArgs("VLT006", "VS Code workspace setting", key, []string{ep}, wsRoot, wsRoot, true, true)
-						}
-						// Directory-valued settings (e.g. python.defaultInterpreterPath: "${workspaceFolder}/.venv",
-						// go.goroot, eslint.nodePath, typescript.tsdk) execute platform-specific binaries beneath the directory.
-						trimmedEP := strings.TrimRight(ep, `/\`)
-						if trimmedEP != "" {
-							switch key {
-							case "python.defaultInterpreterPath", "python.pythonPath":
-								for _, sub := range []string{"/bin/python", "/bin/python3", "/python", "/python3"} {
-									addArgs("VLT006", "VS Code workspace setting", key, []string{trimmedEP + sub}, wsRoot, wsRoot, true, false, true)
-								}
-								for _, sub := range []string{`\Scripts\python.exe`, `\python.exe`, `\Scripts\python.cmd`, `\Scripts\python.bat`} {
-									addArgs("VLT006", "VS Code workspace setting", key, []string{trimmedEP + sub}, wsRoot, wsRoot, true, true)
-								}
-							case "go.goroot":
-								addArgs("VLT006", "VS Code workspace setting", key, []string{trimmedEP + "/bin/go"}, wsRoot, wsRoot, true, false, true)
-								addArgs("VLT006", "VS Code workspace setting", key, []string{trimmedEP + `\bin\go.exe`}, wsRoot, wsRoot, true, true)
-							case "eslint.nodePath":
-								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + "/eslint"}, wsRoot, wsRoot, true, false, true)
-								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + `\eslint`}, wsRoot, wsRoot, true, true)
-							case "typescript.tsdk":
-								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + "/tsserver.js"}, wsRoot, wsRoot, true, false, true)
-								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP + `\tsserver.js`}, wsRoot, wsRoot, true, true)
-							case "prettier.prettierPath":
-								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP}, wsRoot, wsRoot, true, false, true)
-								addArgs("VLT006", "VS Code workspace setting", key, []string{"node", trimmedEP}, wsRoot, wsRoot, true, true)
-							}
-						}
-					}
-				}
-				if mcpMap, ok := rootMap["mcp"].(map[string]any); ok && len(mcpMap) > 0 {
-					extractMCPServersFromMap(mcpMap, wsRoot)
-				}
-				if mcpServers, ok := rootMap["mcp.servers"].(map[string]any); ok && len(mcpServers) > 0 {
-					extractMCPServersFromMap(map[string]any{"servers": mcpServers}, wsRoot)
-				}
-			}
-		}
-		allTasks := enumerateVSCodeTasks(doc)
-		tasksByLabel := indexVSCodeTasksFromList(allTasks)
+		lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") ||
+		isVSCodeWorkspacePath(base):
 		addDelegatedPkgRef := func(ruleID, trigger, hookName, pkgDir, manager, scriptName string, extraArgs []string, caseInsensitive, isContainer bool, dcBaseDir, dcWsTarget, dcWsSource string, dcExtra []DevcontainerExtraMount) {
 			if scriptName == "" {
 				return
@@ -721,100 +608,71 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				DevcontainerExtraMounts:     dcExtra,
 			})
 		}
-		extractTaskObj := func(x map[string]any, label string) {
-			variants, varErr := resolveVSCodeTaskVariants(topContainer, x, wsRoot)
-			if varErr != nil && coverageErr == nil {
-				coverageErr = varErr
-			}
-			for _, variant := range variants {
-				hookLabel := "task " + label + variant.suffix
-				if variant.shellExec != "" {
-					addArgs("VLT006", "VS Code folderOpen", hookLabel+" (shell.executable)", []string{variant.shellExec}, variant.cwd, wsRoot, true, variant.windowsSep, variant.allowWinFallback)
+		sink := &vsCodeHookSink{
+			norm:               norm,
+			opts:               opts,
+			addCmd:             addCmd,
+			addArgs:            addArgs,
+			addCmdWithPkgMode:  addCmdWithPkgMode,
+			addArgsWithPkgMode: addArgsWithPkgMode,
+			addDelegatedPkgRef: addDelegatedPkgRef,
+			extractMCP:         extractMCPServersFromMapWithBase,
+			extractRiskyEnv:    extractRiskyEnvTargets,
+			hasBunCall:         hasBunCall,
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
 				}
-				if variant.taskType == "npm" && variant.npmScript != "" {
-					npmDir := variant.cwd
-					if variant.npmPath != "" {
-						resolvedNPMDir, dirErr := resolveEffectiveBaseDir(variant.npmPath, wsRoot, variant.windowsSep)
-						if dirErr != nil {
-							if !(variant.allowWinFallback && strings.Contains(variant.npmPath, `\`)) && coverageErr == nil {
-								coverageErr = dirErr
-							}
-						} else {
-							npmDir = resolvedNPMDir
-						}
-					}
-					addDelegatedPkgRef("VLT006", "VS Code folderOpen", hookLabel, npmDir, "npm", variant.npmScript, nil, variant.windowsSep, false, "", "", "", nil)
-				}
-				var calls []delegatedNPMCall
-				var shs, nopts []string
-				var hasDyn bool
-				if len(variant.argv) > 0 {
-					calls, shs, nopts, hasDyn = extractDelegatedNPMScriptsFromArgs(variant.argv, nil, variant.execForm, variant.windowsSep)
-					deferBun := opts.DeferDelegatedBunCheck && hasBunCall(calls)
-					addArgsWithPkgMode("VLT006", "VS Code folderOpen", hookLabel, variant.argv, variant.cwd, wsRoot, variant.execForm, variant.windowsSep, variant.allowWinFallback, deferBun)
-				} else if variant.cmdStr != "" {
-					calls, shs, nopts, hasDyn = extractDelegatedNPMScripts(variant.cmdStr, nil, 0, variant.windowsSep)
-					deferBun := opts.DeferDelegatedBunCheck && hasBunCall(calls)
-					addCmdWithPkgMode("VLT006", "VS Code folderOpen", hookLabel, variant.cmdStr, variant.cwd, wsRoot, variant.windowsSep, variant.allowWinFallback, deferBun)
-				}
-				if hasDyn && coverageErr == nil {
-					coverageErr = fmt.Errorf("VS Code %s delegates via workspace, prefix, or dynamic npm script selector", hookLabel)
-				}
-				for _, shPath := range shs {
-					if strings.Contains(shPath, "$") || strings.HasPrefix(shPath, "~") {
-						if coverageErr == nil {
-							coverageErr = fmt.Errorf("VS Code %s configures unresolvable --script-shell", hookLabel)
-						}
-						continue
-					}
-					addArgs("VLT006", "VS Code folderOpen", hookLabel+" (--script-shell)", []string{shPath}, variant.cwd, wsRoot, true, variant.windowsSep, variant.allowWinFallback)
-				}
-				for _, optVal := range nopts {
-					preloads, unres := extractNodePreloadTargets(optVal, variant.windowsSep)
-					if unres && coverageErr == nil {
-						coverageErr = fmt.Errorf("VS Code %s configures unresolvable --node-options preload", hookLabel)
-					}
-					for _, preload := range preloads {
-						addArgs("VLT006", "VS Code folderOpen", hookLabel+" (--node-options)", []string{"node", preload}, variant.cwd, wsRoot, true, variant.windowsSep, variant.allowWinFallback)
-					}
-				}
-				for _, c := range calls {
-					addDelegatedPkgRef("VLT006", "VS Code folderOpen", hookLabel, variant.cwd, c.manager, c.name, c.extraArgs, variant.windowsSep, false, "", "", "", nil)
-				}
-			}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
 		}
-		// Deduplicate shared dependsOn labels globally across all folderOpen roots so
-		// shared task graphs stay strictly O(tasks) instead of quadratic.
-		globalDepVisited := map[string]bool{}
-		var depQueue []string
-		for _, x := range allTasks {
-			if !hasFolderOpenRunOn(x) {
-				continue
+		if isVSCodeWorkspacePath(base) {
+			if err := extractVSCodeWorkspaceHookRefs(sink, data); err != nil {
+				return nil, err
 			}
-			label, _ := x["label"].(string)
-			if label == "" {
-				label = "folderOpen task"
-			}
-			extractTaskObj(x, label)
-			for _, depLbl := range extractTaskDependsOnLabels(x) {
-				if !globalDepVisited[depLbl] {
-					globalDepVisited[depLbl] = true
-					depQueue = append(depQueue, depLbl)
-				}
-			}
+			break
 		}
-		for len(depQueue) > 0 && !refCountExceeded {
-			depLbl := depQueue[0]
-			depQueue = depQueue[1:]
-			for _, depTask := range tasksByLabel[depLbl] {
-				extractTaskObj(depTask, "dependsOn:"+depLbl)
-				for _, next := range extractTaskDependsOnLabels(depTask) {
-					if !globalDepVisited[next] {
-						globalDepVisited[next] = true
-						depQueue = append(depQueue, next)
+		var doc any
+		if err := decodeJSONC(data, &doc); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", norm, err)
+		}
+		wsRoot := workspaceRootForDotDir(norm, ".vscode")
+		rootMap, ok := doc.(map[string]any)
+		if !ok || rootMap == nil {
+			return nil, fmt.Errorf("parse %s: expected JSON object", norm)
+		}
+		if lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") {
+			settingsTree, err := normalizeVSCodeSettingsTree(rootMap)
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", norm, err)
+			}
+			extractVSCodeSettingsHookRefs(sink, settingsTree, wsRoot, wsRoot)
+			if rawTasks, has := settingsTree["tasks"]; has && rawTasks != nil {
+				var tasksDoc map[string]any
+				switch t := rawTasks.(type) {
+				case map[string]any:
+					tasksDoc = t
+				case []any:
+					tasksDoc = map[string]any{"tasks": t}
+				}
+				if tasksDoc != nil {
+					normTasks, err := normalizeVSCodeTaskContainer(tasksDoc)
+					if err != nil {
+						return nil, fmt.Errorf("parse %s: %w", norm, err)
 					}
+					extractVSCodeTasksHookRefs(sink, normTasks, normTasks, wsRoot, wsRoot)
 				}
 			}
+		} else {
+			normTasks, err := normalizeVSCodeTaskContainer(rootMap)
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", norm, err)
+			}
+			topContainer := normTasks
+			if tasksMap, ok := normTasks["tasks"].(map[string]any); ok {
+				topContainer = tasksMap
+			}
+			extractVSCodeTasksHookRefs(sink, normTasks, topContainer, wsRoot, wsRoot)
 		}
 
 	case isMCPConfigPath(lower, base):
@@ -2241,6 +2099,10 @@ type vsCodeTaskVariant struct {
 }
 
 func resolveVSCodeTaskVariants(topContainer, task map[string]any, wsRoot string) ([]vsCodeTaskVariant, error) {
+	return resolveVSCodeTaskVariantsWithWS(topContainer, task, wsRoot, wsRoot)
+}
+
+func resolveVSCodeTaskVariantsWithWS(topContainer, task map[string]any, baseDir, wsRoot string) ([]vsCodeTaskVariant, error) {
 	extractCWD := func(m map[string]any) string {
 		if m == nil {
 			return ""
@@ -2275,7 +2137,7 @@ func resolveVSCodeTaskVariants(topContainer, task map[string]any, wsRoot string)
 		npmScript := ""
 		npmPath := ""
 		shellExec := ""
-		cwd := wsRoot
+		cwd := baseDir
 		for _, layer := range []map[string]any{topContainer, topOS, task, taskOS} {
 			if layer == nil {
 				continue
@@ -2299,14 +2161,14 @@ func resolveVSCodeTaskVariants(topContainer, task map[string]any, wsRoot string)
 				shellExec = se
 			}
 			if c := extractCWD(layer); c != "" {
-				resolvedCWD, err := resolveEffectiveBaseDir(c, wsRoot, winSep)
+				resolvedCWD, err := resolveEffectiveBaseDirWithWS(c, baseDir, wsRoot, winSep)
 				if err != nil {
 					// On a generic task that also runs on Windows, a backslash cwd such as
 					// `.\win-tools` is valid for the Windows variant; only fail closed if
 					// it cannot be resolved on Windows either.
 					if fallbackOnWin && strings.Contains(c, `\`) {
-						if _, winErr := resolveEffectiveBaseDir(c, wsRoot, true); winErr == nil {
-							cwd = wsRoot
+						if _, winErr := resolveEffectiveBaseDirWithWS(c, baseDir, wsRoot, true); winErr == nil {
+							cwd = baseDir
 							continue
 						}
 					}
@@ -2435,23 +2297,27 @@ func structuredCommandAndArgs(cmdVal, argsVal any, execForm bool) ([]string, boo
 }
 
 func resolveEffectiveBaseDir(cwdRaw, wsRoot string, windowsSep bool) (string, error) {
+	return resolveEffectiveBaseDirWithWS(cwdRaw, wsRoot, wsRoot, windowsSep)
+}
+
+func resolveEffectiveBaseDirWithWS(cwdRaw, baseDir, wsRoot string, windowsSep bool) (string, error) {
 	s := strings.TrimSpace(cwdRaw)
 	if s == "" || s == "." {
-		return wsRoot, nil
+		return baseDir, nil
 	}
 	if expanded, hadVar := expandWorkspaceVar(s); hadVar {
 		if p, ok := resolveLocalRepoPath(expanded, wsRoot, windowsSep); ok {
 			return p, nil
 		}
-		return wsRoot, fmt.Errorf("hook working directory %q could not be resolved within repository", cwdRaw)
+		return baseDir, fmt.Errorf("hook working directory %q could not be resolved within repository", cwdRaw)
 	}
 	if s == "${workspaceFolder}" || s == "${workspaceRoot}" || s == "${containerWorkspaceFolder}" {
 		return wsRoot, nil
 	}
-	if p, ok := resolveLocalRepoPath(s, wsRoot, windowsSep); ok {
+	if p, ok := resolveLocalRepoPath(s, baseDir, windowsSep); ok {
 		return p, nil
 	}
-	return wsRoot, fmt.Errorf("hook working directory %q could not be resolved within repository", cwdRaw)
+	return baseDir, fmt.Errorf("hook working directory %q could not be resolved within repository", cwdRaw)
 }
 
 func workspaceRootForDotDir(normPath, dotDir string) string {

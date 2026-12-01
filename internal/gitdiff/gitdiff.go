@@ -481,6 +481,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	touchedFiles := make(map[string]bool, len(changed))
 	activatedCargoTOMLs := make(map[string]bool)
 	activatedPNPMFiles := make(map[string]bool)
+	activatedWSFolders := make(map[string]bool)
 	touchedNPMLockDirs := make(map[string]bool)
 	touchedCargoDirs := make(map[string]bool)
 	touchedPNPMSelectorDirs := make(map[string]string)
@@ -526,6 +527,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			}
 			if isCargoConfigFile(ch.newPath) {
 				touchedCargoDirs[path.Dir(ch.newPath)] = true
+			}
+			if isVSCodeWorkspaceRelPath(ch.newPath) {
+				precollectActivatedVSCodeWorkspaceFolders(rx, effectiveBase, rng.Head, ch.status, ch.oldPath, ch.newPath, symlinkSet, activatedWSFolders)
 			}
 		}
 		if ch.status == "D" || (ch.status == "R" && ch.oldPath != "" && ch.oldPath != ch.newPath) {
@@ -630,6 +634,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			}
 		}
 	}
+
+	activatedWSState := finalizeActivatedVSCodeFolders(activatedWSFolders)
 
 	for _, ch := range changed {
 		// Handle deletion AND rename-away of security-relevant files/lockfiles/policy.
@@ -916,7 +922,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		// Only subtract pre-existing findings when the file stayed at the SAME path and
 		// was not previously shadowed (e.g. .cargo/config.toml activated by deleting .cargo/config,
 		// or .pnpmfile.cjs activated by deleting .pnpmfile.mjs).
-		if ch.oldPath == ch.newPath && len(baseData) > 0 && !activatedCargoTOMLs[ch.newPath] && !activatedPNPMFiles[ch.newPath] {
+		if ch.oldPath == ch.newPath && len(baseData) > 0 && !activatedCargoTOMLs[ch.newPath] && !activatedPNPMFiles[ch.newPath] && !isActivatedVSCodeFolderManifest(ch.newPath, activatedWSState) {
 			baseFindings = scanner.ScanFile(ch.oldPath, baseData)
 		}
 		if strings.EqualFold(path.Base(ch.newPath), ".npmrc") {
@@ -1496,6 +1502,10 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				})
 			}
 		}
+	}
+
+	if len(activatedWSState.dirs) > 0 || activatedWSState.overflow {
+		res.NewFindings = append(res.NewFindings, inspectActivatedVSCodeWorkspaceFolders(rx, rng.Head, symlinkSet, submoduleSet, modifiedFiles, activatedWSState)...)
 	}
 
 	// Surface edits, deletions, renames, or symlink retargets affecting repository-local

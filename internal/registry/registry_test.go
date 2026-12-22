@@ -744,13 +744,16 @@ func TestPrivatePackagesSkippedBeforeNetworkLookups(t *testing.T) {
 	onlyPrivate := []lockfile.Package{
 		{Ecosystem: lockfile.EcosystemNPM, Name: "@corp/secret-internal", Version: "1.0.0", File: "package-lock.json"},
 	}
-	got := client.CheckPackages(context.Background(), onlyPrivate, CheckOptions{
+	got, stats := client.CheckPackagesWithStats(context.Background(), onlyPrivate, CheckOptions{
 		MinAge:        7 * 24 * time.Hour,
 		IsPrivate:     isPrivate,
 		OnPrivateSkip: func(lockfile.Package) { skipped++ },
 	})
 	if len(got) != 0 || skipped != 1 {
 		t.Fatalf("expected 0 findings and 1 private skip, got findings=%+v skipped=%d", got, skipped)
+	}
+	if stats != (CheckStats{PrivateSkipped: 1}) {
+		t.Fatalf("private-only package counts: %+v", stats)
 	}
 	if depsCalls.Load() != 0 || osvCalls.Load() != 0 || npmCalls.Load() != 0 {
 		t.Fatalf("private-only check must make zero network calls (deps=%d osv=%d npm=%d)", depsCalls.Load(), osvCalls.Load(), npmCalls.Load())
@@ -762,13 +765,16 @@ func TestPrivatePackagesSkippedBeforeNetworkLookups(t *testing.T) {
 		{Ecosystem: lockfile.EcosystemNPM, Name: "@corp/secret-internal", Version: "1.0.0", File: "package-lock.json"},
 		{Ecosystem: lockfile.EcosystemNPM, Name: "chalk", Version: "5.3.0", File: "package-lock.json"},
 	}
-	got2 := client.CheckPackages(context.Background(), mixed, CheckOptions{
+	got2, stats := client.CheckPackagesWithStats(context.Background(), mixed, CheckOptions{
 		MinAge:        7 * 24 * time.Hour,
 		IsPrivate:     isPrivate,
 		OnPrivateSkip: func(lockfile.Package) { skipped++ },
 	})
 	if len(got2) != 0 || skipped != 1 {
 		t.Fatalf("expected 0 findings and 1 skip on mixed list, got findings=%+v skipped=%d", got2, skipped)
+	}
+	if stats != (CheckStats{PrivateSkipped: 1, Eligible: 1}) || depsCalls.Load() != 1 || osvCalls.Load() != 1 {
+		t.Fatalf("mixed lookup counts: %+v, deps=%d osv=%d", stats, depsCalls.Load(), osvCalls.Load())
 	}
 	if leakedPrivate.Load() {
 		t.Fatalf("private package name leaked into deps.dev or OSV request!")

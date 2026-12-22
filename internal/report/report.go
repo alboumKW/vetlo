@@ -21,6 +21,8 @@ type CheckStatus struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+const noEligiblePackages = "no packages eligible for public lookup"
+
 type Summary struct {
 	Tool                   string                 `json:"tool"`
 	Version                string                 `json:"version"`
@@ -32,6 +34,7 @@ type Summary struct {
 	SkippedDirs            []string               `json:"skipped_dirs,omitempty"`
 	Packages               int                    `json:"packages_checked"`
 	PrivatePackagesSkipped int                    `json:"private_packages_skipped,omitempty"`
+	NoEligiblePackages     bool                   `json:"-"`
 	MinAge                 string                 `json:"min_age"`
 	Offline                bool                   `json:"offline"`
 	SkipOSV                bool                   `json:"skip_osv"`
@@ -233,6 +236,8 @@ func BuildCheckCoverage(sum Summary, rawFindings []finding.Finding) map[string]C
 		}
 	}
 
+	// Raw counts can include duplicate installations and non-registry sources.
+	noLookups := sum.NoEligiblePackages || sum.Packages == sum.PrivatePackagesSkipped
 	cooldownStatus := CheckStatus{Status: "ran"}
 	switch {
 	case sum.Offline:
@@ -241,6 +246,8 @@ func BuildCheckCoverage(sum Summary, rawFindings []finding.Finding) map[string]C
 		cooldownStatus = CheckStatus{Status: "skipped", Reason: "disabled (--min-age 0)"}
 	case hasAgeUnverified:
 		cooldownStatus = CheckStatus{Status: "partial", Reason: "some package release ages could not be verified online"}
+	case noLookups:
+		cooldownStatus = CheckStatus{Status: "skipped", Reason: noEligiblePackages}
 	}
 
 	osvStatus := CheckStatus{Status: "ran"}
@@ -251,6 +258,8 @@ func BuildCheckCoverage(sum Summary, rawFindings []finding.Finding) map[string]C
 		osvStatus = CheckStatus{Status: "skipped", Reason: "disabled (--skip-osv)"}
 	case hasOSVFailed:
 		osvStatus = CheckStatus{Status: "failed", Reason: "OSV verification failed"}
+	case noLookups:
+		osvStatus = CheckStatus{Status: "skipped", Reason: noEligiblePackages}
 	}
 
 	return map[string]CheckStatus{
@@ -318,6 +327,9 @@ func undisclosedIncompleteChecks(sum Summary) []string {
 		case "failed", "partial":
 			out = append(out, fmt.Sprintf("%s=%s", name, st.Status))
 		case "skipped":
+			if st.Reason == noEligiblePackages {
+				continue
+			}
 			if name == "cooldown" && (sum.Offline || isCooldownDisabled(sum.MinAge)) {
 				continue
 			}
@@ -543,7 +555,7 @@ func RenderMarkdown(w io.Writer, sum Summary) error {
 	}
 	for _, name := range orderedCheckNames(sum.Checks) {
 		st := sum.Checks[name]
-		if st.Status != "failed" && st.Status != "partial" {
+		if st.Status != "failed" && st.Status != "partial" && st.Reason != noEligiblePackages {
 			continue
 		}
 		if st.Reason != "" {
@@ -845,13 +857,17 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 		if st.Reason != "" {
 			msg += " (" + st.Reason + ")"
 		}
-		// Keep level="warning" (never "error") with executionSuccessful=true so both
-		// SARIF 2.1.0 section 3.20.14 and GitHub Code Scanning accept the upload.
+		// No applicable packages is informational. Keep all coverage notifications
+		// below "error" because the invocation completed successfully.
+		level := "warning"
+		if st.Reason == noEligiblePackages {
+			level = "note"
+		}
 		notifications = append(notifications, map[string]any{
 			"descriptor": map[string]string{
 				"id": notifID,
 			},
-			"level": "warning",
+			"level": level,
 			"message": map[string]string{
 				"text": msg,
 			},
@@ -866,7 +882,7 @@ func RenderSARIF(w io.Writer, sum Summary) error {
 				"text": coverageNotificationDescription(name),
 			},
 			"defaultConfiguration": map[string]string{
-				"level": "warning",
+				"level": level,
 			},
 		})
 	}

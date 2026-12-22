@@ -72,7 +72,20 @@ type CheckOptions struct {
 }
 
 func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opts CheckOptions) []finding.Finding {
+	findings, _ := c.CheckPackagesWithStats(ctx, pkgs, opts)
+	return findings
+}
+
+// CheckStats counts package identities per lockfile after deduplication.
+// Cached release times still count toward online check coverage.
+type CheckStats struct {
+	PrivateSkipped int
+	Eligible       int
+}
+
+func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Package, opts CheckOptions) ([]finding.Finding, CheckStats) {
 	var findings []finding.Finding
+	var stats CheckStats
 
 	// Rule VLT004: non-standard registry / tarball / git source / spoofed URL / source swap works even offline.
 	for _, p := range pkgs {
@@ -331,7 +344,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 	}
 
 	if opts.Offline || len(pkgs) == 0 {
-		return findings
+		return findings, stats
 	}
 
 	// Exclude private_packages BEFORE making any public deps.dev, registry, or OSV request
@@ -403,6 +416,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 		}
 		if opts.IsPrivate != nil && opts.IsPrivate(string(p.Ecosystem), p.Name) {
 			seenLookup[dedupKey] = -1
+			stats.PrivateSkipped++
 			if opts.OnPrivateSkip != nil {
 				opts.OnPrivateSkip(p)
 			}
@@ -415,7 +429,13 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 		lookupPkgs[idx].Integrity = sb.String()
 	}
 	if len(lookupPkgs) == 0 {
-		return findings
+		return findings, stats
+	}
+	// A later copy of the same package may supply a public registry identity.
+	for _, p := range lookupPkgs {
+		if !isUnsafePublicLookup(p) {
+			stats.Eligible++
+		}
 	}
 
 	now := c.Now()
@@ -795,7 +815,7 @@ func (c *Client) CheckPackages(ctx context.Context, pkgs []lockfile.Package, opt
 	}
 
 	_ = c.Cache.SaveContext(ctx)
-	return findings
+	return findings, stats
 }
 
 func formatAge(d time.Duration) string {

@@ -466,8 +466,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	// Batch symlink and submodule lookup (one ls-tree or ls-files -s call instead of one per file).
 	symlinkSet := map[string]bool{}
 	submoduleSet := map[string]bool{}
+	var treeManifests []manifestQueueItem
 	if rng.Head != "" {
-		symlinkSet, submoduleSet, err = listTreeSpecialEntriesAtRef(rx, rng.Head)
+		symlinkSet, submoduleSet, treeManifests, err = listTreeSpecialEntriesAtRef(rx, rng.Head, len(changed) > 0)
 		if err != nil {
 			return res, fmt.Errorf("inspect tree entries at %s: %w", rng.Head, err)
 		}
@@ -1581,7 +1582,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	if len(touchedFiles) > 0 {
 		var baseSymlinkSet map[string]bool
 		if effectiveBase != "" {
-			bs, _, err := listTreeSpecialEntriesAtRef(rx, effectiveBase)
+			bs, _, _, err := listTreeSpecialEntriesAtRef(rx, effectiveBase, false)
 			if err != nil {
 				return res, fmt.Errorf("inspect baseline tree entries at %s: %w", effectiveBase, err)
 			}
@@ -1594,7 +1595,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			}
 		}
 
-		hookManifests, discoveryFindings, err := listHookManifests(rx, rng.Head, symlinkSet)
+		manifestQueue, discoveryFindings, err := listHookManifests(rx, rng.Head, symlinkSet, treeManifests)
 		if err != nil {
 			res.NewFindings = append(res.NewFindings, finding.Finding{
 				RuleID:   "VLT014",
@@ -1657,16 +1658,10 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		scopeCache := map[pkgScopeCacheKey]nodePkgScopeMeta{}
 		var pyHookResolver *pythonHookResolver
 
-		type manifestQueueItem struct {
-			path         string
-			isYarnDotEnv bool
-		}
-		manifestQueue := make([]manifestQueueItem, 0, len(hookManifests))
 		seenDynamicYarnEnv := map[string]bool{}
-		for _, mp := range hookManifests {
-			manifestQueue = append(manifestQueue, manifestQueueItem{path: mp})
-			if strings.EqualFold(path.Base(mp), ".env.yarn") {
-				seenDynamicYarnEnv[mp] = true
+		for _, m := range manifestQueue {
+			if strings.EqualFold(path.Base(m.path), ".env.yarn") {
+				seenDynamicYarnEnv[m.path] = true
 			}
 		}
 		const maxDynamicYarnEnvFiles = 64
@@ -1751,6 +1746,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			return baseDynamicYarnEnv
 		}
 
+		var batch manifestBatch
 		for qi := 0; qi < len(manifestQueue); qi++ {
 			manifestPath := manifestQueue[qi].path
 			isDynamicYarnEnv := manifestQueue[qi].isYarnDotEnv
@@ -1762,7 +1758,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					continue
 				}
 			}
-			data, readErr := readFileAt(rx, rng.Head, manifestPath, maxDiffFileBytes)
+			data, readErr := batch.read(rx, rng.Head, manifestQueue[qi:])
 			if readErr != nil {
 				if rng.Head == "" && errors.Is(readErr, os.ErrNotExist) {
 					continue
@@ -2368,9 +2364,8 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 // (or tracked + untracked non-ignored files in the working tree when headRef == ""),
 // reporting symlinked manifests AND symlinked hook configuration directories
 // (scanner.HookConfigDirNames()) as coverage findings.
-func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) ([]string, []finding.Finding, error) {
+func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, manifests []manifestQueueItem) ([]manifestQueueItem, []finding.Finding, error) {
 	workTreeRoot := rx.repoDir
-	var manifests []string
 	var covFindings []finding.Finding
 	seenCov := map[string]bool{}
 	addCov := func(p, title string) {
@@ -2403,21 +2398,7 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) 
 			}
 		}
 
-		out, err := rx.runGit("ls-tree", "-r", "--name-only", "-z", headRef)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, raw := range bytes.Split(out, []byte{0}) {
-			if len(raw) == 0 {
-				continue
-			}
-			p := filepath.ToSlash(string(raw))
-			if symlinkSet[p] || !scanner.IsHookManifest(p) {
-				continue
-			}
-			manifests = append(manifests, p)
-		}
-		sort.Strings(manifests)
+		sort.Slice(manifests, func(i, j int) bool { return manifests[i].path < manifests[j].path })
 		return manifests, covFindings, nil
 	}
 
@@ -2460,12 +2441,12 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool) 
 				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
 				continue
 			}
-			manifests = append(manifests, p)
+			manifests = append(manifests, manifestQueueItem{path: p})
 		}
 	}
 	collect(tracked)
 	collect(untracked)
-	sort.Strings(manifests)
+	sort.Slice(manifests, func(i, j int) bool { return manifests[i].path < manifests[j].path })
 	return manifests, covFindings, nil
 }
 
@@ -2837,10 +2818,10 @@ func readSymlinkTargetNoFollow(rx repoExec, headRef, relLink string) (string, er
 	return target, nil
 }
 
-func listTreeSpecialEntriesAtRef(rx repoExec, ref string) (symlinks map[string]bool, submodules map[string]bool, err error) {
+func listTreeSpecialEntriesAtRef(rx repoExec, ref string, collectManifests bool) (symlinks map[string]bool, submodules map[string]bool, manifests []manifestQueueItem, err error) {
 	out, err := rx.runGit("ls-tree", "-r", "-z", ref)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	symlinks = map[string]bool{}
 	submodules = map[string]bool{}
@@ -2859,11 +2840,19 @@ func listTreeSpecialEntriesAtRef(rx repoExec, ref string) (symlinks map[string]b
 		switch {
 		case bytes.HasPrefix(entry, []byte("120000 ")):
 			symlinks[p] = true
+			continue
 		case bytes.HasPrefix(entry, []byte("160000 ")):
 			submodules[p] = true
 		}
+		if collectManifests && scanner.IsHookManifest(p) {
+			m := manifestQueueItem{path: filepath.ToSlash(p)}
+			if m.path == p {
+				m.oid = regularBlobOID(entry[:tab])
+			}
+			manifests = append(manifests, m)
+		}
 	}
-	return symlinks, submodules, nil
+	return symlinks, submodules, manifests, nil
 }
 
 func listWorkingTreeSpecialEntries(rx repoExec) (symlinks map[string]bool, submodules map[string]bool, err error) {
@@ -3085,6 +3074,10 @@ func readFileAt(rx repoExec, ref, relPath string, maxBytes int64) ([]byte, error
 }
 
 func runGitInDirCtx(ctx context.Context, repoDir *safefs.Dir, maxBytes int64, args ...string) ([]byte, error) {
+	return runGitInputInDirCtx(ctx, repoDir, nil, maxBytes, args...)
+}
+
+func runGitInputInDirCtx(ctx context.Context, repoDir *safefs.Dir, stdin io.Reader, maxBytes int64, args ...string) ([]byte, error) {
 	if repoDir == nil {
 		return nil, fmt.Errorf("verified repository handle unavailable")
 	}
@@ -3100,6 +3093,7 @@ func runGitInDirCtx(ctx context.Context, repoDir *safefs.Dir, maxBytes int64, ar
 	cmd := exec.CommandContext(cmdCtx, "git", safeArgs...)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = hardenedGitEnv(os.Environ())
+	cmd.Stdin = stdin
 	stdoutBuf := &limitedAbortWriter{max: maxBytes, cancel: cancel}
 	stderr := &limitedBuffer{max: maxGitStderrBytes}
 	cmd.Stdout = stdoutBuf

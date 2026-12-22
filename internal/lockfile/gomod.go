@@ -13,33 +13,28 @@ func parseGoMod(relPath string, data []byte) ([]Package, error) {
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 4*1024*1024)
 
-	var requirePkgs []Package
-	var replacePkgs []Package
-	localReplaces := map[string]bool{}
+	type module struct{ path, version string }
+	var requirements []module
+	// An empty version on the left matches all versions. A zero target is local.
+	replacements := map[module]module{}
 	inRequire := false
 	inReplace := false
 
-	recordLocalReplace := func(leftFields []string) {
-		if len(leftFields) == 0 {
+	recordReplace := func(left []string, target module) {
+		if len(left) == 0 {
 			return
 		}
-		oldMod := strings.Trim(leftFields[0], `"`)
-		if len(leftFields) >= 2 {
-			localReplaces[oldMod+"@"+leftFields[1]] = true
-		} else {
-			localReplaces[oldMod] = true
+		old := module{path: left[0]}
+		if len(left) >= 2 {
+			old.version = left[1]
 		}
+		replacements[old] = target
 	}
 
 	parseRequireSpec := func(spec string) {
 		fields := strings.Fields(spec)
 		if len(fields) >= 2 {
-			requirePkgs = append(requirePkgs, Package{
-				Ecosystem: EcosystemGo,
-				Name:      strings.Trim(fields[0], `"`),
-				Version:   fields[1],
-				File:      relPath,
-			})
+			requirements = append(requirements, module{path: fields[0], version: fields[1]})
 		}
 	}
 
@@ -53,28 +48,10 @@ func parseGoMod(relPath string, data []byte) ([]Package, error) {
 		if len(left) == 0 || len(right) == 0 {
 			return
 		}
-		oldMod := strings.Trim(left[0], `"`)
-		newTarget := strings.Trim(right[0], `"`)
-		if isGoModDirectoryPath(newTarget) {
-			recordLocalReplace(left)
-			return
-		}
-		if len(right) >= 2 {
-			newVer := right[1]
-			// Go module paths are case-sensitive; a case-only path change points to a different module.
-			nonStd := oldMod != newTarget
-			src := ""
-			if nonStd {
-				src = fmt.Sprintf("replace %s => %s %s", oldMod, newTarget, newVer)
-			}
-			replacePkgs = append(replacePkgs, Package{
-				Ecosystem:         EcosystemGo,
-				Name:              newTarget,
-				Version:           newVer,
-				SourceURL:         src,
-				File:              relPath,
-				NonStandardSource: nonStd,
-			})
+		if isGoModDirectoryPath(right[0]) {
+			recordReplace(left, module{})
+		} else if len(right) >= 2 {
+			recordReplace(left, module{path: right[0], version: right[1]})
 		}
 	}
 
@@ -96,7 +73,7 @@ func parseGoMod(relPath string, data []byte) ([]Package, error) {
 			arrow := strings.Index(spec, "=>")
 			if arrow > 0 && !hasGoModQuote(spec[:arrow]) {
 				if dir, err := strconv.Unquote(strings.TrimSpace(spec[arrow+2:])); err == nil && isGoModDirectoryPath(dir) {
-					recordLocalReplace(strings.Fields(strings.TrimSpace(spec[:arrow])))
+					recordReplace(strings.Fields(spec[:arrow]), module{})
 					return nil
 				}
 			}
@@ -163,14 +140,38 @@ func parseGoMod(relPath string, data []byte) ([]Package, error) {
 	if inRequire || inReplace {
 		return nil, fmt.Errorf("parse %s: unterminated require or replace block (fail-closed)", relPath)
 	}
-	pkgs := make([]Package, 0, len(requirePkgs)+len(replacePkgs))
-	for _, p := range requirePkgs {
-		if localReplaces[p.Name] || localReplaces[p.Name+"@"+p.Version] {
-			continue
+	pkgs := make([]Package, 0, len(requirements))
+	addPackage := func(original string, target module) {
+		if target.path == "" {
+			return
+		}
+		p := Package{Ecosystem: EcosystemGo, Name: target.path, Version: target.version, File: relPath}
+		// Go module paths are case-sensitive, including case-only source changes.
+		if original != target.path {
+			p.NonStandardSource = true
+			p.SourceURL = fmt.Sprintf("replace %s => %s %s", original, target.path, target.version)
 		}
 		pkgs = append(pkgs, p)
 	}
-	pkgs = append(pkgs, replacePkgs...)
+	required := make(map[string]bool, len(requirements))
+	for _, req := range requirements {
+		required[req.path] = true
+		target, ok := replacements[req]
+		if !ok {
+			target, ok = replacements[module{path: req.path}]
+		}
+		if !ok {
+			target = req
+		}
+		addPackage(req.path, target)
+	}
+	// Without a requirement in this file, a transitive dependency or workspace
+	// member could select any of the replacement versions.
+	for old, target := range replacements {
+		if !required[old.path] {
+			addPackage(old.path, target)
+		}
+	}
 	return Deduplicate(pkgs), nil
 }
 

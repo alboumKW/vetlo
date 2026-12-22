@@ -183,9 +183,9 @@ func TestWindowsTrailingSpaceAndDotLeafGuardsAndSameAsPath(t *testing.T) {
 		if _, err := d.Readlink(badLeaf); err == nil {
 			t.Errorf("expected Readlink(%q) to fail closed", badLeaf)
 		}
-		if f, err := d.CreateReportFile(badLeaf); err == nil {
+		if f, err := d.OpenReportFile(badLeaf); err == nil {
 			_ = f.Close()
-			t.Errorf("expected CreateReportFile(%q) to fail closed", badLeaf)
+			t.Errorf("expected OpenReportFile(%q) to fail closed", badLeaf)
 		}
 		if d.IsSymlink(badLeaf) {
 			t.Errorf("expected IsSymlink(%q) = false", badLeaf)

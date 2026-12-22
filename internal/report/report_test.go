@@ -246,6 +246,33 @@ func TestPerCheckCoverageAcrossAllReportFormats(t *testing.T) {
 	}
 }
 
+func TestNoEligiblePackagesCoverage(t *testing.T) {
+	sum := NewSummary(Summary{Tool: "vetlo", Mode: "diff", MinAge: "7d", Passed: true}, nil, nil)
+	for _, name := range []string{"cooldown", "osv"} {
+		if st := sum.Checks[name]; st.Status != "skipped" || st.Reason != noEligiblePackages {
+			t.Errorf("%s must describe an empty diff: %+v", name, st)
+		}
+	}
+	var txt, md, sarif bytes.Buffer
+	if err := RenderText(&txt, sum, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenderMarkdown(&md, sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenderSARIF(&sarif, sum); err != nil {
+		t.Fatal(err)
+	}
+	for _, buf := range []*bytes.Buffer{&txt, &md, &sarif} {
+		if !strings.Contains(buf.String(), noEligiblePackages) || strings.Contains(buf.String(), "incomplete coverage") {
+			t.Errorf("expected informational skip for empty diff: %s", buf)
+		}
+	}
+	if strings.Contains(sarif.String(), `"level": "warning"`) {
+		t.Fatalf("empty diff should not raise a SARIF warning: %s", &sarif)
+	}
+}
+
 func TestBuildCheckCoverageMinAgeVLT015AndVLT014(t *testing.T) {
 	// All disabled min-age spellings must mark cooldown=skipped.
 	for _, ma := range []string{"disabled", "DISABLED", "0", "0s", "0m", "0h", "0d", "0w"} {
@@ -279,28 +306,29 @@ func TestBuildCheckCoverageMinAgeVLT015AndVLT014(t *testing.T) {
 
 	// VLT015 classification: package name containing "osv" (e.g. osv-scanner) must NOT
 	// mark checks.osv as failed; fingerprint takes precedence and prefix fallback is strict.
-	covPkgOSV := BuildCheckCoverage(Summary{MinAge: "7d"}, []finding.Finding{
+	online := Summary{MinAge: "7d", Packages: 1}
+	covPkgOSV := BuildCheckCoverage(online, []finding.Finding{
 		{RuleID: "VLT015", Title: "Could not verify release age for osv-scanner@1.0.0"},
 	})
 	if covPkgOSV["osv"].Status != "ran" || covPkgOSV["cooldown"].Status != "partial" {
 		t.Errorf("osv-scanner age failure misclassified: %+v", covPkgOSV)
 	}
 
-	covFP := BuildCheckCoverage(Summary{MinAge: "7d"}, []finding.Finding{
+	covFP := BuildCheckCoverage(online, []finding.Finding{
 		{RuleID: "VLT015", Fingerprint: "vlt015:age", Title: "OSV-looking custom title"},
 	})
 	if covFP["osv"].Status != "ran" || covFP["cooldown"].Status != "partial" {
 		t.Errorf("vlt015:age fingerprint should take precedence: %+v", covFP)
 	}
 
-	covOSVFP := BuildCheckCoverage(Summary{MinAge: "7d"}, []finding.Finding{
+	covOSVFP := BuildCheckCoverage(online, []finding.Finding{
 		{RuleID: "VLT015", Fingerprint: "vlt015:osv", Title: "Advisory lookup failed"},
 	})
 	if covOSVFP["osv"].Status != "failed" || covOSVFP["cooldown"].Status != "ran" {
 		t.Errorf("vlt015:osv fingerprint should mark osv failed: %+v", covOSVFP)
 	}
 
-	covOSVPrefix := BuildCheckCoverage(Summary{MinAge: "7d"}, []finding.Finding{
+	covOSVPrefix := BuildCheckCoverage(online, []finding.Finding{
 		{RuleID: "VLT015", Title: "OSV malware and vulnerability verification failed"},
 	})
 	if covOSVPrefix["osv"].Status != "failed" || covOSVPrefix["cooldown"].Status != "ran" {

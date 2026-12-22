@@ -41,6 +41,9 @@ func TestCLICheckCleanMaliciousAndTrailingFlags(t *testing.T) {
 
 	mdOut := filepath.Join(t.TempDir(), "summary.md")
 	sarifOut := filepath.Join(t.TempDir(), "out.sarif")
+	if err := os.WriteFile(sarifOut, bytes.Repeat([]byte("stale report"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	out.Reset()
 	errOut.Reset()
@@ -56,11 +59,11 @@ func TestCLICheckCleanMaliciousAndTrailingFlags(t *testing.T) {
 	if parsed["passed"] != false {
 		t.Errorf("expected passed=false, got %v", parsed["passed"])
 	}
-	if _, err := os.Stat(mdOut); err != nil {
-		t.Errorf("expected --markdown-out file to be created: %v", err)
+	if md, err := os.ReadFile(mdOut); err != nil || !bytes.Contains(md, []byte("## vetlo supply-chain check: FAIL")) {
+		t.Errorf("expected a Markdown failure report: %v", err)
 	}
-	if _, err := os.Stat(sarifOut); err != nil {
-		t.Errorf("expected --sarif-out file to be created: %v", err)
+	if sarif, err := os.ReadFile(sarifOut); err != nil || !json.Valid(sarif) || !bytes.Contains(sarif, []byte(`"runs"`)) {
+		t.Errorf("expected a complete replacement SARIF report: %v", err)
 	}
 }
 
@@ -188,6 +191,160 @@ func TestDiffThreeDotUsesBaseTipPolicy(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "min-age: 30d") {
 		t.Fatalf("expected main's tightened min-age 30d in output, got:\n%s", out.String())
+	}
+}
+
+func TestReportDestinationsMustDiffer(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "report")
+	checkCollision := func(t *testing.T, other string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		code := run([]string{"check", dir, "--offline", "--markdown-out", target, "--sarif-out", other}, &out, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "must name different files") || out.Len() != 0 {
+			t.Fatalf("expected output collision error, got exit %d stdout=%q stderr=%q", code, out.String(), stderr.String())
+		}
+	}
+	checkCollision(t, target)
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("collision created an output file: %v", err)
+	}
+	if err := os.WriteFile(target, []byte("previous report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkCollision(t, dir+string(filepath.Separator)+"."+string(filepath.Separator)+"report")
+	t.Run("hard links", func(t *testing.T) {
+		alias := filepath.Join(dir, "alias")
+		anchor, err := safefs.OpenDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer anchor.Close()
+		flags := &commonFlags{markdownOut: target, sarifOut: alias, format: "text"}
+		plan, err := planReportOutputs(flags, anchor, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plan.Close()
+		// The second path can become a hard link while the scan is running.
+		if err := os.Link(target, alias); err != nil {
+			t.Skipf("hard links unavailable: %v", err)
+		}
+		var out bytes.Buffer
+		if err := emitOutputs(&out, report.Summary{}, flags, plan); err != errReportCollision || out.Len() != 0 {
+			t.Fatalf("expected collision before writing, got %v, stdout=%q", err, out.String())
+		}
+		requirePlannedCollision(t, dir, dir, target, alias)
+		checkCollision(t, alias)
+	})
+	if data, err := os.ReadFile(target); err != nil || string(data) != "previous report" {
+		t.Fatalf("existing report changed: %q, %v", data, err)
+	}
+}
+
+func requirePlannedCollision(t *testing.T, dir, original, markdown, sarif string) {
+	t.Helper()
+	anchor, err := safefs.OpenDirNoFollow(dir, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer anchor.Close()
+	plan, err := planReportOutputs(&commonFlags{markdownOut: markdown, sarifOut: sarif}, anchor, dir)
+	defer plan.Close()
+	if err != errReportCollision {
+		t.Fatalf("expected collision before scanning %q and %q, got %v", markdown, sarif, err)
+	}
+}
+
+func TestReportDestinationAliases(t *testing.T) {
+	t.Run("two spellings of the scan root", func(t *testing.T) {
+		real := t.TempDir()
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(real, alias); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		requirePlannedCollision(t, real, alias, filepath.Join(real, "new", "report"), filepath.Join(alias, "new", "report"))
+		if _, err := os.Stat(filepath.Join(real, "new")); !os.IsNotExist(err) {
+			t.Fatalf("report planning created a directory: %v", err)
+		}
+	})
+
+	for _, prefix := range []string{".", "missing"} {
+		t.Run("case variants in "+prefix, func(t *testing.T) {
+			base := t.TempDir()
+			if err := os.WriteFile(filepath.Join(base, "marker"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := os.Stat(filepath.Join(base, "MARKER"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			folds := err == nil
+			md := filepath.Join(base, prefix, "Report")
+			sarif := filepath.Join(base, prefix, "report")
+			var out, stderr bytes.Buffer
+			if folds {
+				requirePlannedCollision(t, base, base, md, sarif)
+			}
+			code := run([]string{"check", base, "--offline", "--markdown-out", md, "--sarif-out", sarif}, &out, &stderr)
+			if folds {
+				if code != 2 || out.Len() != 0 || !strings.Contains(stderr.String(), "must name different files") {
+					t.Fatalf("exit %d stdout=%q stderr=%q", code, out.String(), stderr.String())
+				}
+				if entries, err := os.ReadDir(base); err != nil || len(entries) != 1 || entries[0].Name() != "marker" {
+					t.Fatalf("unexpected entries after collision: %v, %v", entries, err)
+				}
+				return
+			}
+			if code != 0 {
+				t.Fatalf("distinct reports failed: exit %d, %s", code, stderr.String())
+			}
+			a, err := os.Stat(md)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.Stat(sarif); err != nil || os.SameFile(a, b) || a.Size() == 0 || b.Size() == 0 {
+				t.Fatalf("expected two distinct reports, got %v and %v, %v", a, b, err)
+			}
+		})
+	}
+}
+
+func TestCheckNoEligibleOnlinePackages(t *testing.T) {
+	dir := t.TempDir()
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policy, []byte(`{"private_packages":["npm:internal"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, entries     string
+		packages, private int
+	}{
+		{"empty", `"":{"name":"example"}`, 0, 0},
+		{"two installations of one private package", `"node_modules/internal":{"version":"1.0.0"},"node_modules/x/node_modules/internal":{"version":"1.0.0"}`, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := `{"lockfileVersion":3,"packages":{` + tc.entries + `}}`
+			if err := os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out, stderr bytes.Buffer
+			if code := run([]string{"check", dir, "--config", policy, "--no-cache", "--format", "json"}, &out, &stderr); code != 0 {
+				t.Fatalf("exit %d: %s %s", code, stderr.String(), out.String())
+			}
+			var sum report.Summary
+			if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
+				t.Fatal(err)
+			}
+			if !sum.Passed || sum.Packages != tc.packages || sum.PrivatePackagesSkipped != tc.private {
+				t.Fatalf("unexpected package counts or outcome: %s", out.String())
+			}
+			for _, name := range []string{"osv", "cooldown"} {
+				if got := sum.Checks[name]; got.Status != "skipped" || got.Reason == "" {
+					t.Errorf("%s: expected skipped with reason, got %+v", name, got)
+				}
+			}
+		})
 	}
 }
 

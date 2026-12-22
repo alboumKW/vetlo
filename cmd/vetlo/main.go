@@ -16,7 +16,6 @@ import (
 	"github.com/alboumKW/vetlo/internal/config"
 	"github.com/alboumKW/vetlo/internal/finding"
 	"github.com/alboumKW/vetlo/internal/gitdiff"
-	"github.com/alboumKW/vetlo/internal/lockfile"
 	"github.com/alboumKW/vetlo/internal/registry"
 	"github.com/alboumKW/vetlo/internal/report"
 	"github.com/alboumKW/vetlo/internal/safefs"
@@ -267,15 +266,11 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	privateSkipped := 0
-	pkgFindings := client.CheckPackages(ctx, scanRes.Packages, registry.CheckOptions{
+	pkgFindings, stats := client.CheckPackagesWithStats(ctx, scanRes.Packages, registry.CheckOptions{
 		MinAge:    cfg.MinAge,
 		Offline:   flags.offline,
 		SkipOSV:   flags.skipOSV,
 		IsPrivate: cfg.IsPrivatePackage,
-		OnPrivateSkip: func(lockfile.Package) {
-			privateSkipped++
-		},
 	})
 
 	combined := append(scanRes.Findings, pkgFindings...)
@@ -302,7 +297,8 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		UnsupportedLockfiles:   scanRes.UnsupportedLockfiles,
 		SkippedDirs:            scanRes.SkippedDirs,
 		Packages:               len(scanRes.Packages),
-		PrivatePackagesSkipped: privateSkipped,
+		PrivatePackagesSkipped: stats.PrivateSkipped,
+		NoEligiblePackages:     stats.Eligible == 0,
 		MinAge:                 formatMinAge(cfg.MinAge),
 		Offline:                flags.offline,
 		SkipOSV:                flags.skipOSV,
@@ -436,15 +432,11 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(scanCtx, 45*time.Second)
 	defer cancel()
 
-	privateSkipped := 0
-	pkgFindings := client.CheckPackages(ctx, diffRes.NewPackages, registry.CheckOptions{
+	pkgFindings, stats := client.CheckPackagesWithStats(ctx, diffRes.NewPackages, registry.CheckOptions{
 		MinAge:    cfg.MinAge,
 		Offline:   flags.offline,
 		SkipOSV:   flags.skipOSV,
 		IsPrivate: cfg.IsPrivatePackage,
-		OnPrivateSkip: func(lockfile.Package) {
-			privateSkipped++
-		},
 	})
 
 	combined := append(diffRes.NewFindings, pkgFindings...)
@@ -470,7 +462,8 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		Lockfiles:              len(diffRes.Lockfiles),
 		UnsupportedLockfiles:   diffRes.UnsupportedLockfiles,
 		Packages:               len(diffRes.NewPackages),
-		PrivatePackagesSkipped: privateSkipped,
+		PrivatePackagesSkipped: stats.PrivateSkipped,
+		NoEligiblePackages:     stats.Eligible == 0,
 		MinAge:                 formatMinAge(cfg.MinAge),
 		Offline:                flags.offline,
 		SkipOSV:                flags.skipOSV,
@@ -563,6 +556,7 @@ type plannedReportTarget struct {
 	anchor  *safefs.Dir
 	owned   bool
 	rel     string
+	file    *os.File
 }
 
 type plannedReportOutputs struct {
@@ -574,6 +568,10 @@ func (p *plannedReportOutputs) Close() {
 		return
 	}
 	for i := range p.targets {
+		if p.targets[i].file != nil {
+			_ = p.targets[i].file.Close()
+			p.targets[i].file = nil
+		}
 		if p.targets[i].owned && p.targets[i].anchor != nil {
 			_ = p.targets[i].anchor.Close()
 			p.targets[i].anchor = nil
@@ -581,8 +579,11 @@ func (p *plannedReportOutputs) Close() {
 	}
 }
 
+var errReportCollision = errors.New("--markdown-out and --sarif-out must name different files")
+
 func planReportOutputs(flags *commonFlags, scannedAnchor *safefs.Dir, scannedRoot string) (*plannedReportOutputs, error) {
 	planned := &plannedReportOutputs{}
+	var firstPath string
 	add := func(rawPath, format string) error {
 		if rawPath == "" {
 			return nil
@@ -591,6 +592,10 @@ func planReportOutputs(flags *commonFlags, scannedAnchor *safefs.Dir, scannedRoo
 		if err != nil {
 			return fmt.Errorf("resolve output path %s: %w", rawPath, err)
 		}
+		if absPath == firstPath {
+			return errReportCollision
+		}
+		firstPath = absPath
 		anchor, owned, rel, err := selectAndOpenReportAnchor(absPath, scannedAnchor, scannedRoot)
 		if err != nil {
 			return err
@@ -612,23 +617,56 @@ func planReportOutputs(flags *commonFlags, scannedAnchor *safefs.Dir, scannedRoo
 		planned.Close()
 		return nil, err
 	}
+	if len(planned.targets) == 2 {
+		a, b := planned.targets[0], planned.targets[1]
+		same, err := safefs.SameReportDestination(a.anchor, a.rel, b.anchor, b.rel)
+		if err != nil || same {
+			planned.Close()
+			if err != nil {
+				return nil, fmt.Errorf("compare output paths: %w", err)
+			}
+			return nil, errReportCollision
+		}
+	}
 	return planned, nil
 }
 
 func emitOutputs(stdout io.Writer, sum report.Summary, flags *commonFlags, planned *plannedReportOutputs) error {
-	if err := renderFormat(stdout, sum, flags.format, flags.noColor); err != nil {
-		return err
-	}
 	if planned == nil {
-		return nil
+		return renderFormat(stdout, sum, flags.format, flags.noColor)
 	}
-	for _, tgt := range planned.targets {
-		f, err := tgt.anchor.CreateReportFile(tgt.rel)
+	// Different names can still refer to one file, e.g. through hard links.
+	// Check the actual handles before truncating either destination.
+	var first os.FileInfo
+	for i := range planned.targets {
+		tgt := &planned.targets[i]
+		f, err := tgt.anchor.OpenReportFile(tgt.rel)
 		if err != nil {
 			return fmt.Errorf("create %s: %w", tgt.rawPath, err)
 		}
-		err = renderFormat(f, sum, tgt.format, true)
-		closeErr := f.Close()
+		tgt.file = f
+		if len(planned.targets) > 1 {
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if first != nil && os.SameFile(first, info) {
+				return errReportCollision
+			}
+			first = info
+		}
+	}
+	if err := renderFormat(stdout, sum, flags.format, flags.noColor); err != nil {
+		return err
+	}
+	for i := range planned.targets {
+		tgt := &planned.targets[i]
+		if err := tgt.file.Truncate(0); err != nil {
+			return fmt.Errorf("truncate %s: %w", tgt.rawPath, err)
+		}
+		err := renderFormat(tgt.file, sum, tgt.format, true)
+		closeErr := tgt.file.Close()
+		tgt.file = nil
 		if err != nil {
 			return err
 		}

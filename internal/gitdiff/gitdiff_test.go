@@ -3465,6 +3465,7 @@ func TestGitSubprocessOfflinePartialCloneFailClosed(t *testing.T) {
 	srcDir, mustGitSrc, writeFileSrc := initTestRepo(t)
 	mustGitSrc("config", "uploadpack.allowFilter", "true")
 	writeFileSrc("package.json", `{"name":"app","version":"1.0.0"}`)
+	writeFileSrc("unchanged/package.json", `{"name":"unchanged"}`)
 	writeFileSrc("notes.txt", "v1\n")
 	mustGitSrc("add", ".")
 	mustGitSrc("commit", "-m", "base")
@@ -3509,7 +3510,7 @@ func TestGitSubprocessOfflinePartialCloneFailClosed(t *testing.T) {
 	}
 	defer res.Close()
 
-	var sawPkgVLT014, sawNotesVLT014 bool
+	var sawPkgVLT014, sawNotesVLT014, sawManifestVLT014 bool
 	for _, f := range res.NewFindings {
 		if f.RuleID == "VLT014" && f.File == "package.json" {
 			sawPkgVLT014 = true
@@ -3517,9 +3518,12 @@ func TestGitSubprocessOfflinePartialCloneFailClosed(t *testing.T) {
 		if f.RuleID == "VLT014" && f.File == "notes.txt" {
 			sawNotesVLT014 = true
 		}
+		if f.RuleID == "VLT014" && f.File == "unchanged/package.json" && strings.Contains(f.Detail, ErrMissingGitObject.Error()) {
+			sawManifestVLT014 = true
+		}
 	}
-	if !sawPkgVLT014 || !sawNotesVLT014 {
-		t.Fatalf("expected VLT014 coverage findings for both package.json and notes.txt on partial clone (pkg=%v notes=%v), got %+v", sawPkgVLT014, sawNotesVLT014, res.NewFindings)
+	if !sawPkgVLT014 || !sawNotesVLT014 || !sawManifestVLT014 {
+		t.Fatalf("expected VLT014 for changed files and the unchanged hook manifest on partial clone, got %+v", res.NewFindings)
 	}
 }
 

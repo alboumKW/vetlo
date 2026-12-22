@@ -458,7 +458,8 @@ func (d *Dir) Readlink(rel string) (string, error) {
 	return target, nil
 }
 
-func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
+// OpenReportFile opens or creates a regular file without truncating existing contents.
+func (d *Dir) OpenReportFile(rel string) (*os.File, error) {
 	if d == nil || d.root == nil {
 		return nil, os.ErrClosed
 	}
@@ -536,10 +537,6 @@ func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
 	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
 		f.Close()
 		return nil, fmt.Errorf("output file %s changed or redirected via symlink", base)
-	}
-	if err := f.Truncate(0); err != nil {
-		f.Close()
-		return nil, err
 	}
 	return f, nil
 }

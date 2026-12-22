@@ -209,7 +209,7 @@ func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoin
 		}
 		return list[i].TreeSize < list[j].TreeSize
 	})
-	dedup := make([]GoSumCheckpoint, 0, len(list))
+	dedup := list[:0]
 	var curKey string
 	var maxTree int64
 	for _, cp := range list {
@@ -235,6 +235,9 @@ func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoin
 		maxTree = cp.TreeSize
 		dedup = append(dedup, cp)
 	}
+	if limit > 0 && len(dedup) > limit {
+		dedup = compactGoSumCheckpoints(dedup, limit)
+	}
 	sort.Slice(dedup, func(i, j int) bool {
 		if !dedup[i].ObservedAt.Equal(dedup[j].ObservedAt) {
 			return dedup[i].ObservedAt.Before(dedup[j].ObservedAt)
@@ -244,10 +247,58 @@ func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoin
 		}
 		return dedup[i].TreeSize < dedup[j].TreeSize
 	})
-	if limit > 0 && len(dedup) > limit {
-		dedup = dedup[len(dedup)-limit:]
-	}
 	return dedup
+}
+
+// compactGoSumCheckpoints takes observations ordered by verifier, then time.
+// Keep each verifier's first and last observations whenever they fit. Process
+// disk merges one observation at a time so each eviction considers at most
+// limit+1 points, including the gaps left by previous evictions.
+func compactGoSumCheckpoints(history []GoSumCheckpoint, limit int) []GoSumCheckpoint {
+	kept := make([]GoSumCheckpoint, limit, limit+1)
+	copy(kept, history)
+	for pos := limit; pos < len(history); pos++ {
+		cp := history[pos]
+		kept = append(kept, cp)
+		latest := cp.ObservedAt
+		drop := -1
+		var smallest float64
+		for i := len(kept) - 2; i > 0; i-- {
+			if kept[i].KeyID != kept[i+1].KeyID {
+				latest = kept[i].ObservedAt
+				continue
+			}
+			if kept[i].KeyID != kept[i-1].KeyID {
+				continue
+			}
+			// Remove the point leaving the smallest gap relative to its age.
+			// The one-hour offset keeps dense bursts near the latest observation
+			// from consuming the history. Never adjust observation times.
+			prev := kept[i-1].ObservedAt
+			gap := kept[i+1].ObservedAt.Sub(prev)
+			score := float64(gap) / (float64(latest.Sub(prev)) + float64(time.Hour))
+			if drop < 0 || score < smallest {
+				drop, smallest = i, score
+			}
+		}
+		if drop < 0 {
+			// Only endpoints fit. Skip an incoming point if a later one
+			// will replace it in the same verifier's group.
+			if pos+1 < len(history) && history[pos-1].KeyID == history[pos+1].KeyID {
+				kept = kept[:limit]
+				continue
+			}
+			// Prefer the newest endpoints if they cannot all fit.
+			drop = 0
+			for i := range kept {
+				if kept[i].ObservedAt.Before(kept[drop].ObservedAt) {
+					drop = i
+				}
+			}
+		}
+		kept = append(kept[:drop], kept[drop+1:]...)
+	}
+	return kept
 }
 
 type cacheEntry struct {

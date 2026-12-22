@@ -403,9 +403,8 @@ func (d *Dir) Readlink(rel string) (string, error) {
 	return string(buf[:n]), nil
 }
 
-// CreateReportFile creates or truncates rel inside d using handle-relative openat/mkdirat
-// with O_NOFOLLOW at every component and deferred Truncate(0) after verifying IsRegular.
-func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
+// OpenReportFile opens or creates a regular file without truncating existing contents.
+func (d *Dir) OpenReportFile(rel string) (*os.File, error) {
 	if d == nil || d.fd < 0 {
 		return nil, os.ErrClosed
 	}
@@ -456,10 +455,6 @@ func (d *Dir) CreateReportFile(rel string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		f.Close()
 		return nil, fmt.Errorf("refusing to write report to non-regular file %s", base)
-	}
-	if err := f.Truncate(0); err != nil {
-		f.Close()
-		return nil, err
 	}
 	return f, nil
 }

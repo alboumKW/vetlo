@@ -70,6 +70,7 @@ Additional CLI options and subcommands:
 - `--min-age 0` disables the release-age cooldown check.
 - `--min-severity <level>` sets the minimum displayed severity (`critical`, `high`, `medium`, `low`, `info`; default `low`).
 - `--no-cache` disables the local publish-time disk cache.
+- `--markdown-out` and `--sarif-out` must name different files. If the destinations coincide, Vetlo exits with code 2 and preserves existing report contents.
 - `--no-color` disables ANSI colors in text output (also honored automatically when `NO_COLOR` is set or `TERM=dumb`).
 - `--repo <dir>` (`vetlo diff` only) targets a git repository directory outside the current working directory.
 - `--skip-installed-deps` (`vetlo check` only) skips `node_modules`, `.venv`, `venv`, `__pycache__`, and `target` on a tree where you ran the install yourself.
@@ -135,6 +136,12 @@ vetlo:
 
 You can also install `vetlo` in GitLab CI by downloading and verifying a prebuilt archive from [GitHub Releases](https://github.com/alboumKW/vetlo/releases) with `SHA256SUMS.txt`.
 
+### Go cooldowns on CI runners
+
+Vetlo uses observations of the Go checksum database to establish that a module version was already present at the cooldown cutoff. A fresh runner starts with the checkpoint bundled in the binary. For a newer module, a fresh runner can still report `VLT015` after seven days if it has no sufficiently old observation covering that module.
+
+For recurring checks, retain Vetlo's cache across trusted jobs. On Linux, set `XDG_CACHE_HOME` to an absolute directory outside the checkout and persist `$XDG_CACHE_HOME/vetlo/publish-cache.json`. Only trusted jobs should publish the shared copy. Give pull request jobs an isolated copy and discard their writes. The composite action leaves persistence to the caller. Using `--no-cache` discards observations between runs.
+
 ### Pinning & Tag Stability
 
 - **No version churn on PR merges:** Merging a pull request to `main` never bumps a version or creates a tag. Releases are cut deliberately on batched milestones by pushing an immutable SemVer tag on `main` and dispatching `.github/workflows/release.yml` from `refs/heads/main`. `release.yml` on `main` independently enforces the post-cutover check, `origin/main` ancestry, strict SemVer 2.0.0 format, 3-OS + Go 1.24 (`go.mod`) verification on the exact peeled tag commit, and pre-publish peeled-tag SHA re-verification.
@@ -188,6 +195,8 @@ An untrusted repository cannot suppress its own findings:
 ## Lockfiles, Reporting & Scope
 
 - **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9/v10, JSON lockfiles, and branch lockfiles `pnpm-lock.*.yaml`), `Cargo.lock` (v1-v4), `uv.lock`, `go.mod`, `go.work`.
+- **Go replacements** — For a requirement in the same file, an exact-version `replace` takes precedence over an unversioned replacement. Vetlo checks the selected remote target and excludes local directories from registry lookups. Standalone remote replacements remain visible because a workspace member or transitive dependency may select them.
+- **Online coverage** — If no packages qualify for public lookup, cooldown and OSV report `skipped` with a reason. This includes empty dependency diffs and scans containing only private packages.
 - **Detected as unsupported:** `yarn.lock`, `bun.lock`, `bun.lockb`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`.
 - **Output formats & check coverage:** `--format text` (default), `json`, `markdown`, `sarif` (2.1.0), plus `--markdown-out` and `--sarif-out`. Every report surfaces per-check coverage (`static`, `lockfiles`, `cooldown`, `osv` as `ran`, `skipped`, `partial`, or `failed`): `checks` in JSON, `Coverage:` in Markdown, header notes in Text, and `runs[0].properties.checks` plus `invocations[0].toolExecutionNotifications` in SARIF.
 - **Exit codes:** `0` pass, `1` blocking finding at or above `--fail-on`, `2` CLI or runtime error.

@@ -256,6 +256,92 @@ replace golang.org/x/sys => github.com/evil/sys-fork v0.27.1
 	}
 }
 
+func TestGoModEffectiveReplacements(t *testing.T) {
+	for _, tc := range []struct {
+		name, directives                  string
+		wantName, wantVersion, wantSource string
+	}{
+		{
+			name:       "unversioned",
+			directives: "require golang.org/x/text v0.0.0\nreplace golang.org/x/text => golang.org/x/text v0.21.0",
+			wantName:   "golang.org/x/text", wantVersion: "v0.21.0",
+		},
+		{
+			name:       "matching version before requirement",
+			directives: "replace example.com/lib v1.0.0 => example.com/Lib v1.2.0\nrequire example.com/lib v1.0.0 // indirect",
+			wantName:   "example.com/Lib", wantVersion: "v1.2.0",
+			wantSource: "replace example.com/lib => example.com/Lib v1.2.0",
+		},
+		{
+			name:       "nonmatching version",
+			directives: "require example.com/lib v1.0.0\nreplace example.com/lib v0.9.0 => example.com/fork v1.2.0",
+			wantName:   "example.com/lib", wantVersion: "v1.0.0",
+		},
+		{
+			name: "specific remote overrides wildcard",
+			directives: `require example.com/lib v1.0.0
+replace (
+	example.com/lib v1.0.0 => example.com/lib v1.2.0
+	example.com/lib => example.com/fork v1.1.0
+)`,
+			wantName: "example.com/lib", wantVersion: "v1.2.0",
+		},
+		{
+			name: "specific local overrides remote",
+			directives: `require example.com/lib v1.0.0
+replace example.com/lib => example.com/fork v1.1.0
+replace example.com/lib v1.0.0 => "../local lib"`,
+		},
+		{
+			name: "specific remote overrides local",
+			directives: `require example.com/lib v1.0.0
+replace example.com/lib => ./local
+replace example.com/lib v1.0.0 => example.com/lib v1.1.0`,
+			wantName: "example.com/lib", wantVersion: "v1.1.0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkgs, err := Parse("go.mod", []byte("module example.com/app\n\n"+tc.directives+"\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantName == "" {
+				if len(pkgs) != 0 {
+					t.Fatalf("local replacement yielded registry packages: %+v", pkgs)
+				}
+				return
+			}
+			if len(pkgs) != 1 || pkgs[0].Name != tc.wantName || pkgs[0].Version != tc.wantVersion ||
+				pkgs[0].SourceURL != tc.wantSource || pkgs[0].NonStandardSource != (tc.wantSource != "") {
+				t.Fatalf("want only %s@%s with source %q, got %+v", tc.wantName, tc.wantVersion, tc.wantSource, pkgs)
+			}
+		})
+	}
+}
+
+func TestGoReplacementsWithoutKnownRequirement(t *testing.T) {
+	const directive = "replace example.com/lib v1.0.0 => example.com/fork v1.2.0\n"
+	for _, tc := range []struct {
+		file, prefix string
+		wantCount    int
+	}{
+		{"go.mod", "module example.com/app\nrequire example.com/Lib v1.0.0\n", 2},
+		{"go.work", "go 1.24\nuse ./app\n", 1},
+	} {
+		pkgs, err := Parse(tc.file, []byte(tc.prefix+directive))
+		if err != nil || len(pkgs) != tc.wantCount {
+			t.Fatalf("%s: got %+v, err=%v", tc.file, pkgs, err)
+		}
+		if tc.file == "go.mod" && pkgs[0].Name != "example.com/Lib" {
+			t.Fatalf("case-distinct requirement missing: %+v", pkgs)
+		}
+		fork := pkgs[len(pkgs)-1]
+		if fork.Name != "example.com/fork" || fork.Version != "v1.2.0" || !fork.NonStandardSource || fork.File != tc.file {
+			t.Fatalf("%s: missing potential transitive replacement: %+v", tc.file, pkgs)
+		}
+	}
+}
+
 func TestNonCanonicalLockfilesAndUVWheelSwap(t *testing.T) {
 	// pnpm quoted key + inline comment, JSON-formatted pnpm, flow-style fail-closed.
 	pnpmQuoted := []byte("lockfileVersion: '9.0'\n\"packages\": # inline comment\n  sneaky@0.1.0:\n    resolution: {tarball: https://evil.example/a.tgz}\n")
@@ -354,7 +440,7 @@ func TestNonCanonicalLockfilesAndUVWheelSwap(t *testing.T) {
 	// go.mod tabs and multiple spaces.
 	goModTabs := []byte("module example.com/x\nrequire\t(\n\tgolang.org/x/text v0.21.0\n)\nrequire\tgithub.com/a/b v1.0.0\nreplace\t(\n\tgolang.org/x/text => github.com/evil/text v0.21.1\n)\n")
 	pkgs, err = Parse("go.mod", goModTabs)
-	if err != nil || len(pkgs) != 3 {
+	if err != nil || len(pkgs) != 2 || pkgs[0].Name != "github.com/a/b" || pkgs[1].Name != "github.com/evil/text" {
 		t.Fatalf("go.mod with tabs failed: pkgs=%+v err=%v", pkgs, err)
 	}
 

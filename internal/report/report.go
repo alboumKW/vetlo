@@ -130,15 +130,20 @@ func isHeadLockfileParseFailure(lowerTitle string) bool {
 // UNFILTERED raw findings so policy allowlists cannot hide degraded coverage.
 func BuildCheckCoverage(sum Summary, rawFindings []finding.Finding) map[string]CheckStatus {
 	var (
-		hasAgeUnverified bool
-		hasOSVFailed     bool
-		failedLockAll    = map[string]bool{}
-		failedLockParse  = map[string]bool{}
-		failedStatic     = map[string]bool{}
+		hasAgeUnverified        bool
+		hasIncompleteInspection bool
+		hasOSVFailed            bool
+		failedLockAll           = map[string]bool{}
+		failedLockParse         = map[string]bool{}
+		failedStatic            = map[string]bool{}
 	)
 	for i, f := range rawFindings {
 		covCheck := strings.ToLower(strings.TrimSpace(f.CoverageCheck))
 		switch strings.ToUpper(strings.TrimSpace(f.RuleID)) {
+		case "VLT002":
+			if covCheck == "cooldown" {
+				hasIncompleteInspection = true
+			}
 		case "VLT015":
 			switch covCheck {
 			case "osv":
@@ -246,6 +251,8 @@ func BuildCheckCoverage(sum Summary, rawFindings []finding.Finding) map[string]C
 		cooldownStatus = CheckStatus{Status: "skipped", Reason: "disabled (--min-age 0)"}
 	case hasAgeUnverified:
 		cooldownStatus = CheckStatus{Status: "partial", Reason: "some package release ages could not be verified online"}
+	case hasIncompleteInspection:
+		cooldownStatus = CheckStatus{Status: "partial", Reason: "registry metadata for some recent releases could not be inspected"}
 	case noLookups:
 		cooldownStatus = CheckStatus{Status: "skipped", Reason: noEligiblePackages}
 	}

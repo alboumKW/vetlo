@@ -51,6 +51,61 @@ func initTestRepo(t *testing.T) (string, func(...string), func(string, string)) 
 	return dir, mustGit, writeFile
 }
 
+func TestLastGoRequirementRemovalAndTruncation(t *testing.T) {
+	dir, git, write := initTestRepo(t)
+	const module = "module example.com/app\n\ngo 1.24\n"
+	cases := []struct {
+		path        string
+		head        string
+		wantWarning bool
+	}{
+		{"go.mod", module, false},
+		{"tools/go.mod", "// generated\n" + module + "\ntoolchain go1.24.1\n", false},
+		{"settings/go.mod", module + "godebug default=go1.23\nretract v1.0.0\n", false},
+		{"ranges/go.mod", module + "retract (\n  [v1.0.1, v1.0.5]\n  v1.0.7\n)\n", false},
+		{"app/go.work", "go 1.24\nuse ./app\n", false},
+		{"tools/go.work", "go 1.24\nuse (\n  ./app\n  \"./my tools\"\n)\n", false},
+		{"empty/go.mod", "", true},
+		{"incomplete/go.mod", module + "require example.com/lib\n", true},
+		{"partial/go.mod", "module example.com/app\ngo 1.\n", true},
+		{"incomplete/go.work", "go 1.24\nuse (\n  ./app\n", true},
+		{"broken/go.mod", module + "retract [v1.0.0,\n", true},
+		{"setting/go.mod", module + "godebug default=\n", true},
+		{"unknown/go.mod", module + "requi\n", true},
+	}
+	for _, tc := range cases {
+		if filepath.Base(tc.path) == "go.work" {
+			write(tc.path, "go 1.24\nuse ./app\nreplace example.com/lib => example.com/lib v1.0.0\n")
+		} else {
+			write(tc.path, module+"\nrequire example.com/lib v1.0.0\n")
+		}
+	}
+	git("add", ".")
+	git("commit", "-m", "base")
+	for _, tc := range cases {
+		write(tc.path, tc.head)
+	}
+	res, err := Analyze(dir, ParsedRange{Base: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	if len(res.Lockfiles) != len(cases) || len(res.NewPackages) != 0 {
+		t.Fatalf("lockfiles = %v, packages = %v", res.Lockfiles, res.NewPackages)
+	}
+	warned := make(map[string]bool)
+	for _, f := range res.NewFindings {
+		if f.RuleID == "VLT014" && f.CoverageCheck == "lockfiles" {
+			warned[f.File] = true
+		}
+	}
+	for _, tc := range cases {
+		if warned[tc.path] != tc.wantWarning {
+			t.Errorf("%s: want lockfile warning %t, got %+v", tc.path, tc.wantWarning, res.NewFindings)
+		}
+	}
+}
+
 func TestParseRangeRejectsFlagInjection(t *testing.T) {
 	for _, bad := range []string{"--output=PWNED", "-v..HEAD", "HEAD..--evil"} {
 		if _, err := ParseRange(bad); err == nil {

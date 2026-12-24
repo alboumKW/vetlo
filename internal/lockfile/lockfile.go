@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -33,6 +34,8 @@ type Package struct {
 	MatchedBaseSameVersion bool
 	ArtifactURLs           []string
 	PrevArtifactURLs       []string
+	uvHashes               map[string][]string
+	prevUVHashes           map[string][]string
 	File                   string
 	NonStandardSource      bool
 	SourceMismatch         bool
@@ -313,6 +316,7 @@ func deduplicatePackages(pkgs []Package, includeFile bool) []Package {
 		if prevIdx, ok := seen[k]; ok {
 			verify := out[prevIdx].VerifyPublicIdentity || p.VerifyPublicIdentity
 			prevInt := out[prevIdx].PrevIntegrity
+			prevUVHashes := out[prevIdx].prevUVHashes
 			// Preserve CRITICAL same-version swap transitions if another platform comparison
 			// (e.g. exact-case Linux vs case-insensitive Windows) saw a same-version swap
 			// for the exact same head package while an earlier pass saw a version upgrade.
@@ -326,9 +330,11 @@ func deduplicatePackages(pkgs []Package, includeFile bool) []Package {
 				out[prevIdx] = p
 			} else if p.PrevIntegrity != "" && out[prevIdx].PrevIntegrity == "" {
 				out[prevIdx].PrevIntegrity = p.PrevIntegrity
+				out[prevIdx].prevUVHashes = p.prevUVHashes
 			}
 			if out[prevIdx].PrevIntegrity == "" && prevInt != "" {
 				out[prevIdx].PrevIntegrity = prevInt
+				out[prevIdx].prevUVHashes = prevUVHashes
 			}
 			out[prevIdx].VerifyPublicIdentity = verify
 			continue
@@ -521,6 +527,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			baseInt := strings.TrimSpace(matchedBase.Integrity)
 			if baseInt != "" && baseInt != headInt && (headInt != "" || matchedBase.Version == p.Version) {
 				p.PrevIntegrity = baseInt
+				p.prevUVHashes = matchedBase.uvHashes
 				if p.PrevVersion == "" {
 					p.PrevVersion = matchedBase.Version
 				}
@@ -536,24 +543,53 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 	}
 	// Detect two newly added install paths in head for the same (name, version, source)
 	// carrying conflicting integrity hashes of the same algorithm.
-	seenAddedInt := make(map[string]string, len(added))
+	seenAddedInt := make(map[string]int, len(added))
 	for i := range added {
 		hi := strings.TrimSpace(added[i].Integrity)
 		if hi == "" {
 			continue
 		}
 		k := pkgNameKey(added[i]) + "\x00" + added[i].Version + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityAlgorithm(hi)
-		if prev, ok := seenAddedInt[k]; ok {
+		if idx, ok := seenAddedInt[k]; ok {
+			prev := strings.TrimSpace(added[idx].Integrity)
 			if prev != hi && added[i].PrevIntegrity == "" {
 				added[i].MatchedBaseSameVersion = true
 				added[i].PrevVersion = added[i].Version
 				added[i].PrevIntegrity = prev
+				added[i].prevUVHashes = added[idx].uvHashes
 			}
 		} else {
-			seenAddedInt[k] = hi
+			seenAddedInt[k] = i
 		}
 	}
 	return Deduplicate(added)
+}
+
+// IntegrityChanges compares existing digests independently of artifact additions
+// and removals. A package may lose one digest and change another in the same diff.
+func (p Package) IntegrityChanges() (changed, removed bool) {
+	prev, current := strings.TrimSpace(p.PrevIntegrity), strings.TrimSpace(p.Integrity)
+	if prev == "" || prev == current {
+		return false, false
+	}
+	// Packages without structured uv data use the original checksum comparison.
+	if p.prevUVHashes == nil || p.uvHashes == nil {
+		return current != "", current == ""
+	}
+	for url, before := range p.prevUVHashes {
+		after, retained := p.uvHashes[url]
+		// Hash-only entries have no URL to track, so compare them as a group
+		// even if the last such hash was removed.
+		if len(before) == 0 || (!retained && url != "") {
+			continue
+		}
+		if len(after) == 0 {
+			removed = true
+		} else if !slices.Equal(before, after) {
+			changed = true
+		}
+	}
+	return changed, removed
 }
 
 func integrityAlgorithm(h string) string {

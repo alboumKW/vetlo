@@ -12,7 +12,7 @@ import (
 
 type manifestQueueItem struct {
 	path         string
-	oid          string // Only regular blobs from the head tree have an ID.
+	oid          string // Only regular blobs from a tree have an ID.
 	isYarnDotEnv bool
 }
 
@@ -47,45 +47,68 @@ type manifestBatch struct {
 	individual map[string]bool
 }
 
-func (b *manifestBatch) read(rx repoExec, ref string, remaining []manifestQueueItem) ([]byte, error) {
+func (b *manifestBatch) size(rx repoExec, ref string, remaining []manifestQueueItem) (int64, error) {
 	m := remaining[0]
-	if ref == "" || m.oid == "" || b.individual[m.oid] {
-		return readFileAt(rx, ref, m.path, maxDiffFileBytes)
-	}
 	if err := rx.ctx.Err(); err != nil {
-		return nil, fmt.Errorf("git command canceled before start: %w", err)
+		return 0, fmt.Errorf("git command canceled before start: %w", err)
 	}
-	window := remaining[:min(len(remaining), maxManifestBatchItems)]
 	if _, ok := b.sizes[m.oid]; !ok {
 		*b = manifestBatch{}
-		if err := b.load(rx, window, false); err != nil {
-			return retryManifestRead(rx, ref, m, err)
+		if err := b.load(rx, remaining[:min(len(remaining), maxManifestBatchItems)], false); err != nil {
+			return 0, err
 		}
 	}
 	size := b.sizes[m.oid]
+	if size == missingBlobSize {
+		return 0, missingBlobError(ref, m)
+	}
+	return size, nil
+}
+
+func missingBlobError(ref string, m manifestQueueItem) error {
+	return fmt.Errorf("%w: blob %s for %s:%s is unavailable locally (partial clone / promisor object)", ErrMissingGitObject, m.oid, ref, m.path)
+}
+
+func (b *manifestBatch) read(rx repoExec, ref string, remaining []manifestQueueItem) ([]byte, error) {
+	return b.readLimit(rx, ref, remaining, maxDiffFileBytes)
+}
+
+func (b *manifestBatch) readLimit(rx repoExec, ref string, remaining []manifestQueueItem, limit int64) ([]byte, error) {
+	m := remaining[0]
+	if ref == "" || m.oid == "" || b.individual[m.oid] {
+		return readSingleFileAt(rx, ref, m.path, limit)
+	}
+	size, err := b.size(rx, ref, remaining)
+	if retryBatchIndividually(err) {
+		return readSingleFileAt(rx, ref, m.path, limit)
+	} else if err != nil {
+		return nil, err
+	}
+	if size > limit {
+		return nil, fmt.Errorf("blob size %d exceeds limit of %d bytes", size, limit)
+	}
+	// Large lockfiles have a separate limit and must not enlarge a batch.
 	if size > maxDiffFileBytes {
-		return nil, fmt.Errorf("blob size %d exceeds limit of %d bytes", size, maxDiffFileBytes)
+		return readGitBlob(rx, ref, m.path, m.oid, limit)
 	}
-	if size != missingBlobSize {
-		if _, ok := b.data[m.oid]; !ok {
-			b.data = nil
-			if err := b.load(rx, window, true); err != nil {
-				return retryManifestRead(rx, ref, m, err)
-			}
-		}
-		if data := b.data[m.oid]; data != nil {
-			return data, nil
+	if _, ok := b.data[m.oid]; !ok {
+		b.data = nil
+		err := b.load(rx, remaining[:min(len(remaining), maxManifestBatchItems)], true)
+		if retryBatchIndividually(err) {
+			return readSingleFileAt(rx, ref, m.path, limit)
+		} else if err != nil {
+			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("%w: blob %s for %s:%s is unavailable locally (partial clone / promisor object)", ErrMissingGitObject, m.oid, ref, m.path)
+	if data := b.data[m.oid]; data != nil {
+		return data, nil
+	}
+	return nil, missingBlobError(ref, m)
 }
 
 // A failed batch must not hide readable neighbors of a corrupt object.
-func retryManifestRead(rx repoExec, ref string, m manifestQueueItem, err error) ([]byte, error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return nil, err
-	}
-	return readFileAt(rx, ref, m.path, maxDiffFileBytes)
+func retryBatchIndividually(err error) bool {
+	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrMissingGitObject)
 }
 
 func (b *manifestBatch) load(rx repoExec, window []manifestQueueItem, contents bool) error {

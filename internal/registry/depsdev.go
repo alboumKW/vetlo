@@ -127,30 +127,32 @@ func isLiveCratesHost(rawURL string) bool {
 	return host == "crates.io" || strings.HasSuffix(host, ".crates.io")
 }
 
-func (c *Client) paceCratesRequest(ctx context.Context) {
+func (c *Client) paceCratesRequest(ctx context.Context) bool {
 	if !isLiveCratesHost(c.CratesURL) {
-		return
+		return ctx.Err() == nil
 	}
-	c.cratesMu.Lock()
-	now := time.Now()
-	wait := time.Until(c.cratesNext)
-	if wait <= 0 {
-		wait = 0
-		c.cratesNext = now.Add(cratesMinInterval)
-	} else {
-		c.cratesNext = c.cratesNext.Add(cratesMinInterval)
+	// Claim a start only when due. Cancelled lookups must not reserve slots
+	// in a later scan, and delayed timers must not let requests bunch up.
+	for ctx.Err() == nil {
+		c.cratesMu.Lock()
+		now := time.Now()
+		wait := c.cratesNext.Sub(now)
+		if wait <= 0 {
+			c.cratesNext = now.Add(cratesMinInterval)
+		}
+		c.cratesMu.Unlock()
+		if wait <= 0 {
+			return true
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
-	c.cratesMu.Unlock()
-
-	if wait <= 0 {
-		return
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-	}
+	return false
 }
 
 type publishTimeInfo struct {
@@ -569,39 +571,58 @@ func (c *Client) queryDepsDevBatch(ctx context.Context, batch []lockfile.Package
 	}
 }
 
-func (c *Client) fallbackPublishTimes(ctx context.Context, missing []lockfile.Package, out map[string]publishTimeInfo) {
-	sem := make(chan struct{}, maxFallbackWorkers)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+// Two workers prefer paced crates.io requests so other registries can
+// progress. Once a queue drains, its workers help with the remaining work.
+func runRegistryLookups(ctx context.Context, pkgs []lockfile.Package, lookup func(lockfile.Package)) {
+	crates := make(chan int, len(pkgs))
+	others := make(chan int, len(pkgs))
+	for i := range pkgs {
+		if pkgs[i].Ecosystem == lockfile.EcosystemCargo {
+			crates <- i
+		} else {
+			others <- i
+		}
+	}
+	close(crates)
+	close(others)
 
-loop:
-	for _, pkg := range missing {
-		if ctx.Err() != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			break loop
-		case sem <- struct{}{}:
-		}
+	var wg sync.WaitGroup
+	for i := range min(maxFallbackWorkers, len(pkgs)) {
 		wg.Add(1)
-		go func(p lockfile.Package) {
+		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
-			info := c.fetchSingleRegistryTime(ctx, p)
-			if !info.Found && info.UnverifiedCause == "" && len(info.YankedArtifacts) == 0 {
-				return
+			first, second := others, crates
+			if i < 2 {
+				first, second = crates, others
 			}
-			key := c.publishLookupKey(p)
-			mu.Lock()
-			out[key] = info
-			mu.Unlock()
-			if info.Found && len(info.YankedArtifacts) == 0 && info.UnverifiedCause == "" && !c.needsPyPIArtifactVerification(p) {
-				c.Cache.Set(publishCacheKey(p), info.PublishedAt)
+			for _, queue := range []<-chan int{first, second} {
+				for i := range queue {
+					if ctx.Err() != nil {
+						return
+					}
+					lookup(pkgs[i])
+				}
 			}
-		}(pkg)
+		}()
 	}
 	wg.Wait()
+}
+
+func (c *Client) fallbackPublishTimes(ctx context.Context, missing []lockfile.Package, out map[string]publishTimeInfo) {
+	var mu sync.Mutex
+	runRegistryLookups(ctx, missing, func(p lockfile.Package) {
+		info := c.fetchSingleRegistryTime(ctx, p)
+		if !info.Found && info.UnverifiedCause == "" && len(info.YankedArtifacts) == 0 {
+			return
+		}
+		key := c.publishLookupKey(p)
+		mu.Lock()
+		out[key] = info
+		mu.Unlock()
+		if info.Found && len(info.YankedArtifacts) == 0 && info.UnverifiedCause == "" && !c.needsPyPIArtifactVerification(p) {
+			c.Cache.Set(publishCacheKey(p), info.PublishedAt)
+		}
+	})
 }
 
 func urlBasename(raw string) string {
@@ -629,17 +650,9 @@ func (c *Client) fetchSingleRegistryTime(ctx context.Context, p lockfile.Package
 	}
 	switch p.Ecosystem {
 	case lockfile.EcosystemCargo:
-		c.paceCratesRequest(ctx)
-		u := fmt.Sprintf("%s/%s/%s", strings.TrimRight(c.CratesURL, "/"), url.PathEscape(p.Name), url.PathEscape(p.Version))
-		var resp struct {
-			Version struct {
-				CreatedAt string `json:"created_at"`
-			} `json:"version"`
-		}
-		if c.getJSON(ctx, u, 2*1024*1024, &resp) {
-			if t, err := time.Parse(time.RFC3339, resp.Version.CreatedAt); err == nil && !t.IsZero() {
-				return publishTimeInfo{PublishedAt: t.UTC(), Found: true}
-			}
+		version := c.fetchCrateVersion(ctx, p)
+		if t, err := time.Parse(time.RFC3339, version.CreatedAt); err == nil && !t.IsZero() {
+			return publishTimeInfo{PublishedAt: t.UTC(), Found: true}
 		}
 	case lockfile.EcosystemPyPI:
 		u := fmt.Sprintf("%s/%s/%s/json", strings.TrimRight(c.PyPIURL, "/"), url.PathEscape(p.Name), url.PathEscape(p.Version))
@@ -1258,30 +1271,13 @@ func (c *Client) inspectRecentPackages(ctx context.Context, pkgs []lockfile.Pack
 		return out
 	}
 
-	sem := make(chan struct{}, maxFallbackWorkers)
 	var mu sync.Mutex
-	var wg sync.WaitGroup
-loop:
-	for _, pkg := range unique {
-		if ctx.Err() != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			break loop
-		case sem <- struct{}{}:
-		}
-		wg.Add(1)
-		go func(p lockfile.Package) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			risk := c.inspectSingleRecentPackage(ctx, p, minAge, now, goCutoff)
-			mu.Lock()
-			out[c.publishLookupKey(p)] = risk
-			mu.Unlock()
-		}(pkg)
-	}
-	wg.Wait()
+	runRegistryLookups(ctx, unique, func(p lockfile.Package) {
+		risk := c.inspectSingleRecentPackage(ctx, p, minAge, now, goCutoff)
+		mu.Lock()
+		out[c.publishLookupKey(p)] = risk
+		mu.Unlock()
+	})
 	return out
 }
 
@@ -1392,56 +1388,7 @@ func (c *Client) inspectSingleRecentPackage(ctx context.Context, p lockfile.Pack
 		return risk
 
 	case lockfile.EcosystemCargo:
-		uVer := fmt.Sprintf("%s/%s/%s", strings.TrimRight(c.CratesURL, "/"), url.PathEscape(p.Name), url.PathEscape(p.Version))
-		var verResp struct {
-			Version *struct {
-				Yanked *bool `json:"yanked"`
-			} `json:"version"`
-		}
-		c.paceCratesRequest(ctx)
-		verOK := c.getJSON(ctx, uVer, 2*1024*1024, &verResp) && verResp.Version != nil && verResp.Version.Yanked != nil
-
-		uCrate := fmt.Sprintf("%s/%s", strings.TrimRight(c.CratesURL, "/"), url.PathEscape(p.Name))
-		var crateResp struct {
-			Crate struct {
-				CreatedAt string `json:"created_at"`
-			} `json:"crate"`
-		}
-		c.paceCratesRequest(ctx)
-		crateOK := c.getJSON(ctx, uCrate, 2*1024*1024, &crateResp)
-
-		var crateCreated time.Time
-		crateCreatedOK := false
-		if crateOK && crateResp.Crate.CreatedAt != "" {
-			if ct, err := time.Parse(time.RFC3339, crateResp.Crate.CreatedAt); err == nil && !ct.IsZero() {
-				crateCreated = ct.UTC()
-				crateCreatedOK = true
-			}
-		}
-
-		risk := recentPackageRisk{}
-		if verOK && *verResp.Version.Yanked {
-			risk.HighRisk = true
-			risk.Reasons = append(risk.Reasons, "yanked on crates.io")
-		}
-		if crateCreatedOK {
-			crateAge := now.Sub(crateCreated)
-			if crateAge < 0 {
-				crateAge = 0
-			}
-			if crateAge < minAge {
-				risk.HighRisk = true
-				risk.Reasons = append(risk.Reasons, fmt.Sprintf("brand-new crate created %s ago", formatAge(crateAge)))
-			}
-		}
-		if !verOK || !crateOK || !crateCreatedOK {
-			return risk
-		}
-		risk.Inspected = true
-		if !risk.HighRisk {
-			risk.SummaryNote = "inspected crates.io metadata (established crate, not yanked)"
-		}
-		return risk
+		return c.inspectRecentCrate(ctx, p, minAge, now)
 
 	case lockfile.EcosystemPyPI:
 		u := fmt.Sprintf("%s/%s/%s/json", strings.TrimRight(c.PyPIURL, "/"), url.PathEscape(p.Name), url.PathEscape(p.Version))

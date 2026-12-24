@@ -17,7 +17,7 @@ const (
 	maxCacheFileBytes   = 16 * 1024 * 1024
 	maxCacheEntries     = 50000
 	maxGoSumCheckpoints = 256
-	publishCacheVersion = 4
+	publishCacheVersion = 5
 	npmCachePrefix      = "npm:v2:"
 )
 
@@ -32,6 +32,7 @@ type publishCacheDisk struct {
 	Entries          map[string]string `json:"entries,omitempty"`
 	GoSumRecords     map[string]int64  `json:"go_sum_records,omitempty"`
 	GoSumCheckpoints []GoSumCheckpoint `json:"go_sum_checkpoints,omitempty"`
+	GoSumCoverage    []GoSumCheckpoint `json:"go_sum_coverage,omitempty"`
 }
 
 type PublishCache struct {
@@ -45,6 +46,8 @@ type PublishCache struct {
 	goSumUpdates       map[string]int64
 	goSumCheckpoints   []GoSumCheckpoint
 	goSumCheckpointAdd []GoSumCheckpoint
+	goSumCoverage      []GoSumCheckpoint
+	goSumEvicted       []GoSumCheckpoint
 	dirty              bool
 	gen                uint64
 }
@@ -79,7 +82,7 @@ func NewMemoryCache() *PublishCache {
 }
 
 func OpenCache(path string) *PublishCache {
-	entries, goSum, checkpoints := readCacheFile(path, maxCacheEntries)
+	entries, goSum, checkpoints, coverage := readCacheFile(path, maxCacheEntries)
 	return &PublishCache{
 		path:             path,
 		maxEntries:       maxCacheEntries,
@@ -89,6 +92,7 @@ func OpenCache(path string) *PublishCache {
 		goSumRecords:     goSum,
 		goSumUpdates:     map[string]int64{},
 		goSumCheckpoints: checkpoints,
+		goSumCoverage:    coverage,
 	}
 }
 
@@ -99,23 +103,23 @@ func (c *PublishCache) limit() int {
 	return maxCacheEntries
 }
 
-func readCacheFile(path string, limit int) (map[string]time.Time, map[string]int64, []GoSumCheckpoint) {
+func readCacheFile(path string, limit int) (map[string]time.Time, map[string]int64, []GoSumCheckpoint, []GoSumCheckpoint) {
 	out := map[string]time.Time{}
 	goSum := map[string]int64{}
-	var checkpoints []GoSumCheckpoint
+	var checkpoints, coverage []GoSumCheckpoint
 	f, err := os.Open(path)
 	if err != nil {
-		return out, goSum, nil
+		return out, goSum, nil, nil
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxCacheFileBytes+1))
 	if err != nil || int64(len(data)) > maxCacheFileBytes {
-		return out, goSum, nil
+		return out, goSum, nil, nil
 	}
 	var probe map[string]json.RawMessage
 	if json.Unmarshal(data, &probe) != nil {
-		return out, goSum, nil
+		return out, goSum, nil, nil
 	}
 
 	isVersioned := false
@@ -143,7 +147,7 @@ func readCacheFile(path string, limit int) (map[string]time.Time, map[string]int
 	if isVersioned {
 		var disk publishCacheDisk
 		if json.Unmarshal(data, &disk) != nil {
-			return out, goSum, nil
+			return out, goSum, nil, nil
 		}
 		for k, v := range disk.Entries {
 			// Legacy "go:..." (commit-time) and unversioned "npm:..." (pre-version-validation) keys are ignored.
@@ -159,19 +163,12 @@ func readCacheFile(path string, limit int) (map[string]time.Time, map[string]int
 				goSum[k] = rec
 			}
 		}
-		for _, cp := range disk.GoSumCheckpoints {
-			if strings.TrimSpace(cp.KeyID) != "" && !cp.ObservedAt.IsZero() && cp.TreeSize > 0 {
-				checkpoints = append(checkpoints, GoSumCheckpoint{
-					KeyID:      strings.TrimSpace(cp.KeyID),
-					ObservedAt: cp.ObservedAt.UTC(),
-					TreeSize:   cp.TreeSize,
-				})
-			}
-		}
+		checkpoints = disk.GoSumCheckpoints
+		coverage = disk.GoSumCoverage
 	} else {
 		var raw map[string]string
 		if json.Unmarshal(data, &raw) != nil {
-			return out, goSum, nil
+			return out, goSum, nil, nil
 		}
 		for k, v := range raw {
 			if isLegacyPublishCacheKey(k) {
@@ -182,12 +179,62 @@ func readCacheFile(path string, limit int) (map[string]time.Time, map[string]int
 			}
 		}
 	}
-	return capCacheEntries(out, limit), capGoSumRecords(goSum, limit), normalizeGoSumCheckpoints(checkpoints, maxGoSumCheckpoints)
+	goSum = capGoSumRecords(goSum, limit)
+	history, evicted := splitGoSumCheckpoints(checkpoints, maxGoSumCheckpoints)
+	coverage = goSumRecordCoverage(goSum, history, append(coverage, evicted...))
+	return capCacheEntries(out, limit), goSum, history, coverage
+}
+
+// goSumRecordCoverage keeps the first observation covering each retained
+// record, omitting points still present in the shared history. Many records
+// can use the same checkpoint. Keep its real verifier, time and tree size.
+func goSumRecordCoverage(records map[string]int64, history, observations []GoSumCheckpoint) []GoSumCheckpoint {
+	if len(records) == 0 || len(observations) == 0 {
+		return nil
+	}
+	all := normalizeGoSumCheckpoints(append(observations, history...), 0)
+	shared := make(map[GoSumCheckpoint]bool, len(history))
+	for _, cp := range history {
+		shared[cp] = true
+	}
+	byVerifier := make(map[string][]GoSumCheckpoint)
+	for _, cp := range all {
+		byVerifier[cp.KeyID] = append(byVerifier[cp.KeyID], cp)
+	}
+	// Normalization makes both time and tree size increasing per verifier.
+	// Search once per record instead of scanning the cache for each point.
+	needed := make(map[GoSumCheckpoint]bool)
+	for key, rec := range records {
+		name, ok := strings.CutPrefix(key, goSumCachePrefix)
+		i := strings.LastIndexByte(name, '|')
+		if !ok || i <= 0 || rec < 0 {
+			continue
+		}
+		points := byVerifier[name[:i]]
+		j := sort.Search(len(points), func(j int) bool { return points[j].TreeSize > rec })
+		if j < len(points) && !shared[points[j]] {
+			needed[points[j]] = true
+		}
+	}
+	var coverage []GoSumCheckpoint
+	for _, cp := range all {
+		if needed[cp] {
+			coverage = append(coverage, cp)
+		}
+	}
+	return coverage
 }
 
 func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoint {
+	kept, _ := splitGoSumCheckpoints(in, limit)
+	return kept
+}
+
+// Only compaction can lose a useful observation. Normalization alone drops
+// points already covered by an equal or larger tree observed no later.
+func splitGoSumCheckpoints(in []GoSumCheckpoint, limit int) ([]GoSumCheckpoint, []GoSumCheckpoint) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
 	list := make([]GoSumCheckpoint, 0, len(in))
 	for _, cp := range in {
@@ -198,7 +245,7 @@ func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoin
 		list = append(list, GoSumCheckpoint{KeyID: keyID, ObservedAt: cp.ObservedAt.UTC(), TreeSize: cp.TreeSize})
 	}
 	if len(list) == 0 {
-		return nil
+		return nil, nil
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].KeyID != list[j].KeyID {
@@ -235,8 +282,9 @@ func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoin
 		maxTree = cp.TreeSize
 		dedup = append(dedup, cp)
 	}
+	var evicted []GoSumCheckpoint
 	if limit > 0 && len(dedup) > limit {
-		dedup = compactGoSumCheckpoints(dedup, limit)
+		dedup, evicted = compactGoSumCheckpoints(dedup, limit)
 	}
 	sort.Slice(dedup, func(i, j int) bool {
 		if !dedup[i].ObservedAt.Equal(dedup[j].ObservedAt) {
@@ -247,15 +295,16 @@ func normalizeGoSumCheckpoints(in []GoSumCheckpoint, limit int) []GoSumCheckpoin
 		}
 		return dedup[i].TreeSize < dedup[j].TreeSize
 	})
-	return dedup
+	return dedup, evicted
 }
 
 // compactGoSumCheckpoints takes observations ordered by verifier, then time.
 // Keep each verifier's first and last observations whenever they fit. Process
 // disk merges one observation at a time so each eviction considers at most
 // limit+1 points, including the gaps left by previous evictions.
-func compactGoSumCheckpoints(history []GoSumCheckpoint, limit int) []GoSumCheckpoint {
+func compactGoSumCheckpoints(history []GoSumCheckpoint, limit int) ([]GoSumCheckpoint, []GoSumCheckpoint) {
 	kept := make([]GoSumCheckpoint, limit, limit+1)
+	evicted := make([]GoSumCheckpoint, 0, len(history)-limit)
 	copy(kept, history)
 	for pos := limit; pos < len(history); pos++ {
 		cp := history[pos]
@@ -285,6 +334,7 @@ func compactGoSumCheckpoints(history []GoSumCheckpoint, limit int) []GoSumCheckp
 			// Only endpoints fit. Skip an incoming point if a later one
 			// will replace it in the same verifier's group.
 			if pos+1 < len(history) && history[pos-1].KeyID == history[pos+1].KeyID {
+				evicted = append(evicted, cp)
 				kept = kept[:limit]
 				continue
 			}
@@ -296,9 +346,10 @@ func compactGoSumCheckpoints(history []GoSumCheckpoint, limit int) []GoSumCheckp
 				}
 			}
 		}
+		evicted = append(evicted, kept[drop])
 		kept = append(kept[:drop], kept[drop+1:]...)
 	}
-	return kept
+	return kept, evicted
 }
 
 type cacheEntry struct {
@@ -429,12 +480,18 @@ func (c *PublishCache) SetGoSumRecord(key string, rec int64) {
 			target = limit - limit/20
 		}
 		c.goSumRecords = capGoSumRecords(c.goSumRecords, target)
+		c.compactGoSumCoverage()
 		if len(c.goSumUpdates) > limit {
 			c.goSumUpdates = capGoSumRecords(c.goSumUpdates, target)
 		}
 	}
 	c.dirty = true
 	c.gen++
+}
+
+func (c *PublishCache) compactGoSumCoverage() {
+	c.goSumCoverage = goSumRecordCoverage(c.goSumRecords, c.goSumCheckpoints, append(c.goSumCoverage, c.goSumEvicted...))
+	c.goSumEvicted = nil
 }
 
 func (c *PublishCache) RecordGoSumCheckpoint(keyID string, observedAt time.Time, treeSize int64) {
@@ -445,10 +502,37 @@ func (c *PublishCache) RecordGoSumCheckpoint(keyID string, observedAt time.Time,
 	cp := GoSumCheckpoint{KeyID: keyID, ObservedAt: observedAt.UTC(), TreeSize: treeSize}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.goSumCheckpoints = normalizeGoSumCheckpoints(append(c.goSumCheckpoints, cp), maxGoSumCheckpoints)
+	// Batch evictions so a verified lookup never needs a full record scan
+	// for each new tree. Save also folds any partial batch into coverage.
+	var evicted []GoSumCheckpoint
+	c.goSumCheckpoints, evicted = splitGoSumCheckpoints(append(c.goSumCheckpoints, cp), maxGoSumCheckpoints)
+	c.goSumEvicted = append(c.goSumEvicted, evicted...)
 	c.goSumCheckpointAdd = normalizeGoSumCheckpoints(append(c.goSumCheckpointAdd, cp), maxGoSumCheckpoints)
+	if len(c.goSumEvicted) >= maxGoSumCheckpoints {
+		c.compactGoSumCoverage()
+	}
 	c.dirty = true
 	c.gen++
+}
+
+func (c *PublishCache) goSumCheckpointAt(keyID string, cutoff time.Time) GoSumCheckpoint {
+	if c == nil || keyID == "" {
+		return GoSumCheckpoint{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var best GoSumCheckpoint
+	for _, points := range [][]GoSumCheckpoint{c.goSumCheckpoints, c.goSumCoverage, c.goSumEvicted} {
+		for _, cp := range points {
+			if cp.KeyID != keyID || cp.ObservedAt.IsZero() || cp.ObservedAt.After(cutoff) {
+				continue
+			}
+			if cp.TreeSize > best.TreeSize || cp.TreeSize == best.TreeSize && cp.ObservedAt.Before(best.ObservedAt) {
+				best = cp
+			}
+		}
+	}
+	return best
 }
 
 func (c *PublishCache) GoSumCheckpoints(keyID string) []GoSumCheckpoint {
@@ -522,7 +606,7 @@ func acquireCacheLockContext(ctx context.Context, lockPath string) (func(), erro
 	}
 }
 
-func marshalCacheDisk(entries map[string]time.Time, goSum map[string]int64, checkpoints []GoSumCheckpoint) ([]byte, error) {
+func marshalCacheDisk(entries map[string]time.Time, goSum map[string]int64, checkpoints, coverage []GoSumCheckpoint) ([]byte, error) {
 	var rawEntries map[string]string
 	if len(entries) > 0 {
 		rawEntries = make(map[string]string, len(entries))
@@ -547,6 +631,7 @@ func marshalCacheDisk(entries map[string]time.Time, goSum map[string]int64, chec
 		Entries:          rawEntries,
 		GoSumRecords:     rawGoSum,
 		GoSumCheckpoints: normalizeGoSumCheckpoints(checkpoints, maxGoSumCheckpoints),
+		GoSumCoverage:    coverage,
 	})
 }
 
@@ -616,10 +701,12 @@ func (c *PublishCache) SaveContext(ctx context.Context) error {
 	}
 	cpSnapshot := append([]GoSumCheckpoint(nil), c.goSumCheckpoints...)
 	cpAddSnapshot := append([]GoSumCheckpoint(nil), c.goSumCheckpointAdd...)
+	coverageSnapshot := append([]GoSumCheckpoint(nil), c.goSumCoverage...)
+	coverageSnapshot = append(coverageSnapshot, c.goSumEvicted...)
 	c.mu.RUnlock()
 
 	// Re-read and merge any entries written concurrently by other vetlo processes.
-	merged, mergedGoSum, mergedCP := readCacheFile(c.path, limit)
+	merged, mergedGoSum, mergedCP, coverage := readCacheFile(c.path, limit)
 	for k, v := range memSnapshot {
 		if _, exists := merged[k]; !exists {
 			merged[k] = v
@@ -638,9 +725,13 @@ func (c *PublishCache) SaveContext(ctx context.Context) error {
 	}
 	merged = capCacheEntries(merged, limit)
 	mergedGoSum = capGoSumRecords(mergedGoSum, limit)
-	mergedCP = normalizeGoSumCheckpoints(append(append(mergedCP, cpSnapshot...), cpAddSnapshot...), maxGoSumCheckpoints)
+	// Choose coverage from both writers' observations before the merged
+	// history loses any points, using only the records that survived eviction.
+	mergedCP, evicted := splitGoSumCheckpoints(append(append(mergedCP, cpSnapshot...), cpAddSnapshot...), maxGoSumCheckpoints)
+	coverage = append(coverage, coverageSnapshot...)
+	coverage = goSumRecordCoverage(mergedGoSum, mergedCP, append(coverage, evicted...))
 
-	data, err := marshalCacheDisk(merged, mergedGoSum, mergedCP)
+	data, err := marshalCacheDisk(merged, mergedGoSum, mergedCP, coverage)
 	if err != nil {
 		return err
 	}
@@ -650,8 +741,9 @@ func (c *PublishCache) SaveContext(ctx context.Context) error {
 		}
 		if len(mergedGoSum) > 1 {
 			mergedGoSum = capGoSumRecords(mergedGoSum, len(mergedGoSum)/2)
+			coverage = goSumRecordCoverage(mergedGoSum, mergedCP, coverage)
 		}
-		data, err = marshalCacheDisk(merged, mergedGoSum, mergedCP)
+		data, err = marshalCacheDisk(merged, mergedGoSum, mergedCP, coverage)
 		if err != nil {
 			return err
 		}
@@ -688,6 +780,8 @@ func (c *PublishCache) SaveContext(ctx context.Context) error {
 		c.goSumUpdates = map[string]int64{}
 		c.goSumCheckpoints = mergedCP
 		c.goSumCheckpointAdd = nil
+		c.goSumCoverage = coverage
+		c.goSumEvicted = nil
 		c.dirty = false
 	}
 	c.mu.Unlock()

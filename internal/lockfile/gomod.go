@@ -4,9 +4,108 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"go/version"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var (
+	goModulePath       = regexp.MustCompile(`^[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*(/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)*$`)
+	goRetractedVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+incompatible)?$`)
+	goDebugSetting     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9]*=(go[0-9]+\.)?[0-9]+$`)
+)
+
+// IsDependencyFreeGoFile recognizes common go.mod and go.work files left
+// after the last dependency or replacement is removed. Parse alone cannot
+// establish this: it ignores unrelated directives and can also return no
+// packages for a truncated file. Keep the warning for unrecognized forms.
+func IsDependencyFreeGoFile(relPath string, data []byte) bool {
+	name := filepath.Base(relPath)
+	workspace := name == "go.work"
+	if !workspace && name != "go.mod" {
+		return false
+	}
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	seen := make(map[string]bool)
+	var block string
+	for raw := range bytes.Lines(data) {
+		line := strings.TrimSpace(stripGoModComment(string(raw)))
+		if line == "" {
+			continue
+		}
+		kw, arg := splitGoModKeyword(line)
+		if block != "" {
+			if line == ")" {
+				block = ""
+				continue
+			}
+			kw, arg = block, line
+		}
+		if (kw == "use" && !workspace) || (kw == "retract" && workspace) {
+			return false
+		}
+		switch kw {
+		case "godebug", "retract", "use":
+			if block == "" && arg == "(" {
+				block = kw
+				continue
+			}
+		default:
+			if seen[kw] || strings.ContainsAny(arg, " \t") {
+				return false
+			}
+			seen[kw] = true
+		}
+		switch kw {
+		case "module":
+			if workspace || !goModulePath.MatchString(arg) || strings.HasSuffix(arg, ".") || strings.Contains(arg, "./") {
+				return false
+			}
+		case "go":
+			if !strings.Contains(arg, ".") || strings.Contains(arg, "-") || !version.IsValid("go"+arg) {
+				return false
+			}
+		case "toolchain":
+			if arg != "default" && (!strings.Contains(arg, ".") || !version.IsValid(arg)) {
+				return false
+			}
+		case "godebug":
+			if !goDebugSetting.MatchString(arg) {
+				return false
+			}
+		case "use":
+			if strings.HasPrefix(arg, `"`) {
+				dir, err := strconv.Unquote(arg)
+				if err != nil {
+					return false
+				}
+				arg = dir
+			} else if strings.ContainsAny(arg, " \t\"") {
+				return false
+			}
+			if !isGoModDirectoryPath(arg) {
+				return false
+			}
+		case "retract":
+			if !validGoRetraction(arg) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return block == "" && (seen["module"] || workspace && seen["go"])
+}
+
+func validGoRetraction(arg string) bool {
+	if strings.HasPrefix(arg, "[") && strings.HasSuffix(arg, "]") {
+		lo, hi, ok := strings.Cut(arg[1:len(arg)-1], ",")
+		return ok && goRetractedVersion.MatchString(strings.TrimSpace(lo)) && goRetractedVersion.MatchString(strings.TrimSpace(hi))
+	}
+	return goRetractedVersion.MatchString(arg)
+}
 
 func parseGoMod(relPath string, data []byte) ([]Package, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))

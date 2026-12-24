@@ -126,10 +126,9 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			continue
 		}
 
-		prevInt := strings.TrimSpace(p.PrevIntegrity)
-		newInt := strings.TrimSpace(p.Integrity)
-		if sameVer && prevInt != "" {
-			if newInt == "" {
+		if sameVer {
+			changed, removed := p.IntegrityChanges()
+			if removed {
 				findings = append(findings, finding.Finding{
 					RuleID:    "VLT004",
 					Severity:  finding.SeverityCritical,
@@ -142,7 +141,8 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 					Source:    newOrigin,
 					RawSource: p.SourceURL,
 				})
-			} else if prevInt != newInt {
+			}
+			if changed {
 				findings = append(findings, finding.Finding{
 					RuleID:    "VLT004",
 					Severity:  finding.SeverityCritical,
@@ -438,6 +438,17 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 		}
 	}
 
+	// Leave disk-backed scans a small part of the caller's budget to save
+	// completed lookups even when another registry runs out of time. The
+	// original context still bounds lock acquisition and honors cancellation.
+	lookupCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && opts.MinAge > 0 && c.Cache != nil && c.Cache.path != "" {
+		if reserve := min(time.Until(deadline)/10, 2*time.Second); reserve > 0 {
+			var cancel context.CancelFunc
+			lookupCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+			defer cancel()
+		}
+	}
 	now := c.Now()
 
 	var (
@@ -454,14 +465,14 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pubInfos, goCutoff = c.fetchPublishTimes(ctx, lookupPkgs, opts.MinAge, now)
+			pubInfos, goCutoff = c.fetchPublishTimes(lookupCtx, lookupPkgs, opts.MinAge, now)
 		}()
 	}
 	if !opts.SkipOSV {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			osvHits, osvErr = c.queryOSV(ctx, lookupPkgs)
+			osvHits, osvErr = c.queryOSV(lookupCtx, lookupPkgs)
 			var allVulnIDs []string
 			for _, p := range lookupPkgs {
 				for _, id := range osvHits[p.Key()] {
@@ -471,7 +482,7 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 				}
 			}
 			if len(allVulnIDs) > 0 {
-				osvRecords, osvSevFailed = c.fetchOSVSeverities(ctx, allVulnIDs)
+				osvRecords, osvSevFailed = c.fetchOSVSeverities(lookupCtx, allVulnIDs)
 			}
 		}()
 	}
@@ -563,7 +574,7 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			}
 		}
 
-		riskByKey := c.inspectRecentPackages(ctx, freshPkgs, opts.MinAge, now, goCutoff)
+		riskByKey := c.inspectRecentPackages(lookupCtx, freshPkgs, opts.MinAge, now, goCutoff)
 		for _, item := range freshItems {
 			p := item.pkg
 			safeName := redactVersionOrURL(p.Name)
@@ -582,8 +593,9 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 				reasons = append(reasons, risk.Reasons...)
 			}
 			isHigh := risk.HighRisk || len(item.yankedArtifacts) > 0
-			if !risk.Inspected && !isHigh {
-				isHigh = true
+			coverage := ""
+			if !risk.Inspected {
+				coverage = "cooldown"
 				reasons = append(reasons, "could not inspect registry metadata (fail-closed)")
 			}
 			if ids := osvHits[p.Key()]; len(ids) > 0 {
@@ -597,10 +609,14 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			if risk.Inspected && risk.SummaryNote != "" {
 				note = risk.SummaryNote + "; double-check release"
 			}
-			if isHigh {
+			if isHigh || !risk.Inspected {
 				sev = finding.SeverityHigh
 				cat = ""
-				title = fmt.Sprintf("High-risk recent release %s@%s (newer than %s cooldown)", safeName, safeVer, formatAge(opts.MinAge))
+				if isHigh {
+					title = fmt.Sprintf("High-risk recent release %s@%s (newer than %s cooldown)", safeName, safeVer, formatAge(opts.MinAge))
+				} else {
+					title = fmt.Sprintf("Incomplete registry inspection for recent release %s@%s", safeName, safeVer)
+				}
 				note = strings.Join(reasons, "; ")
 			} else if risk.LowRisk {
 				sev = finding.SeverityLow
@@ -610,15 +626,16 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 				detail = fmt.Sprintf("first recorded in Go checksum database within cooldown (sumdb record %d >= cutoff %d; min-age: %s; %s)", item.goSumRecord, item.goSumCutoff, formatAge(opts.MinAge), note)
 			}
 			findings = append(findings, finding.Finding{
-				RuleID:    "VLT002",
-				Severity:  sev,
-				Category:  cat,
-				Title:     title,
-				Detail:    detail,
-				File:      p.File,
-				Ecosystem: string(p.Ecosystem),
-				Package:   safeName,
-				Version:   safeVer,
+				RuleID:        "VLT002",
+				CoverageCheck: coverage,
+				Severity:      sev,
+				Category:      cat,
+				Title:         title,
+				Detail:        detail,
+				File:          p.File,
+				Ecosystem:     string(p.Ecosystem),
+				Package:       safeName,
+				Version:       safeVer,
 			})
 		}
 

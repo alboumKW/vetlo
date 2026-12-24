@@ -45,13 +45,18 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 				cur.NonStandardSource = true
 			}
 		}
+		// Retain the original pairs for diffs. URLs can contain both delimiters
+		// used by Integrity, and a URL with no hash still identifies a file.
+		hashes := cur.uvHashes[u]
 		if h != "" {
+			hashes = append(hashes, h)
 			if u != "" {
 				curHashes = append(curHashes, u+"="+h)
 			} else {
 				curHashes = append(curHashes, h)
 			}
 		}
+		cur.uvHashes[u] = hashes
 	}
 
 	flushArtifactSub := func() {
@@ -115,6 +120,9 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 			if len(curHashes) > 0 {
 				sort.Strings(curHashes)
 				cur.Integrity = strings.Join(curHashes, ";")
+				for _, hashes := range cur.uvHashes {
+					sort.Strings(hashes)
+				}
 			}
 			// Keep SourceURL deterministic and independent of wheel/sdist ordering in uv.lock:
 			// prefer DeclaredSource, falling back to the lexicographically first artifact URL.
@@ -192,6 +200,7 @@ func parseUVLock(relPath string, data []byte) ([]Package, error) {
 			if isBareTOMLArrayHeader(line, "package") {
 				flush()
 				inPackage = true
+				cur.uvHashes = make(map[string][]string)
 				subSection = ""
 				continue
 			}
@@ -375,6 +384,9 @@ func netBraceDeltaOutsideQuotes(s string) int {
 }
 
 func isAllowedUVTopHeader(line string) bool {
+	if isBareTOMLArrayHeader(line, "manifest.dependency-metadata") {
+		return true
+	}
 	if !strings.HasPrefix(line, "[") || strings.HasPrefix(line, "[[") || !strings.HasSuffix(line, "]") {
 		return false
 	}

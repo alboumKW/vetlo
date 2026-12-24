@@ -42,10 +42,11 @@ var builtInGoSumAnchor = GoSumCheckpoint{
 }
 
 type goSumCutoff struct {
-	Valid         bool // true iff a verified sum.golang.org checkpoint observed <= CutoffTime exists
-	CutoffRec     int64
-	CutoffTime    time.Time
-	ObservedFresh map[string]time.Time
+	Valid            bool // true iff a verified sum.golang.org checkpoint observed <= CutoffTime exists
+	CutoffRec        int64
+	CutoffTime       time.Time
+	ObservedFresh    map[string]time.Time
+	cachedCheckpoint GoSumCheckpoint
 }
 
 type goIndexEntry struct {
@@ -225,22 +226,14 @@ func (c *Client) resolveGoSumCutoff(ctx context.Context, minAge time.Duration, n
 	}
 
 	if verifier, ok := parseGoSumDBVerifierKey(c.goSumDBKeyOrDefault()); ok {
-		checkpoints := c.Cache.GoSumCheckpoints(verifier.id)
+		res.cachedCheckpoint = c.Cache.goSumCheckpointAt(verifier.id, cutoffTime)
+		res.CutoffRec = res.cachedCheckpoint.TreeSize
 		if c.GoSumDBURL == defaultGoSumDBURL && c.goSumDBKeyOrDefault() == defaultGoSumDBKey && !c.goSumDBLookupUnmockedInTest() {
-			checkpoints = append(checkpoints, builtInGoSumAnchor)
-		}
-		for _, cp := range checkpoints {
-			if cp.ObservedAt.IsZero() || cp.TreeSize <= 0 {
-				continue
-			}
-			obs := cp.ObservedAt.UTC()
-			if !obs.After(cutoffTime) {
-				if !res.Valid || cp.TreeSize > res.CutoffRec {
-					res.Valid = true
-					res.CutoffRec = cp.TreeSize
-				}
+			if !builtInGoSumAnchor.ObservedAt.IsZero() && !builtInGoSumAnchor.ObservedAt.After(cutoffTime) {
+				res.CutoffRec = max(res.CutoffRec, builtInGoSumAnchor.TreeSize)
 			}
 		}
+		res.Valid = res.CutoffRec > 0
 	}
 
 	if ctx.Err() != nil || c.goSumDBUnmockedInTest() || c.goIndexUnmockedInTest() {
@@ -714,6 +707,7 @@ func (c *Client) verifyGoModulesWithSumDB(ctx context.Context, goPkgs []lockfile
 
 	sem := make(chan struct{}, maxFallbackWorkers)
 	var mu sync.Mutex
+	var verified bool
 	var wg sync.WaitGroup
 
 loop:
@@ -761,11 +755,19 @@ loop:
 				}
 			}
 			mu.Lock()
+			verified = verified || info.VerifiedByGoSum
 			out[key] = info
 			mu.Unlock()
 		}(pkg)
 	}
 	wg.Wait()
+	// A large batch can compact away the selected tree before a newly
+	// verified record enters the cache. Restore that actual observation
+	// if needed. Never persist the endpoint-specific built-in anchor.
+	cp := cutoff.cachedCheckpoint
+	if verified && cp.TreeSize == cutoff.CutoffRec && c.Cache.goSumCheckpointAt(cp.KeyID, cp.ObservedAt).TreeSize < cp.TreeSize {
+		c.Cache.RecordGoSumCheckpoint(cp.KeyID, cp.ObservedAt, cp.TreeSize)
+	}
 	return cutoff
 }
 

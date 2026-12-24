@@ -29,6 +29,73 @@ func hasHookTarget(refs []HookRef, target string) bool {
 	return false
 }
 
+func TestWorkflowCheckoutRepository(t *testing.T) {
+	const workflow = `on:
+  pull_request_target:
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: `
+	const ownerConfig = "${{ github.repository_owner }}/triage-config"
+	for _, tc := range []struct {
+		repository, ref string
+		want, possible  bool
+	}{
+		{ownerConfig, "main", false, false},
+		{"${{ github.event.repository.owner.login }}/triage-config", "main", false, false},
+		{"'${{ github.event.pull_request.base.repo.owner.login }}/triage-config'", "${{ github.base_ref }}", false, false},
+		{ownerConfig, "${{ github.event.pull_request.head.sha }}", true, false},
+		{"${{ github.event.pull_request.head.repo.full_name }}", "main", true, false},
+		{"${{ github.repository_owner }}/${{ env.CONFIG }}", "main", true, true},
+		{"${{ github.repository_owner", "main", true, true},
+		{ownerConfig, "${{ needs.triage.outputs.ref }}", true, true},
+	} {
+		doc := workflow + tc.repository + "\n          ref: " + tc.ref + "\n"
+		fs := ScanFile(".github/workflows/triage.yml", []byte(doc))
+		if !tc.want && len(fs) == 0 {
+			continue
+		}
+		if !tc.want || len(fs) != 1 || !hasRule(fs, "VLT012", finding.SeverityHigh) ||
+			strings.Contains(strings.ToLower(fs[0].Title), "possible") != tc.possible {
+			t.Errorf("repository %q, ref %q: unexpected findings %+v", tc.repository, tc.ref, fs)
+		}
+	}
+}
+
+func TestWorkflowConcurrencyHeadReference(t *testing.T) {
+	const on = "on: pull_request_target\n"
+	const job = "jobs:\n  triage:\n    runs-on: ubuntu-latest\n"
+	const group = "group: triage-${{ github.head_ref }}\n"
+	const checkout = "    steps:\n      - run: git checkout --detach ${{ github.sha }}\n"
+	for _, doc := range []string{
+		on + "concurrency:\n  " + group + job + checkout,
+		on + "concurrency: triage-${{ github.head_ref }}\n" + job + checkout,
+		on + "concurrency:\n  group: ${{ github.event_name == 'pull_request_target' && github.head_ref || github.ref }}\n" + job + checkout,
+		on + job + "    concurrency:\n      cancel-in-progress: true\n      " + group + checkout,
+	} {
+		if fs := ScanFile(".github/workflows/triage.yml", []byte(doc)); len(fs) != 0 {
+			t.Errorf("unexpected findings for concurrency group: %+v\n%s", fs, doc)
+		}
+	}
+	const prefix = on + "concurrency:\n  " + group + job
+	for _, doc := range []string{
+		prefix + "    env:\n      GROUP: ${{ github.head_ref }}\n    steps:\n      - run: git checkout \"$GROUP\"\n",
+		prefix + "    env:\n      CONCURRENCY: ${{ github.head_ref }}\n    steps:\n      - run: git checkout \"$CONCURRENCY\"\n",
+		prefix + "    steps:\n      - run: git checkout ${{ github.head_ref }}\n",
+		on + "concurrency:\n  group: &head ${{ github.head_ref }}\n" + job +
+			"    env:\n      REF: *head\n    steps:\n      - run: git checkout \"$REF\"\n",
+		on + "concurrency: {group: &head '${{ github.head_ref }}'}\n" + job +
+			"    env:\n      REF: *head\n    steps:\n      - run: git checkout \"$REF\"\n",
+	} {
+		if fs := ScanFile(".github/workflows/triage.yml", []byte(doc)); !hasRule(fs, "VLT012", finding.SeverityHigh) {
+			t.Errorf("missing checkout finding: %+v\n%s", fs, doc)
+		}
+	}
+}
+
 func TestWorkflowsBareCRMultilineOnAndQuotedUses(t *testing.T) {
 	// Bare CR must fail closed with HIGH VLT014.
 	bareCR := []byte("on: pull_request_target\rjobs:\r  a:\r    runs-on: ubuntu-latest\r")
@@ -238,6 +305,54 @@ rustflags = ["-C", "target-cpu=native", "-C", "link-arg=-fuse-ld=lld", "-C", "li
 `)
 	if fs := ScanFile(".cargo/config.toml", benignCargo); len(fs) != 0 {
 		t.Fatalf("expected 0 findings for benign .cargo/config.toml, got %+v", fs)
+	}
+}
+
+func TestPNPMWorkspaceListIndentation(t *testing.T) {
+	const file = "pnpm-workspace.yaml"
+	for _, doc := range []string{
+		"packages:\n  - \"packages/*\"\n  - \"apps/*\"\n",
+		"packages:\n- \"packages/*\"\n- \"apps/*\"\n",
+		"gitShallowHosts:\n- github.com\nchangedFilesIgnorePattern:\n- '**/README.md'\n",
+		"'packages': # workspaces\r\n- apps/*\r\n\r\n# exclusions\r\n- '!apps/test'\r\nonlyBuiltDependencies:\r\n- esbuild\r\n",
+	} {
+		if fs := ScanFile(file, []byte(doc)); len(fs) != 0 {
+			t.Errorf("unexpected workspace findings: %+v\n%s", fs, doc)
+		}
+		// An unchanged manifest is still inspected for hooks when another file changes.
+		if refs, err := ExtractHookRefs(file, []byte(doc)); err != nil || len(refs) != 0 {
+			t.Errorf("unexpected hook refs %v, error %v\n%s", refs, err, doc)
+		}
+	}
+	data := []byte("packages:\n- apps/*\npnpmfile: ./scripts/hook.cjs\nregistries:\n  default: https://registry.example/\n")
+	if fs := ScanFile(file, data); len(fs) != 2 || !hasRule(fs, "VLT008", finding.SeverityHigh) || !hasRule(fs, "VLT004", finding.SeverityHigh) {
+		t.Errorf("missing settings after list: %+v", fs)
+	}
+	if refs, err := ExtractHookRefs(file, data); err != nil || !hasHookTarget(refs, "scripts/hook.cjs") {
+		t.Errorf("missing hook after list: refs %v, error %v", refs, err)
+	}
+}
+
+func TestPNPMWorkspaceInvalidLists(t *testing.T) {
+	const file = "pnpm-workspace.yaml"
+	for _, doc := range []string{
+		"- apps/*\n",
+		"registries:\n- apps/*\n",
+		"unknown:\n- apps/*\n",
+		"packages: []\n- apps/*\n",
+		"packages:\n- apps/*\n---\n- libs/*\n",
+		"packages:\n- apps/*\nstrictSsl: true\n- libs/*\n",
+		"packages:\n  - apps/*\n- libs/*\n",
+		"packages:\n-apps/*\n",
+		"packages:\n- pnpmfile: ./scripts/hook.cjs\n",
+		"packages:\n- *alias\n",
+	} {
+		if fs := ScanFile(file, []byte(doc)); !hasRule(fs, "VLT014", finding.SeverityHigh) {
+			t.Errorf("missing invalid workspace finding: %+v\n%s", fs, doc)
+		}
+		if _, err := ExtractHookRefs(file, []byte(doc)); err == nil {
+			t.Errorf("missing hook coverage error for %q", doc)
+		}
 	}
 }
 

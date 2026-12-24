@@ -32,7 +32,15 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 	inOnBlock := false
 	inExplicitOnKey := false
 	rootIndent := -1
+	var concurrency workflowConcurrency
+	hasPossiblePRHeadCheckout := false
 	hasDirectPRHeadCheckout := false
+	recordCheckout := func(lower string) {
+		hasPossiblePRHeadCheckout = true
+		if hasPRHeadReference(lower) || strings.Contains(lower, "gh pr checkout") {
+			hasDirectPRHeadCheckout = true
+		}
+	}
 	hasPRHeadMention := false
 	hasGitCheckoutVerb := false
 	hasTarballDownload := false
@@ -78,6 +86,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		if rootIndent < 0 {
 			rootIndent = indent
 		}
+		inConcurrency := concurrency.observe(lower, indent, rootIndent)
 
 		// Lines indented deeper than a block scalar key (`run: |`, `script: |`) are text.
 		// There a `repository:` line (a here-document, an API payload, a Markdown bullet)
@@ -94,7 +103,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		if multilineKeyKind != "" {
 			if indent > multilineKeyIndent {
 				if isUnsafeCheckoutKeyValue(multilineKeyKind, trimmed) {
-					hasDirectPRHeadCheckout = true
+					recordCheckout(lower)
 				}
 				continue
 			}
@@ -109,7 +118,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 					multilineKeyKind = explicitKeyKind
 					multilineKeyIndent = indent
 				} else if isUnsafeCheckoutKeyValue(explicitKeyKind, val) {
-					hasDirectPRHeadCheckout = true
+					recordCheckout(lower)
 				}
 				explicitKeyKind = ""
 				explicitKeyIndent = -1
@@ -124,7 +133,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		if inReusableWith {
 			if indent > reusableWithIndent {
 				if hasPRHeadReference(lower) || isUnsafeReusableInputLine(trimmed) {
-					hasDirectPRHeadCheckout = true
+					recordCheckout(lower)
 				}
 			} else {
 				inReusableWith = false
@@ -192,7 +201,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 				prTargetLine = lineNum
 			}
 		}
-		if !strings.HasPrefix(lower, "if:") && hasPRHeadReference(lower) {
+		if !inConcurrency && !strings.HasPrefix(lower, "if:") && hasPRHeadReference(lower) {
 			hasPRHeadMention = true
 		}
 		if reusableCallIndent >= 0 && (indent < reusableCallIndent || (indent == reusableCallIndent && (strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")))) {
@@ -205,7 +214,7 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		}
 		if !inTextBlock && reusableCallIndent >= 0 && indent == reusableCallIndent && (lower == "with:" || strings.HasPrefix(lower, "with:")) {
 			if hasPRHeadReference(lower) {
-				hasDirectPRHeadCheckout = true
+				recordCheckout(lower)
 			} else {
 				inReusableWith = true
 				reusableWithIndent = indent
@@ -216,16 +225,13 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 			explicitKeyIndent = indent
 			continue
 		}
+		if isPRHeadCheckoutLine(trimmed, inTextBlock) {
+			recordCheckout(lower)
+		}
 		if kind := startsMultilineCheckoutKey(trimmed); kind != "" && (!inTextBlock || kind == "ref") {
-			if isPRHeadCheckoutLine(trimmed, inTextBlock) {
-				hasDirectPRHeadCheckout = true
-			}
 			multilineKeyKind = kind
 			multilineKeyIndent = indent
 			continue
-		}
-		if isPRHeadCheckoutLine(trimmed, inTextBlock) {
-			hasDirectPRHeadCheckout = true
 		}
 		if !inTextBlock {
 			if col, ok := blockScalarKeyColumn(line); ok {
@@ -307,11 +313,15 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 		})
 	}
 
-	if hasPullRequestTarget && (hasDirectPRHeadCheckout || (hasPRHeadMention && (hasGitCheckoutVerb || hasTarballDownload))) {
+	if hasPullRequestTarget && (hasPossiblePRHeadCheckout || (hasPRHeadMention && (hasGitCheckoutVerb || hasTarballDownload))) {
+		title := "Possible PR head checkout in a pull_request_target workflow"
+		if hasDirectPRHeadCheckout {
+			title = "Workflow uses pull_request_target with PR head ref checkout"
+		}
 		out = append(out, finding.Finding{
 			RuleID:   "VLT012",
 			Severity: finding.SeverityHigh,
-			Title:    "Workflow uses pull_request_target with PR head ref checkout",
+			Title:    title,
 			Detail:   "checking out untrusted PR head code in a pull_request_target workflow can expose write tokens and secrets to fork PRs",
 			File:     relPath,
 			Line:     prTargetLine,
@@ -319,6 +329,41 @@ func scanGitHubWorkflow(relPath string, data []byte) []finding.Finding {
 	}
 
 	return out
+}
+
+// Only workflow and job concurrency keys describe scheduling. A similarly named
+// environment variable or action input can still supply a ref to a later command.
+type workflowConcurrency struct {
+	inJobs            bool
+	jobIndent         int
+	fieldIndent       int
+	concurrencyIndent int
+}
+
+func (s *workflowConcurrency) observe(lower string, indent, rootIndent int) bool {
+	if indent == rootIndent {
+		*s = workflowConcurrency{inJobs: lower == "jobs:", concurrencyIndent: -1}
+	} else if s.inJobs {
+		if s.jobIndent == 0 || indent <= s.jobIndent {
+			s.jobIndent, s.fieldIndent = indent, 0
+		} else if s.fieldIndent == 0 {
+			s.fieldIndent = indent
+		}
+	}
+	if s.concurrencyIndent < 0 || indent <= s.concurrencyIndent {
+		s.concurrencyIndent = -1
+		if (indent != rootIndent && indent != s.fieldIndent) || !yamlIndicator(lower, "concurrency:") {
+			return false
+		}
+		s.concurrencyIndent = indent
+	}
+	// A YAML anchor can share the value with a later command. Ignore the
+	// logical AND operator in group expressions when checking for anchors.
+	if strings.Contains(strings.ReplaceAll(lower, "&&", ""), "&") {
+		s.concurrencyIndent = -1
+		return false
+	}
+	return true
 }
 
 func isWorkflowOnKeyLine(trimmed string) bool {
@@ -615,16 +660,14 @@ func isUnsafeCheckoutRepoValue(val string) bool {
 			break
 		}
 		rest = rest[start+3:]
-		end := strings.Index(rest, "}}")
-		expr := strings.TrimSpace(rest)
-		if end >= 0 {
-			expr = strings.TrimSpace(rest[:end])
-			rest = rest[end+2:]
-		} else {
-			rest = ""
+		expr, remaining, closed := strings.Cut(rest, "}}")
+		if !closed {
+			return true
 		}
-		switch expr {
-		case "github.repository", "github.event.repository.full_name", "github.event.pull_request.base.repo.full_name":
+		rest = remaining
+		switch strings.TrimSpace(expr) {
+		case "github.repository", "github.event.repository.full_name", "github.event.pull_request.base.repo.full_name",
+			"github.repository_owner", "github.event.repository.owner.login", "github.event.pull_request.base.repo.owner.login":
 			continue
 		default:
 			return true

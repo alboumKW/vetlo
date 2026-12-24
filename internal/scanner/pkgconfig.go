@@ -3363,6 +3363,7 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 	var out []finding.Finding
 	seenTopKey := false
 	inRegistries := false
+	allowAlignedList := false
 
 	failClosed := func(lineNum int, reason string) {
 		out = append(out, finding.Finding{
@@ -3385,6 +3386,7 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 		if trimmed == "---" || trimmed == "..." {
 			inRegistries = false
 			seenTopKey = false
+			allowAlignedList = false
 			continue
 		}
 		if strings.HasPrefix(trimmed, "---") || strings.HasPrefix(trimmed, "...") {
@@ -3397,6 +3399,12 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 		}
 
 		isTopLevel := rawLine[0] != ' ' && rawLine[0] != '\t'
+		// YAML permits list items at the same indentation as their mapping key.
+		// Only consecutive scalar items can continue an empty list-valued key.
+		if isTopLevel && allowAlignedList && yamlIndicator(trimmed, "-") && pnpmWorkspaceListScalar(strings.TrimSpace(trimmed[1:])) {
+			continue
+		}
+		allowAlignedList = false
 		if !isTopLevel && !seenTopKey {
 			failClosed(lineNum, "indented root mapping is not supported")
 			return out
@@ -3427,6 +3435,15 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 				return out
 			}
 			lowerKey := strings.ToLower(key)
+			if rawVal == "" {
+				switch key {
+				case "packages", "onlyBuiltDependencies", "ignoredBuiltDependencies", "neverBuiltDependencies",
+					"ignoredOptionalDependencies", "minimumReleaseAgeExclude", "trustPolicyExclude",
+					"hoistPattern", "publicHoistPattern", "syncInjectedDepsAfterScripts",
+					"gitShallowHosts", "changedFilesIgnorePattern":
+					allowAlignedList = true
+				}
+			}
 
 			if strings.HasPrefix(rawVal, "*") || strings.HasPrefix(rawVal, "&") || strings.HasPrefix(rawVal, "!") {
 				failClosed(lineNum, "YAML alias, anchor, or tag value is not supported")
@@ -3575,6 +3592,14 @@ func scanPNPMWorkspace(relPath string, data []byte) []finding.Finding {
 		}
 	}
 	return out
+}
+
+func pnpmWorkspaceListScalar(item string) bool {
+	if strings.HasPrefix(item, "'") || strings.HasPrefix(item, `"`) {
+		_, err := unquoteYAMLScalar(item)
+		return err == nil
+	}
+	return yamlPlainStart(item) && findYAMLMappingColon(item) < 0
 }
 
 // pnpmWorkspaceScalar reads a single-line YAML scalar value. quoted reports that the scalar was

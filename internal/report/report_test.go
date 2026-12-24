@@ -273,6 +273,19 @@ func TestNoEligiblePackagesCoverage(t *testing.T) {
 	}
 }
 
+func TestRecentReleaseInspectionCoverage(t *testing.T) {
+	sum := Summary{MinAge: "7d", Packages: 1}
+	f := finding.Finding{RuleID: "VLT002", Severity: finding.SeverityHigh}
+	if status := BuildCheckCoverage(sum, []finding.Finding{f})["cooldown"]; status.Status != "ran" {
+		t.Fatalf("a confirmed risk is a completed check: %+v", status)
+	}
+	f.CoverageCheck = "cooldown"
+	checks := BuildCheckCoverage(sum, []finding.Finding{f})
+	if checks["cooldown"].Status != "partial" || !strings.Contains(checks["cooldown"].Reason, "metadata") || checks["osv"].Status != "ran" {
+		t.Fatalf("incomplete registry inspection: %+v", checks)
+	}
+}
+
 func TestBuildCheckCoverageMinAgeVLT015AndVLT014(t *testing.T) {
 	// All disabled min-age spellings must mark cooldown=skipped.
 	for _, ma := range []string{"disabled", "DISABLED", "0", "0s", "0m", "0h", "0d", "0w"} {

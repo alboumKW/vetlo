@@ -1918,6 +1918,11 @@ func TestVLT002RegistryFixesStreamingNPMAndFailClosed(t *testing.T) {
 			t.Errorf("%s: expected HIGH VLT002, got %+v (present=%v)", name, f, ok)
 		}
 	}
+	for _, name := range []string{"fail-inspect-npm", "partial-crate", "bad-date-crate"} {
+		if f := byPkg[name]; f.CoverageCheck != "cooldown" || !strings.Contains(f.Title, "Incomplete registry inspection") {
+			t.Errorf("%s: expected incomplete inspection, got %+v", name, f)
+		}
+	}
 	if f, ok := byPkg["pypi-latest-pkg"]; !ok || f.RuleID != "VLT002" || f.Severity != finding.SeverityMedium {
 		t.Errorf("pypi-latest-pkg: expected fresh VLT002 from latest non-yanked upload, got %+v (present=%v)", f, ok)
 	}
@@ -2669,6 +2674,39 @@ func TestGoCommitTimeNeverBypassesCooldownOrDowngradesToLow(t *testing.T) {
 	}
 	if f, ok := byPkg["github.com/org/verified-earliest"]; !ok || f.RuleID != "VLT002" || f.Severity != finding.SeverityLow {
 		t.Errorf("Go module with earliest tag confirmed old by sum.golang.org must downgrade to LOW, got %+v (ok=%v)", f, ok)
+	}
+}
+
+func TestPublishCachePersistsWhenOSVTimesOut(t *testing.T) {
+	pkg := lockfile.Package{Ecosystem: lockfile.EcosystemNPM, Name: "demo", Version: "1.0.0", File: "package-lock.json"}
+	published := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "cache.json")
+	c := NewClient(OpenCache(path))
+	c.Now = func() time.Time { return published.Add(30 * 24 * time.Hour) }
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/osv" {
+			<-ctx.Done()
+			return
+		}
+		var req depsDevBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Requests) != 1 {
+			t.Errorf("unexpected publish-time request: %+v, %v", req, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{
+			"request": req.Requests[0], "version": map[string]string{"publishedAt": published.Format(time.RFC3339)},
+		}}})
+	}))
+	defer srv.Close()
+	defer cancel()
+	c.DepsDevURL, c.NPMURL, c.OSVURL = srv.URL, srv.URL, srv.URL+"/osv"
+	got := c.CheckPackages(ctx, []lockfile.Package{pkg}, CheckOptions{MinAge: 7 * 24 * time.Hour})
+	if len(got) != 1 || got[0].Fingerprint != "vlt015:osv" {
+		t.Fatalf("expected only incomplete OSV coverage, got %+v", got)
+	}
+	if saved, ok := OpenCache(path).Get(publishCacheKey(pkg)); !ok || !saved.Equal(published) {
+		t.Fatalf("reopened cache has publish time %v, want %v", saved, published)
 	}
 }
 

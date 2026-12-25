@@ -68,7 +68,7 @@ var RuleCatalog = map[string]RuleMeta{
 	"VLT006": {ID: "VLT006", DefaultSeverity: SeverityHigh, Summary: "VS Code auto-run task (folderOpen), workspace executable override (.vscode, *.code-workspace), or devcontainer lifecycle command", SecurityScore: "8.2"},
 	"VLT007": {ID: "VLT007", DefaultSeverity: SeverityHigh, Summary: "Repository MCP server command/URL (.mcp.json, .cursor/mcp.json, .vscode, *.code-workspace, .gemini/settings.json), automatic agent hook, or .gemini/.env execution override", SecurityScore: "7.5"},
 	"VLT008": {ID: "VLT008", DefaultSeverity: SeverityHigh, Summary: "npm/pnpm/yarn install lifecycle script, binding.gyp, pnpmfile, .npmrc hook, .yarnrc.yml/.yarnrc yarnPath/plugins, .env.yarn, .pnp.cjs loader, or Python setup.py/pyproject.toml build hook", SecurityScore: "7.2"},
-	"VLT009": {ID: "VLT009", DefaultSeverity: SeverityHigh, Summary: "Suspicious Rust build.rs pattern or Cargo executable wrapper/runner/linker override", SecurityScore: "7.8"},
+	"VLT009": {ID: "VLT009", DefaultSeverity: SeverityHigh, Summary: "Suspicious pattern in a Rust build script (build.rs or a Cargo.toml build path), or Cargo executable wrapper/runner/linker override", SecurityScore: "7.8"},
 	"VLT010": {ID: "VLT010", DefaultSeverity: SeverityLow, Summary: "Unpinned GitHub Action (mutable version tag or floating branch)", SecurityScore: "3.5"},
 	"VLT011": {ID: "VLT011", DefaultSeverity: SeverityHigh, Summary: "Active git hook in .git/hooks or custom hooks in .githooks/ or .husky/", SecurityScore: "7.5"},
 	"VLT012": {ID: "VLT012", DefaultSeverity: SeverityHigh, Summary: "GitHub Actions pull_request_target combined with PR head checkout", SecurityScore: "8.5"},

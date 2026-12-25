@@ -136,6 +136,7 @@ func FuzzScanFile(f *testing.F) {
 		"pdm_build.py",
 		"pyproject.toml",
 		"AGENTS.md",
+		"Cargo.toml",
 	}
 	seeds := [][]byte{
 		[]byte(`{"scripts":{"postinstall":"node -e \"console.log(1)\""}}`),

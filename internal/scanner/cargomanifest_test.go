@@ -1,0 +1,262 @@
+package scanner
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/alboumKW/vetlo/internal/finding"
+)
+
+const (
+	evilBuildScript = "fn main() {\n    let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(\"id\").status();\n}\n"
+	okBuildScript   = "fn main() {\n    println!(\"cargo:rerun-if-changed=src\");\n    let _ = std::process::Command::new(\"git\").arg(\"describe\").output();\n}\n"
+)
+
+func cargoPackage(lines ...string) string {
+	return "[package]\nname = \"p\"\nversion = \"0.1.0\"\n" + strings.Join(lines, "\n") + "\n"
+}
+
+func ruleFiles(findings []finding.Finding) string {
+	var got []string
+	for _, f := range findings {
+		got = append(got, f.RuleID+" "+f.File)
+	}
+	sort.Strings(got)
+	return strings.Join(got, "; ")
+}
+
+func TestScanRepoCargoBuildScripts(t *testing.T) {
+	type tree map[string]string // a value starting with "->" is a symlink
+	custom := cargoPackage(`build = "tools/gen.rs"`)
+	big := strings.Repeat("// padding\n", maxScanFileBytes/10)
+	cases := []struct {
+		name          string
+		files         tree
+		skipDeps      bool
+		caseSensitive bool
+		want          string
+	}{
+		{name: "custom path", files: tree{"p/Cargo.toml": custom, "p/tools/gen.rs": evilBuildScript}, want: "VLT009 p/tools/gen.rs"},
+		{name: "custom path, benign script", files: tree{"p/Cargo.toml": custom, "p/tools/gen.rs": okBuildScript}},
+		{name: "script no manifest names", files: tree{"p/Cargo.toml": cargoPackage(), "p/tools/gen.rs": evilBuildScript}},
+		{name: "outside the package, no extension", files: tree{"p/Cargo.toml": cargoPackage(`build = "../shared/gen"`), "shared/gen": evilBuildScript}, want: "VLT009 shared/gen"},
+		{name: "hidden Unicode without a text extension", files: tree{"p/Cargo.toml": cargoPackage(`build = "gen"`), "p/gen": "// \u202e\n" + okBuildScript}, want: "VLT005 p/gen"},
+		{name: "hidden Unicode reported once", files: tree{"p/Cargo.toml": custom, "p/tools/gen.rs": "// \u202e\n" + okBuildScript}, want: "VLT005 p/tools/gen.rs"},
+		{name: "build false", files: tree{"p/Cargo.toml": cargoPackage(`build = false`), "p/tools/gen.rs": evilBuildScript}},
+		{name: "build true", files: tree{"p/Cargo.toml": cargoPackage(`build = true`), "p/build.rs": evilBuildScript}, want: "VLT009 p/build.rs"},
+		{name: "build.rs named explicitly", files: tree{"p/Cargo.toml": cargoPackage(`build = "./build.rs"`), "p/build.rs": evilBuildScript}, want: "VLT009 p/build.rs"},
+		{name: "other file called build.rs", files: tree{"p/Cargo.toml": cargoPackage(`build = "tools/build.rs"`), "p/tools/build.rs": evilBuildScript}, want: "VLT009 p/tools/build.rs"},
+		{name: "array", files: tree{"p/Cargo.toml": cargoPackage(`build = ["a.rs", "b.rs"]`), "p/a.rs": okBuildScript, "p/b.rs": evilBuildScript}, want: "VLT009 p/b.rs"},
+		{name: "two manifests, one script", files: tree{"p/Cargo.toml": cargoPackage(`build = "../gen.rs"`), "q/Cargo.toml": cargoPackage(`build = "../gen.rs"`), "gen.rs": evilBuildScript}, want: "VLT009 gen.rs"},
+		{name: "other letter case", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/Gen.rs"`), "p/tools/gen.rs": evilBuildScript}, want: "VLT009 p/tools/gen.rs"},
+		{name: "backslash separator", files: tree{"p/Cargo.toml": cargoPackage(`build = 'tools\gen.rs'`), "p/tools/gen.rs": evilBuildScript}, want: "VLT009 p/tools/gen.rs"},
+		{name: "skipped directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "target/build.rs"`), "p/target/build.rs": evilBuildScript}, skipDeps: true, want: "VLT009 p/target/build.rs"},
+		{name: "missing script", files: tree{"p/Cargo.toml": custom}},
+		{name: "directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "tools"`), "p/tools/x": "1"}, want: "VLT014 p/tools"},
+		{name: "oversized script", files: tree{"p/Cargo.toml": custom, "p/tools/gen.rs": big}, want: "VLT014 p/tools/gen.rs"},
+		{name: "oversized manifest", files: tree{"p/Cargo.toml": custom + strings.ReplaceAll(big, "//", "##")}, want: "VLT014 p/Cargo.toml"},
+		{name: "outside the repository", files: tree{"p/Cargo.toml": cargoPackage(`build = "../../gen.rs"`)}, want: "VLT014 p/Cargo.toml"},
+		{name: "symlinked manifest", files: tree{"p/Cargo.toml": "->m.toml", "p/m.toml": custom}, want: "VLT014 p/Cargo.toml"},
+		{name: "symlinked directory", files: tree{"p/Cargo.toml": custom, "p/tools": "->../shared", "shared/gen.rs": evilBuildScript}, want: "VLT009 shared/gen.rs"},
+		{name: "symlinked directory, benign script", files: tree{"p/Cargo.toml": custom, "p/tools": "->../shared", "shared/gen.rs": okBuildScript}},
+		{name: "symlink out of the repository", files: tree{"p/Cargo.toml": custom, "p/tools": "->../../shared"}, want: "VLT014 p/tools/gen.rs"},
+		{name: "absolute symlink", files: tree{"p/Cargo.toml": custom, "p/tools": "->/nonexistent"}, want: "VLT014 p/tools/gen.rs"},
+		{name: "symlink loop", files: tree{"p/Cargo.toml": custom, "p/tools": "->loop", "p/loop": "->tools"}, want: "VLT014 p/tools/gen.rs"},
+		{name: "symlinked build.rs named explicitly", files: tree{"p/Cargo.toml": cargoPackage(`build = "build.rs"`), "p/build.rs": "->/nonexistent"}, want: "VLT014 p/build.rs"},
+		{name: "dot-dot after a symlink", files: tree{"p/Cargo.toml": cargoPackage(`build = ["ln/../gen.rs"]`), "p/ln": "->../shared", "shared/x": "1", "gen.rs": evilBuildScript}, want: "VLT009 gen.rs"},
+		// A harmless case variant must not hide the file that a case-sensitive Cargo runs.
+		{name: "case variant is a symlinked directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": evilBuildScript, "p/tools": "->../shared", "shared/gen.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/Tools/gen.rs"},
+		{name: "case variant is a symlinked file", files: tree{"p/Cargo.toml": cargoPackage(`build = "gen.rs"`), "p/gen.rs": evilBuildScript, "p/GEN.rs": "->../shared/ok.rs", "shared/ok.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/gen.rs"},
+		{name: "case variant outside a skipped directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "target/gen.rs"`), "p/target/gen.rs": evilBuildScript, "p/Target/gen.rs": okBuildScript}, skipDeps: true, caseSensitive: true, want: "VLT009 p/target/gen.rs"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.caseSensitive && !isCaseSensitiveDir(t, dir) {
+				t.Skip("case-insensitive filesystem")
+			}
+			for rel, content := range tc.files {
+				p := filepath.Join(dir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if target, ok := strings.CutPrefix(content, "->"); ok {
+					if err := os.Symlink(filepath.FromSlash(target), p); err != nil {
+						if runtime.GOOS == "windows" {
+							t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+						}
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := ScanRepoWithOptions(dir, ScanOptions{SkipInstalledDeps: tc.skipDeps})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ruleFiles(res.Findings); got != tc.want {
+				t.Fatalf("got %q, want %q\n%+v", got, tc.want, res.Findings)
+			}
+		})
+	}
+}
+
+func isCaseSensitiveDir(t *testing.T, dir string) bool {
+	t.Helper()
+	p := filepath.Join(dir, "case-probe")
+	if err := os.WriteFile(p, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(p)
+	_, err := os.Stat(filepath.Join(dir, "CASE-PROBE"))
+	return err != nil
+}
+
+// The accepted documents, and the scripts expected for them, follow `cargo metadata`.
+func TestExtractCargoBuildScripts(t *testing.T) {
+	const head = "[package]\nname = \"p\"\n"
+	cases := []struct {
+		name, doc, want string // want is a list of paths, "default" or ""
+	}{
+		{"no key", head, "default"},
+		{"true", head + "build = true", "default"},
+		{"false", head + "build = false # build = \"x.rs\"", ""},
+		{"virtual workspace", "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nbuild = \"x.rs\"", ""},
+		{"string", head + "build = \"tools/a.rs\"", "p/tools/a.rs"},
+		{"literal string", head + "\tbuild\t=\t'tools/a.rs'\t# comment", "p/tools/a.rs"},
+		{"redundant separators", head + "build = \"./tools//a.rs/\"", "p/tools/a.rs"},
+		{"shell characters", head + "build = \"-$x~/*[a].rs\"", "p/-$x~/*[a].rs"},
+		{"array", head + "build = [\"a.rs\", # \"x.rs\"\n 'b.rs',\n]", "p/a.rs p/b.rs"},
+		{"empty array", head + "build = []", ""},
+		{"outside the package", head + "build = \"../shared/a.rs\"", "shared/a.rs p/../shared/a.rs"},
+		{"dot-dot", head + "build = \"ln/../a.rs\"", "p/a.rs p/ln/../a.rs"},
+		{"backslash", head + "build = \"tools\\\\a.rs\"", "p/tools\\a.rs p/tools/a.rs"},
+		{"quoted header and key", "[ \"package\" ] # c\n'build' = \"a.rs\"", "p/a.rs"},
+		{"escaped header and key", "[\"pack\\u0061ge\"]\n\"b\\x75ild\" = \"t\\u006Fols/\\U00000061.rs\"", "p/tools/a.rs"},
+		{"dotted key", "package.name = \"p\"\npackage . \"build\" = \"a.rs\"", "p/a.rs"},
+		{"inline table", "package = {name = \"p\", build = \"a.rs\"}", "p/a.rs"},
+		{"inline table over lines", "package = {\n name = \"p\", # build = \"x.rs\"\n build = \"a.rs\",\n}", "p/a.rs"},
+		{"multi-line string", head + "build = \"\"\"\ntools/a.rs\"\"\"", "p/tools/a.rs"},
+		{"multi-line literal", head + "build = '''\r\ntools/a.rs'''", "p/tools/a.rs"},
+		{"line-ending backslash", head + "build = \"\"\"\\\n  tools/\\  \r\n\n  a.rs\"\"\"", "p/tools/a.rs"},
+		{"quotes inside a multi-line string", head + "build = \"\"\"\"q.rs\"\"\"\"", "p/\"q.rs\""},
+		{"BOM and CRLF", "\uFEFF" + strings.ReplaceAll(head+"build = \"a.rs\"\n", "\n", "\r\n"), "p/a.rs"},
+		{"old [project] name", "[project]\nname = \"p\"\nbuild = \"a.rs\"", "p/a.rs"},
+		{"[package] hides [project]", "[project]\nbuild = \"x.rs\"\n[package]\nbuild = \"a.rs\"", "p/a.rs"},
+		{"[package] without the key hides [project]", "[project]\nbuild = \"x.rs\"\n[package]\nname = \"p\"", "default"},
+		{"subtable before [package]", "[package.metadata.x]\nbuild = \"x.rs\"\n[package]\nbuild = \"a.rs\"", "p/a.rs"},
+		{"array of tables below [package]", head + "[[package.metadata.x]]\nbuild = \"x.rs\"", "default"},
+		{"table with the same last name", "[a.package]\nbuild = \"x.rs\"\n" + head, "default"},
+		{"other letter case", head + "Build = \"x.rs\"", "default"},
+		{"text in a description", head + "description = \"\"\"\n[package]\nbuild = \"x.rs\"\n\\\"\"\"\"\nbuild = \"a.rs\"", "p/a.rs"},
+		{"text in a literal", head + "description = '''\n\\'''\nbuild = \"a.rs\"\n# '''\n#build = \"x.rs\"", "p/a.rs"},
+		{"other values", head + "metadata = {\"]\" = \"}\", a = [\"[package]\\n\", 1.5e3, -nan, {b = 0xff,}]}\nd = 1979-05-27 07:32:00Z\nbuild = \"a.rs\"", "p/a.rs"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, s := range ExtractCargoBuildScripts("p/Cargo.toml", []byte(tc.doc)) {
+				if s.Implicit {
+					if s.Path != "p/build.rs" {
+						t.Fatalf("unexpected default script %q", s.Path)
+					}
+					s.Path = "default"
+				}
+				got = append(got, s.Path)
+			}
+			if g := strings.Join(got, " "); g != tc.want {
+				t.Fatalf("got %q, want %q", g, tc.want)
+			}
+			if fs := ScanFile("p/Cargo.toml", []byte(tc.doc)); len(fs) != 0 {
+				t.Fatalf("expected no findings, got %+v", fs)
+			}
+		})
+	}
+}
+
+func TestScanCargoManifestFailsClosed(t *testing.T) {
+	const head = "[package]\nname = \"p\"\n"
+	many := "build = [" + strings.Repeat("\"a.rs\", ", maxCargoBuildScripts) + "\"b.rs\"]"
+	bad := map[string]string{
+		"outside the repository":    head + "build = \"../../a.rs\"",
+		"absolute path":             head + "build = \"/tmp/a.rs\"",
+		"drive letter":              head + "build = 'C:\\a.rs'",
+		"UNC path":                  head + "build = '\\\\host\\a.rs'",
+		"backslash dot-dot":         head + "build = '..\\..\\a.rs'",
+		"NTFS stream":               head + "build = \"a.rs:x\"",
+		"non-ASCII name":            head + "build = \"b\u00fcild.rs\"",
+		"overlong path":             head + "build = \"" + strings.Repeat("a", maxHookTargetBytes+1) + "\"",
+		"deep path":                 head + "build = \"" + strings.Repeat("a/../", maxHookTargetComponents) + "a.rs\"",
+		"empty path":                head + "build = \"\"",
+		"no file name":              head + "build = \"..\"",
+		"number":                    head + "build = 5",
+		"workspace inheritance":     head + "build.workspace = true",
+		"table":                     head + "[package.build]\nx = 1",
+		"array with a number":       head + "build = [\"a.rs\", 5]",
+		"too many scripts":          head + many,
+		"key twice":                 head + "build = \"a.rs\"\nbuild = \"b.rs\"",
+		"key twice across tables":   head + "build = \"a.rs\"\n[package]\nbuild = \"b.rs\"",
+		"array of package tables":   "[[package]]\nbuild = \"a.rs\"",
+		"unterminated string":       head + "build = \"a.rs",
+		"backslash at end of file":  head + "build = \"\\",
+		"quotes at end of file":     head + "build = \"\"\"",
+		"unterminated array":        head + "build = [\"a.rs\"",
+		"unterminated table":        "package = {build = \"a.rs\"",
+		"text after the value":      head + "build = \"a.rs\" x",
+		"escaped key, broken later": head + "\"b\\u0075ild\" = \"a.rs\"\nx = ",
+		"bare CR":                   head + "# x\rbuild = \"a.rs\"",
+		"NUL byte":                  head + "build = \"a.rs\"\x00",
+		"invalid UTF-8":             head + "# \xff",
+		"UTF-16":                    "\xff\xfe[\x00p\x00",
+		"deep nesting":              head + "build = " + strings.Repeat("[", 5000),
+	}
+	for name, doc := range bad {
+		fs := ScanFile("p/Cargo.toml", []byte(doc))
+		if len(fs) != 1 || fs[0].RuleID != "VLT014" || fs[0].File != "p/Cargo.toml" || fs[0].Severity != finding.SeverityHigh {
+			t.Errorf("%s: expected one HIGH VLT014, got %+v", name, fs)
+		}
+	}
+
+	// Cargo rejects a broken manifest. It is not worth a finding if it cannot name a script.
+	for name, doc := range map[string]string{
+		"no build key":       head + "key = invalid value = 1",
+		"build-dependencies": head + "x = \n[build-dependencies]\ncc = \"1\"",
+	} {
+		if fs := ScanFile("p/Cargo.toml", []byte(doc)); len(fs) != 0 {
+			t.Errorf("%s: expected no findings, got %+v", name, fs)
+		}
+	}
+
+	// A path that is over a limit or ambiguous is still scanned where possible.
+	if got := ExtractCargoBuildScripts("Cargo.toml", []byte(head+strings.Replace(many, "a.rs", "first.rs", 1))); len(got) != 2 || got[0].Path != "first.rs" {
+		t.Errorf("expected the scripts before the limit, got %+v", got)
+	}
+	if got := ExtractCargoBuildScripts("Cargo.toml", []byte(head+"build = \"b\u00fcild.rs\"")); len(got) != 1 {
+		t.Errorf("expected the non-ASCII script, got %+v", got)
+	}
+}
+
+func FuzzParseCargoBuild(f *testing.F) {
+	for _, s := range []string{
+		"[package]\nbuild = \"tools/a.rs\"\n",
+		"[ \"pack\\u0061ge\" ]\n'build' = ['a.rs', \"\"\"\\\n  ../b.rs\"\"\",] # c\r\n",
+		"package = {name = \"p\", metadata.x = [{build = 1}], build = false}\n",
+		"[[package.metadata.x]]\nbuild = '''\n'''''\n[package.build]\n",
+		"[project]\nbuild = \"\\",
+		"build = \"\"\"\"",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, s := range ExtractCargoBuildScripts("p/Cargo.toml", data) {
+			if s.Path == "" || strings.HasPrefix(s.Path, "/") || strings.HasPrefix(filepath.ToSlash(filepath.Clean(s.Path)), "../") {
+				t.Fatalf("build script %q is outside the repository: %q", s.Path, data)
+			}
+		}
+	})
+}

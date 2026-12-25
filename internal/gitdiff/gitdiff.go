@@ -1635,6 +1635,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			reportedVLT014[df.File] = true
 			res.NewFindings = append(res.NewFindings, df)
 		}
+		manifestQueue, cargoManifests := splitCargoManifests(manifestQueue)
 
 		touchedByLower := buildLowerIndex(rx.ctx, touchedFiles)
 		deletedByLower := buildLowerIndex(rx.ctx, deletedFiles)
@@ -2375,6 +2376,15 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				}
 			}
 		}
+
+		cargoBuild := cargoBuildDiff{
+			rx: rx, base: effectiveBase, head: rng.Head,
+			touched: touchedFiles, modified: modifiedFiles, touchedByLower: touchedByLower,
+			symlinks: symlinkSet, baseSymlinks: baseSymlinkSet, submodules: submoduleSet,
+			loadIndex: func() *repoFileIndex { ensureTrackedIndex(); return &headFileIdx },
+			reported:  res.NewFindings,
+		}
+		res.NewFindings = append(res.NewFindings, cargoBuild.run(cargoManifests)...)
 	}
 
 	if len(res.UnsupportedLockfiles) > 1 {
@@ -2400,7 +2410,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	return res, rx.ctx.Err()
 }
 
-// listHookManifests returns all non-symlink hook manifest files present at headRef
+// listHookManifests returns all non-symlink hook manifest and Cargo.toml files present at headRef
 // (or tracked + untracked non-ignored files in the working tree when headRef == ""),
 // reporting symlinked manifests AND symlinked hook configuration directories
 // (scanner.HookConfigDirNames()) as coverage findings.
@@ -2477,11 +2487,14 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
 				continue
 			}
-			if !scanner.IsHookManifest(p) {
+			isCargo := scanner.IsCargoManifest(p)
+			if !isCargo && !scanner.IsHookManifest(p) {
 				continue
 			}
 			if workTreeRoot.IsSymlink(p) || symlinkSet[p] {
-				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+				if !isCargo { // cargoBuildDiff follows these
+					addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+				}
 				continue
 			}
 			manifests = append(manifests, manifestQueueItem{path: p})
@@ -2871,7 +2884,7 @@ func listTreeSpecialEntriesAtRef(rx repoExec, ref string, collectManifests bool)
 		case bytes.HasPrefix(entry, []byte("160000 ")):
 			submodules[p] = true
 		}
-		if collectManifests && scanner.IsHookManifest(p) {
+		if collectManifests && (scanner.IsHookManifest(p) || scanner.IsCargoManifest(p)) {
 			m := manifestQueueItem{path: filepath.ToSlash(p)}
 			if m.path == p {
 				m.oid = regularBlobOID(entry[:tab])

@@ -21,6 +21,22 @@ func cargoPackage(lines ...string) string {
 	return "[package]\nname = \"p\"\nversion = \"0.1.0\"\n" + strings.Join(lines, "\n") + "\n"
 }
 
+// caseVariants returns names from i to j that differ only in letter case. The first is in
+// lower case.
+func caseVariants(i, j int) []string {
+	var out []string
+	for ; i < j; i++ {
+		name := []byte("abcdefgh.rs")
+		for bit := range 8 {
+			if i>>bit&1 == 1 {
+				name[bit] -= 'a' - 'A'
+			}
+		}
+		out = append(out, string(name))
+	}
+	return out
+}
+
 func ruleFiles(findings []finding.Finding) string {
 	var got []string
 	for _, f := range findings {
@@ -33,6 +49,14 @@ func ruleFiles(findings []finding.Finding) string {
 func TestScanRepoCargoBuildScripts(t *testing.T) {
 	type tree map[string]string // a value starting with "->" is a symlink
 	custom := cargoPackage(`build = "tools/gen.rs"`)
+	manyVariants := func(n int) tree {
+		files := tree{"p/Cargo.toml": cargoPackage(`build = "abcdefgh.rs"`)}
+		for _, name := range caseVariants(1, n+1) {
+			files["p/"+name] = okBuildScript
+		}
+		files["p/Abcdefgh.rs"] = evilBuildScript
+		return files
+	}
 	big := strings.Repeat("// padding\n", maxScanFileBytes/10)
 	cases := []struct {
 		name          string
@@ -74,6 +98,8 @@ func TestScanRepoCargoBuildScripts(t *testing.T) {
 		{name: "case variant is a symlinked directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": evilBuildScript, "p/tools": "->../shared", "shared/gen.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/Tools/gen.rs"},
 		{name: "case variant is a symlinked file", files: tree{"p/Cargo.toml": cargoPackage(`build = "gen.rs"`), "p/gen.rs": evilBuildScript, "p/GEN.rs": "->../shared/ok.rs", "shared/ok.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/gen.rs"},
 		{name: "case variant outside a skipped directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "target/gen.rs"`), "p/target/gen.rs": evilBuildScript, "p/Target/gen.rs": okBuildScript}, skipDeps: true, caseSensitive: true, want: "VLT009 p/target/gen.rs"},
+		{name: "many case variants", files: manyVariants(MaxCargoCaseVariants), caseSensitive: true, want: "VLT009 p/Abcdefgh.rs"},
+		{name: "too many case variants", files: manyVariants(MaxCargoCaseVariants + 1), caseSensitive: true, want: "VLT014 p/abcdefgh.rs"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,30 +166,44 @@ func TestScanRepoCargoBuildScriptOmitsSource(t *testing.T) {
 	}
 }
 
-// Resolving a path must not open every directory from the root again for each of its prefixes.
+// Resolving a path must not open every directory from the root again for each of its prefixes,
+// or for each file that differs only in letter case.
 func TestScanRepoCargoBuildDeepScriptPaths(t *testing.T) {
-	dir := t.TempDir()
-	deep := strings.Repeat("a/", 50)
-	var paths []string
-	for i := range 64 {
-		paths = append(paths, fmt.Sprintf("%q", fmt.Sprintf("../%s%d.rs", deep, i)))
-	}
-	for _, sub := range []string{"p", deep} {
-		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(sub)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "p", "Cargo.toml"), []byte(cargoPackage("build = ["+strings.Join(paths, ", ")+"]")), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	allocs := testing.AllocsPerRun(1, func() {
-		if res, err := ScanRepoWithOptions(dir, ScanOptions{}); err != nil || len(res.Findings) != 0 {
-			t.Errorf("unexpected result: %+v, %v", res.Findings, err)
-		}
-	})
-	t.Logf("%.0f allocations", allocs)
-	if allocs > 500_000 {
-		t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
+	for _, variants := range []int{0, MaxCargoCaseVariants} {
+		t.Run(fmt.Sprintf("%d case variants", variants), func(t *testing.T) {
+			dir := t.TempDir()
+			if variants > 0 && !isCaseSensitiveDir(t, dir) {
+				t.Skip("case-insensitive filesystem")
+			}
+			deep := strings.Repeat("a/", 50)
+			var paths []string
+			for _, name := range caseVariants(variants, variants+64) {
+				paths = append(paths, fmt.Sprintf("%q", "../"+deep+name))
+			}
+			for _, sub := range []string{"p", deep} {
+				if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(sub)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := map[string]string{"p/Cargo.toml": cargoPackage("build = [" + strings.Join(paths, ", ") + "]")}
+			for _, name := range caseVariants(0, variants) {
+				files[deep+name] = okBuildScript
+			}
+			for rel, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allocs := testing.AllocsPerRun(1, func() {
+				if res, err := ScanRepoWithOptions(dir, ScanOptions{}); err != nil || len(res.Findings) != 0 {
+					t.Errorf("unexpected result: %+v, %v", res.Findings, err)
+				}
+			})
+			t.Logf("%.0f allocations", allocs)
+			if allocs > 150_000 {
+				t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
+			}
+		})
 	}
 }
 

@@ -2387,7 +2387,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 
 		cargoBuild := cargoBuildDiff{
 			rx: rx, base: effectiveBase, head: rng.Head,
-			touched: touchedFiles, modified: modifiedFiles, touchedByLower: touchedByLower,
+			touched: touchedFiles, modified: modifiedFiles,
 			symlinks: symlinkSet, baseSymlinks: baseSymlinkSet, submodules: submoduleSet,
 			loadIndex: func() *repoFileIndex { ensureTrackedIndex(); return &headFileIdx },
 			reported:  res.NewFindings,
@@ -2574,11 +2574,11 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 			lowerPrefix := strings.ToLower(prefix)
 			cands := symlinkByLower[lowerPrefix]
 			if len(cands) > 1 {
-				return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink paths for %s (%s)", prefix, strings.Join(cands, ", "))
+				return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink paths for %s (%s)", prefix, joinSome(cands))
 			}
 			if len(cands) == 1 {
 				if trackedPrefixesByLower != nil && len(trackedPrefixesByLower[lowerPrefix]) > 1 {
-					return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink and directory paths for %s (%s)", prefix, strings.Join(trackedPrefixesByLower[lowerPrefix], ", "))
+					return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink and directory paths for %s (%s)", prefix, joinSome(trackedPrefixesByLower[lowerPrefix]))
 				}
 				linkPath = cands[0]
 			}
@@ -2628,6 +2628,15 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 		return "", traversed, ""
 	}
 	return strings.Join(resolvedParts, "/"), traversed, ""
+}
+
+// joinSome lists the first paths only, because a repository can have any number of them.
+func joinSome(paths []string) string {
+	const limit = 8
+	if len(paths) > limit {
+		return fmt.Sprintf("%s and %d more", strings.Join(paths[:limit], ", "), len(paths)-limit)
+	}
+	return strings.Join(paths, ", ")
 }
 
 func buildLowerIndex(ctx context.Context, m map[string]bool) map[string][]string {

@@ -23,17 +23,17 @@ type cargoBuildDiff struct {
 	rx                     repoExec
 	base, head             string
 	touched, modified      map[string]bool
-	touchedByLower         map[string][]string
 	symlinks, baseSymlinks map[string]bool
 	submodules             map[string]bool
 	loadIndex              func() *repoFileIndex
 	reported               []finding.Finding
 
-	index    *repoFileIndex
-	selected []cargoSelection
-	inBase   map[string]bool // files that were already a build script in the base
-	covered  map[string]bool // files that have a VLT014 finding
-	out      []finding.Finding
+	index        *repoFileIndex
+	touchedLinks map[string]bool // changed symlinks, in lower case
+	selected     []cargoSelection
+	inBase       map[string]bool // files that were already a build script in the base
+	covered      map[string]bool // files that have a VLT014 finding
+	out          []finding.Finding
 }
 
 type cargoSelection struct {
@@ -59,9 +59,11 @@ func isFileMissing(err error) bool {
 
 func (d *cargoBuildDiff) run(manifests []manifestQueueItem) []finding.Finding {
 	var links []string
+	d.touchedLinks = map[string]bool{}
 	for p := range d.symlinks {
-		// The per-file pass already reports a link that this diff adds or changes.
-		if scanner.IsCargoManifest(p) && !d.touched[p] {
+		if d.touched[p] {
+			d.touchedLinks[strings.ToLower(p)] = true
+		} else if scanner.IsCargoManifest(p) { // the per-file pass reports a changed link
 			links = append(links, p)
 		}
 	}
@@ -197,12 +199,10 @@ func (d *cargoBuildDiff) linkedManifest(link string) {
 
 // resolve returns the regular files a path can mean: with exact names, as on Linux, and with
 // letter case ignored, as on Windows and macOS. relinked says that the diff changed a symlink
-// on the way.
+// on the way, or that too many files match to compare the path with the base.
 func (d *cargoBuildDiff) resolve(p string) (files []string, relinked bool, unsafe string) {
 	for dir := path.Clean(p); dir != "."; dir = path.Dir(dir) {
-		for _, t := range d.touchedByLower[strings.ToLower(dir)] {
-			relinked = relinked || d.symlinks[t]
-		}
+		relinked = relinked || d.touchedLinks[strings.ToLower(dir)]
 	}
 	for _, fold := range []bool{false, true} {
 		if fold && strings.Contains(p, `\`) {
@@ -219,11 +219,14 @@ func (d *cargoBuildDiff) resolve(p string) (files []string, relinked bool, unsaf
 			continue
 		}
 		variants := d.index.filesByLower[strings.ToLower(resolved)]
+		if len(variants) > scanner.MaxCargoCaseVariants {
+			variants, relinked, unsafe = nil, true, scanner.ErrCargoCaseVariants.Error()
+		}
 		files = append(files, variants...)
-		// A working tree on a case-insensitive filesystem opens any spelling of a name.
-		if !slices.ContainsFunc(variants, func(v string) bool {
-			return v == resolved || d.head == "" && d.rx.repoDir.SameFile(filepath.FromSlash(v), filepath.FromSlash(resolved))
-		}) {
+		// A working tree on a case-insensitive filesystem opens any spelling of a name, but it
+		// does not have two variants.
+		sameFile := d.head == "" && len(variants) == 1 && d.rx.repoDir.SameFile(filepath.FromSlash(variants[0]), filepath.FromSlash(resolved))
+		if !sameFile && !slices.Contains(variants, resolved) {
 			files = append(files, resolved)
 		}
 	}

@@ -8,7 +8,25 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/alboumKW/vetlo/internal/scanner"
 )
+
+// caseVariants returns names from i to j that differ only in letter case. The first is in
+// lower case.
+func caseVariants(i, j int) []string {
+	var out []string
+	for ; i < j; i++ {
+		name := []byte("abcdefgh.rs")
+		for bit := range 8 {
+			if i>>bit&1 == 1 {
+				name[bit] -= 'a' - 'A'
+			}
+		}
+		out = append(out, string(name))
+	}
+	return out
+}
 
 func TestDiffCargoBuildScripts(t *testing.T) {
 	const (
@@ -27,6 +45,10 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 	bigScript := ok + strings.Repeat("// padding\n", maxDiffFileBytes/10)
 
 	type tree map[string]string // a value starting with "->" is a symlink
+	manyVariants := tree{"p/Cargo.toml": manifest(`build = "abcdefgh.rs"`)}
+	for _, name := range caseVariants(0, scanner.MaxCargoCaseVariants+1) {
+		manyVariants["p/"+name] = ok
+	}
 	cases := []struct {
 		name          string
 		base, head    tree
@@ -74,7 +96,9 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 		{name: "symlinked manifest outside the repository", base: tree{"p/Cargo.toml": "->../../m.toml", "a.txt": "1"}, head: tree{"a.txt": "2"}, want: "VLT014 p/Cargo.toml"},
 		// A harmless case variant must not hide the file that a case-sensitive Cargo runs.
 		{name: "case variant is a symlinked directory", caseSensitive: true, base: tree{"p/Cargo.toml": manifest(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": ok, "p/tools": "->../shared", "shared/gen.rs": ok}, head: tree{"p/Tools/gen.rs": evil}, want: "VLT009 p/Tools/gen.rs"},
-		{name: "case variant symlink added", caseSensitive: true, base: tree{"p/Cargo.toml": manifest(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": ok}, head: tree{"p/tools": "->../shared", "shared/gen.rs": evil}, want: "VLT014 p/Tools/gen.rs"},
+		{name: "case variant symlink added", caseSensitive: true, base: tree{"p/Cargo.toml": manifest(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": ok}, head: tree{"p/TOOLS": "->../shared", "shared/gen.rs": evil}, want: "VLT014 p/Tools/gen.rs"},
+		{name: "too many case variants, one changed", caseSensitive: true, worktree: true, base: manyVariants, head: tree{"p/ABcdefgh.rs": evil}, want: "VLT014 p/abcdefgh.rs"},
+		{name: "too many case variants, named one changed", caseSensitive: true, base: manyVariants, head: tree{"p/abcdefgh.rs": evil}, want: "VLT009 p/abcdefgh.rs; VLT014 p/abcdefgh.rs"},
 	}
 	for _, tc := range cases {
 		for _, worktree := range []bool{false, true} {
@@ -181,36 +205,61 @@ func TestDiffCargoBuildScriptOmitsSource(t *testing.T) {
 	}
 }
 
-// Resolving a path must not open every directory from the root again for each of its prefixes.
+// Resolving a path must not open every directory from the root again for each of its prefixes,
+// or for each file that differs only in letter case.
 func TestDiffCargoBuildDeepScriptPaths(t *testing.T) {
-	dir, git, write := initTestRepo(t)
-	deep := "../" + strings.Repeat("a/", 50)
-	var paths []string
-	for i := range 64 {
-		paths = append(paths, fmt.Sprintf("%q", fmt.Sprintf("%s%d.rs", deep, i)))
+	for _, variants := range []int{0, scanner.MaxCargoCaseVariants} {
+		t.Run(fmt.Sprintf("%d case variants", variants), func(t *testing.T) {
+			dir, git, write := initTestRepo(t)
+			write("probe", "")
+			if _, err := os.Stat(filepath.Join(dir, "PROBE")); variants > 0 && err == nil {
+				t.Skip("case-insensitive filesystem")
+			}
+			deep := "../" + strings.Repeat("a/", 50)
+			var paths []string
+			for _, name := range caseVariants(variants, variants+64) {
+				paths = append(paths, fmt.Sprintf("%q", deep+name))
+			}
+			for _, name := range caseVariants(0, variants) {
+				write("p/"+deep+name, "fn main() {}\n")
+			}
+			write("p/Cargo.toml", "[package]\nname = \"p\"\nbuild = ["+strings.Join(paths, ", ")+"]\n")
+			write("p/"+deep+"x", "1")
+			git("add", "-A")
+			git("commit", "-q", "-m", "base")
+			write("p/"+deep+"x", "2")
+			rng, err := ParseRange("HEAD")
+			if err != nil {
+				t.Fatal(err)
+			}
+			allocs := testing.AllocsPerRun(1, func() {
+				res, err := Analyze(dir, rng)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				res.Close()
+				if len(res.NewFindings) != 0 {
+					t.Errorf("unexpected findings: %+v", res.NewFindings)
+				}
+			})
+			t.Logf("%.0f allocations", allocs)
+			if allocs > 150_000 {
+				t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
+			}
+		})
 	}
-	write("p/Cargo.toml", "[package]\nname = \"p\"\nbuild = ["+strings.Join(paths, ", ")+"]\n")
-	write("p/"+deep+"x", "1")
-	git("add", "-A")
-	git("commit", "-q", "-m", "base")
-	write("p/"+deep+"x", "2")
-	rng, err := ParseRange("HEAD")
-	if err != nil {
-		t.Fatal(err)
+}
+
+// Each script path can get its own finding, so its text must not grow with the repository.
+func TestResolveHookTargetInRepoKeepsReasonShort(t *testing.T) {
+	links := make([]string, 1000)
+	for i := range links {
+		links[i] = fmt.Sprintf("s/link%d", i)
 	}
-	allocs := testing.AllocsPerRun(1, func() {
-		res, err := Analyze(dir, rng)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		res.Close()
-		if len(res.NewFindings) != 0 {
-			t.Errorf("unexpected findings: %+v", res.NewFindings)
-		}
-	})
-	t.Logf("%.0f allocations", allocs)
-	if allocs > 500_000 {
-		t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
+	byLower := map[string][]string{"s/x": links}
+	_, _, reason := resolveHookTargetInRepo(repoExec{}, "HEAD", nil, byLower, nil, "s/x", true)
+	if !strings.Contains(reason, "s/link7 and 992 more") || strings.Contains(reason, "s/link8") {
+		t.Errorf("unexpected reason %q", reason)
 	}
 }

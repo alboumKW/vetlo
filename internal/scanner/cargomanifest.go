@@ -22,7 +22,14 @@ const (
 	maxCargoTOMLDepth    = 128 // Cargo stops at 80
 	maxCargoBuildScripts = 256
 	maxCargoKeyParts     = 3 // package.build and one more part, for a table below it
+
+	// MaxCargoCaseVariants limits the files that a script path matches when letter case is
+	// ignored, normally one. Many paths that each match many files would take quadratic time.
+	MaxCargoCaseVariants = 16
 )
+
+// ErrCargoCaseVariants reports a script path that matches too many files.
+var ErrCargoCaseVariants = fmt.Errorf("more than %d files differ from the path only in letter case", MaxCargoCaseVariants)
 
 func isCargoManifestPath(base string) bool { return base == "cargo.toml" }
 
@@ -638,7 +645,7 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 		}
 		files, err := resolveCargoScriptPath(safeDir, links, t.path, filesByLower, symlinksByLower)
 		if err != nil {
-			fail(t, path.Clean(t.path), "Cargo build script is behind a symlink that cannot be followed safely", err)
+			fail(t, path.Clean(t.path), "Cargo build script path could not be resolved safely", err)
 		}
 		for _, file := range files {
 			if scanned[file] {
@@ -687,12 +694,14 @@ func resolveCargoScriptPath(safeDir *safefs.Dir, finder *safefs.LinkFinder, p st
 			continue
 		}
 		variants := filesByLower[strings.ToLower(r)]
+		if len(variants) > MaxCargoCaseVariants {
+			variants, err = nil, ErrCargoCaseVariants
+		}
 		files = append(files, variants...)
 		// The walk did not see r itself if r is in a skipped directory, or if it is only
-		// another spelling of a variant on a case-insensitive filesystem.
-		if !slices.ContainsFunc(variants, func(v string) bool {
-			return v == r || safeDir.SameFile(filepath.FromSlash(v), filepath.FromSlash(r))
-		}) {
+		// another spelling of a variant on a case-insensitive filesystem. Such a filesystem
+		// does not have two variants.
+		if !slices.Contains(variants, r) && (len(variants) != 1 || !safeDir.SameFile(filepath.FromSlash(variants[0]), filepath.FromSlash(r))) {
 			files = append(files, r)
 		}
 	}

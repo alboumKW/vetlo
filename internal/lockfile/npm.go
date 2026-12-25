@@ -427,11 +427,13 @@ func inspectNPMSource(name, version, resolved string) (bool, bool) {
 }
 
 // npmRegistryNameRE is the only name shape accepted for a package that claims to come from the
-// default registry: [@scope/]name with no leading '.' or '_', no extra path separators and no
-// dot segments. A name such as `a/../x`, `./x` or `/x` is not a package, but the registry and
-// the URL normalizers of npm and pnpm still resolve it to `x`: the release-age lookup then
-// succeeds while OSV is asked about a name that has no advisories.
-var npmRegistryNameRE = regexp.MustCompile(`^(?:@[A-Za-z0-9~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9~-][A-Za-z0-9._~-]*$`)
+// default registry: [@scope/]name with no leading '.', no extra path separators and no dot
+// segments. A leading '_' is refused only in an unscoped name, because npm applies that rule
+// to the full name (@lingo.dev/_compiler is published). A name such as `a/../x`, `./x` or `/x`
+// is not a package, but the registry and the URL normalizers of npm and pnpm still resolve it
+// to `x`: the release-age lookup then succeeds while OSV is asked about a name that has no
+// advisories.
+var npmRegistryNameRE = regexp.MustCompile(`^(?:@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/[A-Za-z0-9_~-]|[A-Za-z0-9~-])[A-Za-z0-9._~-]*$`)
 
 // npmRegistryVersionRE is the version text accepted inside a registry tarball file name.
 var npmRegistryVersionRE = regexp.MustCompile(`^[0-9A-Za-z.+-]+$`)

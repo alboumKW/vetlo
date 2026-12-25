@@ -690,10 +690,6 @@ func sarifArtifactURIForSummary(sum Summary, file string) string {
 	return sarifArtifactURIWithSep(sum, file, os.PathSeparator)
 }
 
-func sarifArtifactURI(file string) string {
-	return sarifArtifactURIForSummary(Summary{}, file)
-}
-
 func sarifSeverityScore(s finding.Severity) string {
 	switch s {
 	case finding.SeverityCritical:

@@ -1257,11 +1257,6 @@ type devcontainerCmd struct {
 	args        []string // populated when mode == "exec"
 }
 
-func extractDevcontainerCommands(key string, val any) []devcontainerCmd {
-	out, _ := extractDevcontainerCommandsBounded(key, val, 2, 256)
-	return out
-}
-
 func extractDevcontainerCommandsBounded(key string, val any, maxDepth, maxCmds int) ([]devcontainerCmd, bool) {
 	var out []devcontainerCmd
 	truncated := false
@@ -3289,32 +3284,6 @@ func scanTOMLLine(line string, ml string) tomlLineScan {
 	}
 	r.code = line
 	return r
-}
-
-func stripTOMLComment(line string) string {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' && quote == '"' {
-				escaped = true
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-			continue
-		}
-		if c == '#' {
-			return line[:i]
-		}
-	}
-	return line
 }
 
 // scanPNPMFile flags repo-committed .pnpmfile.cjs / pnpmfile.cjs, which pnpm executes

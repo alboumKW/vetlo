@@ -768,10 +768,6 @@ type vsCodeSettingsCache struct {
 	workSteps  int
 }
 
-func newVSCodeSettingsCache(tree map[string]any) *vsCodeSettingsCache {
-	return newVSCodeSettingsCacheWithConflicts(tree, nil, nil)
-}
-
 func newVSCodeSettingsCacheWithConflicts(tree, raw map[string]any, conflicts map[string]bool) *vsCodeSettingsCache {
 	if tree == nil {
 		return nil

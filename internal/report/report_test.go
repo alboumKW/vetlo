@@ -158,7 +158,7 @@ func TestPerCheckCoverageAcrossAllReportFormats(t *testing.T) {
 		Target:               ".",
 		Files:                4,
 		Lockfiles:            0,
-		UnsupportedLockfiles: []string{"yarn.lock"},
+		UnsupportedLockfiles: []string{"bun.lock"},
 		MinAge:               "7d",
 		Offline:              true,
 		Passed:               true,
@@ -400,8 +400,8 @@ func TestBuildCheckCoverageMinAgeVLT015AndVLT014(t *testing.T) {
 	}
 
 	// Synthetic fail_on_unsupported_lockfile VLT014 keeps lockfiles=skipped when Lockfiles==0 and static=ran.
-	covUnsup := BuildCheckCoverage(Summary{Lockfiles: 0, UnsupportedLockfiles: []string{"yarn.lock"}, MinAge: "7d"}, []finding.Finding{
-		{RuleID: "VLT014", Category: "coverage", File: "yarn.lock", Title: "Unsupported lockfile not inspected (fail_on_unsupported_lockfile enabled)"},
+	covUnsup := BuildCheckCoverage(Summary{Lockfiles: 0, UnsupportedLockfiles: []string{"bun.lock"}, MinAge: "7d"}, []finding.Finding{
+		{RuleID: "VLT014", Category: "coverage", File: "bun.lock", Title: "Unsupported lockfile not inspected (fail_on_unsupported_lockfile enabled)"},
 	})
 	if covUnsup["lockfiles"].Status != "skipped" {
 		t.Errorf("unsupported lockfile coverage finding should keep lockfiles=skipped, got %+v", covUnsup["lockfiles"])

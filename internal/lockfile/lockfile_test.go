@@ -783,6 +783,37 @@ func TestRegistryNameAndTarballIdentity(t *testing.T) {
 	}
 }
 
+// npm rejects a leading '_' only at the start of the full name, so scopes and scoped packages
+// may begin with one: @lingo.dev/_compiler and @_ueberdosis/prosemirror-tables are published.
+func TestRegistryNameLeadingUnderscore(t *testing.T) {
+	npmEntry := func(name, ver, url string) []byte {
+		return []byte(`{"lockfileVersion":3,"packages":{"node_modules/` + name + `":{"version":"` + ver + `","resolved":"` + url + `"}}}`)
+	}
+	for _, tc := range [][3]string{
+		{"@lingo.dev/_compiler", "0.7.0", "https://registry.npmjs.org/@lingo.dev/_compiler/-/_compiler-0.7.0.tgz"},
+		{"@_ueberdosis/prosemirror-tables", "1.1.3", "https://registry.npmjs.org/@_ueberdosis/prosemirror-tables/-/prosemirror-tables-1.1.3.tgz"},
+	} {
+		pkgs, err := Parse("package-lock.json", npmEntry(tc[0], tc[1], tc[2]))
+		if err != nil || len(pkgs) != 1 || pkgs[0].NonStandardSource || pkgs[0].SourceMismatch {
+			t.Errorf("canonical tarball of %s must be a standard source, got %+v err=%v", tc[0], pkgs, err)
+		}
+		pkgs, err = Parse("pnpm-lock.yaml", []byte("lockfileVersion: '9.0'\npackages:\n  '"+tc[0]+"@"+tc[1]+"':\n    resolution: {integrity: sha512-abc}\n"))
+		if err != nil || len(pkgs) != 1 || pkgs[0].Name != tc[0] || pkgs[0].NonStandardSource {
+			t.Errorf("pnpm entry for %s must parse as a standard source, got %+v err=%v", tc[0], pkgs, err)
+		}
+	}
+
+	pkgs, err := Parse("package-lock.json", npmEntry("@lingo.dev/_compiler", "0.7.0", "https://registry.npmjs.org/@evil/_compiler/-/_compiler-0.7.0.tgz"))
+	if err != nil || len(pkgs) != 1 || !pkgs[0].SourceMismatch {
+		t.Errorf("tarball of another scope must stay a mismatch, got %+v err=%v", pkgs, err)
+	}
+	for _, name := range []string{"_x", ".x", "@s/.x", "@.s/x", "@s/../x", "a/../x", "./x", "/x", "@./x", "@../x", "@s/", "@s/x/y"} {
+		if npmRegistryNameRE.MatchString(name) {
+			t.Errorf("%q must not be accepted as a registry package name", name)
+		}
+	}
+}
+
 // uv downloads exactly the URL written in uv.lock. uv 0.12.12 compares only
 // the version of a wheel file name with the entry, and nothing for an sdist, so an entry named
 // `boto3 1.26.5` whose wheel is urllib3-1.26.5 installs urllib3, and an sdist of another

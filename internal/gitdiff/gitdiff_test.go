@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -555,10 +556,10 @@ func TestAnalyzeSymlinkHookTargetAndSymlinkedUnsupportedLockfile(t *testing.T) {
 	stageSymlink("scripts/current.js", "real-setup.js")
 	mustGit("commit", "-m", "base")
 
-	// PR commit: edits scripts/real-setup.js (target of unchanged symlink!) and adds symlinked yarn.lock.
+	// PR commit: edits scripts/real-setup.js (target of unchanged symlink!) and adds symlinked bun.lock.
 	writeFile("scripts/real-setup.js", "console.log('pwned');\n")
 	mustGit("add", "scripts/real-setup.js")
-	stageSymlink("yarn.lock", "real-yarn.lock")
+	stageSymlink("bun.lock", "real-bun.lock")
 	mustGit("commit", "-m", "pr")
 
 	rng, _ := ParseRange("HEAD~1..HEAD")
@@ -577,14 +578,14 @@ func TestAnalyzeSymlinkHookTargetAndSymlinkedUnsupportedLockfile(t *testing.T) {
 	if !sawSymlinkTarget {
 		t.Fatalf("expected edit to symlink referent scripts/real-setup.js to trigger hook-target finding, got %+v", res.NewFindings)
 	}
-	var sawYarn bool
+	var sawBun bool
 	for _, u := range res.UnsupportedLockfiles {
-		if u == "yarn.lock" {
-			sawYarn = true
+		if u == "bun.lock" {
+			sawBun = true
 		}
 	}
-	if !sawYarn {
-		t.Fatalf("expected symlinked yarn.lock in UnsupportedLockfiles, got %+v", res.UnsupportedLockfiles)
+	if !sawBun {
+		t.Fatalf("expected symlinked bun.lock in UnsupportedLockfiles, got %+v", res.UnsupportedLockfiles)
 	}
 
 	// PR 2: retarget an intermediate directory symlink (scripts/dir -> otherdir) without editing scripts.
@@ -2441,8 +2442,8 @@ func TestExhaustiveReleaseBlockersGitDiff(t *testing.T) {
 	write("cargo-vendor/sub/.cargo/config.toml", "[source.vendored]\ndirectory = \"vendor\"\n")
 	write("cargo-reg/.cargo/config.toml", "[source.crates-io]\nreplace-with = \"corp\"\n[registries.corp]\nindex = \"sparse+https://old.corp.internal/index/\"\n")
 	write("cargo-reg/sub/.cargo/config.toml", "[registries.corp]\nindex = \"sparse+https://old.corp.internal/index/\"\n")
-	// - Item 15: sole unsupported yarn.lock
-	write("yarn-del/yarn.lock", "# yarn lockfile v1\n")
+	// - Item 15: sole unsupported bun.lock
+	write("bun-del/bun.lock", "{}\n")
 
 	run("add", ".")
 	run("commit", "-m", "base")
@@ -2480,7 +2481,7 @@ func TestExhaustiveReleaseBlockersGitDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	write("cargo-reg/sub/.cargo/config.toml", "[registries.corp]\nindex = \"sparse+https://approved.corp.internal/index/\"\n")
-	if err := os.Remove(filepath.Join(dir, "yarn-del", "yarn.lock")); err != nil {
+	if err := os.Remove(filepath.Join(dir, "bun-del", "bun.lock")); err != nil {
 		t.Fatal(err)
 	}
 	run("add", "-A")
@@ -2532,15 +2533,15 @@ func TestExhaustiveReleaseBlockersGitDiff(t *testing.T) {
 			sawCargoRegDestWithURL = true
 		}
 	}
-	var sawDeletedYarn bool
+	var sawDeletedBun bool
 	for _, u := range res2.UnsupportedLockfiles {
-		if u == "yarn-del/yarn.lock" {
-			sawDeletedYarn = true
+		if u == "bun-del/bun.lock" {
+			sawDeletedBun = true
 		}
 	}
-	if !sawVSBootstrapBody || !sawYarnBuild || !sawBunBuild || !sawStartServer || !sawDCBootScript || !sawIgnoreBare || !sawIgnoreEmpty || !sawPNPM11Obs || !sawPNPMRm || !sawPNPMAdd || !sawCargoVendorDest || !sawCargoRegDestWithURL || !sawDeletedYarn {
-		t.Fatalf("exhaustive blockers diff assertions failed: vsBody=%v yarn=%v bun=%v startServer=%v dcScript=%v ignoreBare=%v ignoreEmpty=%v pnpm11Obs=%v pnpmRm=%v pnpmAdd=%v cargoVendor=%v cargoRegURL=%v deletedYarn=%v\nfindings=%+v\nunsupported=%+v",
-			sawVSBootstrapBody, sawYarnBuild, sawBunBuild, sawStartServer, sawDCBootScript, sawIgnoreBare, sawIgnoreEmpty, sawPNPM11Obs, sawPNPMRm, sawPNPMAdd, sawCargoVendorDest, sawCargoRegDestWithURL, sawDeletedYarn, res2.NewFindings, res2.UnsupportedLockfiles)
+	if !sawVSBootstrapBody || !sawYarnBuild || !sawBunBuild || !sawStartServer || !sawDCBootScript || !sawIgnoreBare || !sawIgnoreEmpty || !sawPNPM11Obs || !sawPNPMRm || !sawPNPMAdd || !sawCargoVendorDest || !sawCargoRegDestWithURL || !sawDeletedBun {
+		t.Fatalf("exhaustive blockers diff assertions failed: vsBody=%v yarn=%v bun=%v startServer=%v dcScript=%v ignoreBare=%v ignoreEmpty=%v pnpm11Obs=%v pnpmRm=%v pnpmAdd=%v cargoVendor=%v cargoRegURL=%v deletedBun=%v\nfindings=%+v\nunsupported=%+v",
+			sawVSBootstrapBody, sawYarnBuild, sawBunBuild, sawStartServer, sawDCBootScript, sawIgnoreBare, sawIgnoreEmpty, sawPNPM11Obs, sawPNPMRm, sawPNPMAdd, sawCargoVendorDest, sawCargoRegDestWithURL, sawDeletedBun, res2.NewFindings, res2.UnsupportedLockfiles)
 	}
 
 	// PR 3 (Item 13b): Compose-only edit adding BOTH a file-specific bind mount over
@@ -3635,5 +3636,96 @@ func TestSubmoduleIgnoreAllStillEmitsVLT014(t *testing.T) {
 	}
 	if !sawSubmodVLT014 {
 		t.Fatalf("expected VLT014 coverage finding for vendor/submod despite ignore=all, got %+v", res.NewFindings)
+	}
+}
+
+func TestAnalyzeYarnLock(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+	berry := func(cacheKey, lodashVersion, lodashHash, msHash string) string {
+		return "__metadata:\n  version: 8\n  cacheKey: " + cacheKey + "\n\n" +
+			"\"lodash@npm:^4.0.0\":\n  version: " + lodashVersion + "\n  resolution: \"lodash@npm:" + lodashVersion + "\"\n  checksum: " + cacheKey + "/" + strings.Repeat(lodashHash, 128) + "\n  languageName: node\n  linkType: hard\n\n" +
+			"\"ms@npm:^2.0.0\":\n  version: 2.1.3\n  resolution: \"ms@npm:2.1.3\"\n  checksum: " + cacheKey + "/" + strings.Repeat(msHash, 128) + "\n  languageName: node\n  linkType: hard\n"
+	}
+	classic := func(version, dependencies string) string {
+		return "# yarn lockfile v1\n\n\ndebug@^4.0.0:\n  version \"" + version + "\"\n  resolved \"https://registry.yarnpkg.com/debug/-/debug-" + version + ".tgz\"\n  dependencies:\n" + dependencies +
+			"\nms@^2.1.0:\n  version \"2.1.3\"\n  resolved \"https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz\"\n"
+	}
+	writeFile("README.md", "v1\n")
+	writeFile("yarn.lock", berry("10c0", "4.17.20", "a", "b"))
+	writeFile("classic/yarn.lock", classic("4.3.4", "    ms \"^2.1.0\"\n    workspace \"^1.0.0\"\n"))
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	stageSymlink := func() {
+		if err := os.Remove(filepath.Join(dir, "yarn.lock")); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("git", "hash-object", "-w", "--stdin")
+		cmd.Dir = dir
+		cmd.Stdin = strings.NewReader("other.lock")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustGit("update-index", "--add", "--cacheinfo", "120000,"+strings.TrimSpace(string(out))+",yarn.lock")
+	}
+	for _, tc := range []struct {
+		name     string
+		change   func()
+		packages []string // expected NewPackages; a trailing "!" marks a same-version integrity change
+		titles   []string // expected findings, all HIGH VLT014 on a yarn.lock
+	}{
+		{"README only", func() { writeFile("README.md", "v2\n") }, nil, nil},
+		{"checksum changed", func() { writeFile("yarn.lock", berry("10c0", "4.17.20", "c", "b")) }, []string{"lodash@4.17.20!"}, nil},
+		{"version bump", func() { writeFile("yarn.lock", berry("10c0", "4.17.21", "c", "b")) }, []string{"lodash@4.17.21"}, nil},
+		{"cache key bump", func() { writeFile("yarn.lock", berry("11c0", "4.17.20", "c", "d")) }, nil, []string{"yarn.lock checksum format changed, same-version checksums could not be compared"}},
+		{"classic version bump", func() {
+			writeFile("classic/yarn.lock", classic("4.3.5", "    ms \"^2.1.0\"\n    workspace \"^1.0.0\"\n"))
+		}, []string{"debug@4.3.5"}, nil},
+		{"classic dependency without an entry", func() {
+			writeFile("classic/yarn.lock", classic("4.3.4", "    extra \"^1.0.0\"\n    ms \"^2.1.0\"\n    workspace \"^1.0.0\"\n"))
+		}, nil, []string{"yarn.lock gained dependencies without a locked version"}},
+		{"conflict markers", func() {
+			writeFile("yarn.lock", "<<<<<<< HEAD\n"+berry("10c0", "4.17.20", "a", "b"))
+		}, nil, []string{"Changed lockfile could not be parsed"}},
+		{"emptied", func() { writeFile("yarn.lock", "") }, nil, []string{"Lockfile had packages at base but parsed 0 packages at head"}},
+		{"deleted", func() { mustGit("rm", "-q", "yarn.lock") }, nil, []string{"Lockfile removed or moved in diff"}},
+		{"symlinked", stageSymlink, nil, []string{"Symlinked security-relevant path added or modified in diff"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustGit("checkout", "-q", "-B", "pr", "main")
+			tc.change()
+			if tc.name != "symlinked" {
+				mustGit("add", "-A")
+			}
+			mustGit("commit", "-q", "-m", "pr")
+			mustGit("reset", "-q", "--hard")
+			rng, err := ParseRange("main..pr")
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := Analyze(dir, rng)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Close()
+			var packages, titles []string
+			for _, p := range res.NewPackages {
+				s := p.Name + "@" + p.Version
+				if changed, _ := p.IntegrityChanges(); changed && p.MatchedBaseSameVersion {
+					s += "!"
+				}
+				packages = append(packages, s)
+			}
+			for _, f := range res.NewFindings {
+				if f.RuleID != "VLT014" || f.Severity != finding.SeverityHigh || filepath.Base(f.File) != "yarn.lock" || f.CoverageCheck != "lockfiles" {
+					t.Errorf("unexpected finding %+v", f)
+				}
+				titles = append(titles, f.Title)
+			}
+			if !slices.Equal(packages, tc.packages) || !slices.Equal(titles, tc.titles) || len(res.UnsupportedLockfiles) != 0 {
+				t.Errorf("packages=%q (want %q) titles=%q (want %q) unsupported=%q", packages, tc.packages, titles, tc.titles, res.UnsupportedLockfiles)
+			}
+		})
 	}
 }

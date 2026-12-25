@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestSeverityParseSortAndThreshold(t *testing.T) {
+func TestSeverityParseAndSort(t *testing.T) {
 	sev, err := ParseSeverity("HIGH")
 	if err != nil || sev != SeverityHigh {
 		t.Fatalf("ParseSeverity(HIGH) = %q, %v", sev, err)
@@ -26,15 +26,6 @@ func TestSeverityParseSortAndThreshold(t *testing.T) {
 	Sort(items)
 	if items[0].Severity != SeverityCritical || items[1].Severity != SeverityHigh || items[2].Severity != SeverityLow {
 		t.Fatalf("unexpected sort order: %+v", items)
-	}
-	if !ExceedsThreshold(items, SeverityHigh) {
-		t.Errorf("expected ExceedsThreshold(high) == true")
-	}
-	if ExceedsThreshold(items[2:], SeverityHigh) {
-		t.Errorf("expected ExceedsThreshold(high) == false for low-only slice")
-	}
-	if ExceedsThreshold(items, "") {
-		t.Errorf("expected ExceedsThreshold(none) == false")
 	}
 }
 

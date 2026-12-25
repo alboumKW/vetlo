@@ -319,6 +319,10 @@ func TestPoetryLockDiff(t *testing.T) {
 		{"version bump", full, poetryEntry("six", "1.18.0", `{file = "six-1.18.0.tar.gz", hash = "sha256:cc"}`) + poetryMeta21, "six@1.18.0"},
 		{"reordered", full, poetryEntry("six", "1.17.0", poetrySdist, poetryWheel) + poetryMeta21, ""},
 		{"relocked from 1.1 to 2.1", six11 + poetryMeta11 + "Six = [\n    " + poetryWheel + ",\n    " + poetrySdist + ",\n]\n", full, ""},
+		// The first file names differ up to the dash, as the wheel and sdist names of many real packages do.
+		{"new package listed twice", full, poetryEntry("python-dateutil", "2.9.0", `{file = "python_dateutil-2.9.0-py3-none-any.whl", hash = "sha256:01"}`) +
+			poetryEntry("python-dateutil", "2.9.0", `{file = "python-dateutil-2.9.0.tar.gz", hash = "sha256:02"}`, `{file = "python_dateutil-2.9.0-py3-none-any.whl", hash = "sha256:03"}`) + full,
+			"python-dateutil@2.9.0 python-dateutil@2.9.0 hash"},
 		{"one of two versions bumped", numpy("1.24.3", `{file = "numpy-1.24.3.zip", hash = "sha256:03"}`), numpy("1.24.4", `{file = "numpy-1.24.4.zip", hash = "sha256:04"}`), "numpy@1.24.4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

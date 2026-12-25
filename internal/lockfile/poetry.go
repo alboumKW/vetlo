@@ -15,7 +15,7 @@ import (
 // into a very large package list.
 const maxPoetrySharedFiles = 100000
 
-// poetryPyPIIndex is the name that Poetry reserves for PyPI. A package without a source uses it.
+// poetryPyPIIndex is the name that Poetry reserves for PyPI. The parser also gives it to packages without a source.
 const (
 	poetryPyPIIndex = "pypi"
 	poetryPyPIURL   = "https://pypi.org/simple"

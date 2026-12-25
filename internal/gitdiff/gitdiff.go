@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -4999,8 +5000,9 @@ type nodeDirPkgMeta struct {
 	mainRaw      string // raw normalized `main` relative path (for container path resolution)
 	mainResolved string // lexically resolved relative to requestDir; "" means repo root
 	hasMain      bool
-	exports      json.RawMessage
-	manifestSig  string // execution-relevant directory entry selector (`main`)
+	entryFields  map[string]json.RawMessage // other fields that select an OpenCode plugin entry
+	repeatedKey  string                     // entry field that is set twice
+	manifestSig  string                     // execution-relevant directory entry selector (`main`)
 	errTitle     string
 	errDetail    string
 }
@@ -5925,68 +5927,40 @@ func resolveNodeModuleAtSnapshot(
 	}
 
 	if runtime == "opencode" {
-		// OpenCode releases choose the entry file of a plugin in different ways, so select every
-		// file that one of them could load. OpenCode 1 reads exports["./server"], then `main`,
-		// then an index file, and does so even for the package.json beside a single plugin file.
-		// OpenCode 2 also accepts other exports and, without exports, files with fixed names.
-		selectAll := func(base string, exts []string) (found bool) {
-			for _, ext := range exts {
-				if files, _, links, ok := resolveCandidateFile(base + ext); ok {
-					found = true
-					for _, f := range files {
-						if !slices.Contains(sel.selectedFiles, f) {
-							sel.selectedFiles = append(sel.selectedFiles, f)
-						}
-					}
-					for _, l := range links {
-						if !slices.Contains(sel.selectedLinks, l) {
-							sel.selectedLinks = append(sel.selectedLinks, l)
-						}
-					}
+		resolver := openCodePluginResolver{
+			windowsSep: caseInsensitive,
+			loadMeta:   loadDirPkgMeta,
+			file: func(p string) ([]string, []string) {
+				files, _, links, ok := resolveCandidateFile(p)
+				if !ok {
+					return nil, nil
 				}
-			}
-			return found
-		}
-		selectEntry := func(base string) bool {
-			found := selectAll(base, bunEntryFileExts)
-			for _, repl := range bunReplacementTargets(base) {
-				found = selectAll(repl, []string{""}) || found
-			}
-			selectAll(base+"/", bunEntryIndexExts)
-			return found
-		}
-		pkgDirs := []string{spec}
-		if selectEntry(spec) {
-			pkgDirs = append(pkgDirs, path.Dir(spec))
-		}
-		for _, name := range openCodePluginEntries {
-			selectEntry(path.Join(spec, name))
-		}
-		var consulted []nodePackageScope
-		for _, dir := range pkgDirs {
-			pkgFiles, _, pkgLinks, ok := resolveCandidateFile(path.Join(dir, "package.json"))
-			if !ok {
-				continue
-			}
-			meta := loadDirPkgMeta(pkgFiles[0], dir)
-			entries, err := openCodePackageEntries(meta, dir, dir != spec, caseInsensitive)
-			if err != nil {
-				sel.covIssues = append(sel.covIssues, nodeCovIssue{
-					key:    "opencode-plugin-entry:" + manifest + "|" + pkgFiles[0],
-					title:  fmt.Sprintf("OpenCode plugin entry in %s could not be resolved", pkgFiles[0]),
-					detail: fmt.Sprintf("referenced by %s (%s): %v", manifest, hookName, err),
-					file:   pkgFiles[0],
+				return files, links
+			},
+			isDir: func(p string) bool {
+				resolved, _, unsafeReason := resolveHookTargetInRepo(
+					rx, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, p, caseInsensitive,
+				)
+				if unsafeReason != "" || resolved == "" {
+					return unsafeReason == ""
+				}
+				return slices.ContainsFunc(idx.prefixesByLower[strings.ToLower(resolved)], func(name string) bool {
+					return !idx.fileSet[name] && (caseInsensitive || name == resolved)
 				})
-			}
-			for _, entry := range entries {
-				selectEntry(entry)
-			}
-			if len(entries) > 0 {
-				consulted = append(consulted, nodePackageScope{pkgPath: pkgFiles[0], links: pkgLinks, scopeSig: strings.Join(entries, "\x00")})
-			}
+			},
+		}
+		resolver.selectPlugin(spec)
+		sel.selectedFiles, sel.selectedLinks = resolver.files, resolver.links
+		for _, pkgPath := range slices.Sorted(maps.Keys(resolver.unresolved)) {
+			sel.covIssues = append(sel.covIssues, nodeCovIssue{
+				key:    "opencode-plugin-entry:" + manifest + "|" + pkgPath,
+				title:  fmt.Sprintf("OpenCode plugin entry in %s could not be resolved", pkgPath),
+				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, resolver.unresolved[pkgPath]),
+				file:   pkgPath,
+			})
 		}
 		attachControllingScopes(nil)
-		sel.scopes = append(sel.scopes, consulted...)
+		sel.scopes = append(sel.scopes, resolver.packages...)
 		return sel
 	}
 
@@ -6292,7 +6266,16 @@ func loadNodeDirPkgMeta(rx repoExec, ref, pkgPath, requestDir string, windowsSep
 		}
 	}
 	mainRawMsg, hasMainKey := rawDoc["main"]
-	res := nodeDirPkgMeta{manifestSig: compactRawJSON(mainRawMsg), exports: rawDoc["exports"]}
+	res := nodeDirPkgMeta{
+		manifestSig: compactRawJSON(mainRawMsg),
+		entryFields: map[string]json.RawMessage{},
+		repeatedKey: repeatedEntryKey(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})),
+	}
+	for _, field := range append([]string{"exports"}, openCodeModuleFields...) {
+		if raw, ok := rawDoc[field]; ok {
+			res.entryFields[field] = raw
+		}
+	}
 	if !hasMainKey || len(mainRawMsg) == 0 || bytes.Equal(bytes.TrimSpace(mainRawMsg), []byte("null")) {
 		return res
 	}

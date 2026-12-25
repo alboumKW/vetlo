@@ -197,6 +197,7 @@ An untrusted repository cannot suppress its own findings:
 An `allow_hooks` entry has to equal the `file`, `hook`, and `command` of a finding. Reports do not print the last two. For `opencode.json`, `.codex/config.toml`, and `.zed/`:
 - `hook` is the path of the setting, such as `mcp.docs`, `mcp_servers.docs`, `lsp.clangd.binary`, `hooks.Stop`, or `tasks[setup]` with the label of a task.
 - `command` is `stdio-args:` and the program with its arguments as a compact JSON list, such as `stdio-args:["node","server.js"]`. If a Zed setting has arguments but no program, it is `args:` and the list, such as `args:["--background-index"]`. For a Codex or Zed MCP server without an argument list it is `stdio:` and the command, and for a Codex hook it is the command as written.
+- Inside `stdio-args:` and `args:` lists, write `&`, `<`, and `>` as `\u0026`, `\u003c`, and `\u003e`. In `.vetlo.json`, the backslash itself is escaped too: `\\u0026`.
 - Environment overrides, remote MCP servers, plugins, and provider packages cannot be approved this way.
 
 ## Lockfiles, Reporting & Scope

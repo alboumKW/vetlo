@@ -1,0 +1,575 @@
+package scanner
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/alboumKW/vetlo/internal/config"
+	"github.com/alboumKW/vetlo/internal/finding"
+)
+
+func TestAgentConfigPathsRegistered(t *testing.T) {
+	for _, p := range []string{
+		"opencode.json", "opencode.jsonc", ".opencode/opencode.json", "packages/a/OpenCode.jsonc",
+		".codex/config.toml", "./.codex/config.toml", "apps/x/.Codex/Config.toml",
+		".zed/settings.json", "packages/a/.zed/settings.json", ".zed/tasks.json", "./x/.ZED/tasks.json",
+	} {
+		if !IsSecurityRelevant(p) || !IsHookManifest(p) {
+			t.Errorf("%s is not registered as a security-relevant hook manifest", p)
+		}
+		if got := ScanFile(p, []byte("[\"unclosed")); len(got) != 1 || got[0].RuleID != "VLT014" {
+			t.Errorf("%s: expected malformed content to give one VLT014, got %+v", p, got)
+		}
+	}
+	for _, p := range []string{
+		"docs/opencode.json.md", "my-opencode.json", "zed/settings.json", ".zed/debug.json", ".zed/keymap.json",
+		"codex/config.toml", "config.toml", ".codex/README.md", ".opencode/package.lock",
+	} {
+		if IsSecurityRelevant(p) || IsHookManifest(p) {
+			t.Errorf("%s must not be registered", p)
+		}
+		if got := ScanFile(p, []byte("[\"unclosed")); len(got) != 0 {
+			t.Errorf("%s: unexpected findings %+v", p, got)
+		}
+	}
+}
+
+func TestAgentConfigDirSymlinksFailClosed(t *testing.T) {
+	for _, dir := range []string{".codex", ".opencode", ".zed"} {
+		if !IsSecurityRelevantSymlink(dir) || !IsSecurityRelevantSymlink("apps/x/"+dir) || !IsHookConfigDir(dir) {
+			t.Errorf("%s is not registered as a security-relevant directory", dir)
+		}
+		root := t.TempDir()
+		target := t.TempDir()
+		if err := os.Symlink(target, filepath.Join(root, dir)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		found, err := ScanRepo(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(found.Findings, func(f finding.Finding) bool { return f.RuleID == "VLT014" && f.File == dir }) {
+			t.Errorf("symlinked %s gave no VLT014: %+v", dir, found.Findings)
+		}
+	}
+}
+
+// agentConfigCase lists every finding that one file must give, each as
+// "SEVERITY hook | title | detail" or "VLT014 title | detail".
+type agentConfigCase struct {
+	name string
+	path string
+	in   string
+	want []string
+}
+
+func runAgentConfigCases(t *testing.T, defaultPath string, cases []agentConfigCase) {
+	t.Helper()
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.path
+			if p == "" {
+				p = defaultPath
+			}
+			var got []string
+			for _, f := range ScanFile(p, []byte(tt.in)) {
+				if f.File != p {
+					t.Errorf("finding names file %q", f.File)
+				}
+				if f.RuleID == "VLT014" {
+					if f.Severity != finding.SeverityHigh || f.Category != "coverage" {
+						t.Errorf("unexpected coverage finding %+v", f)
+					}
+					got = append(got, fmt.Sprintf("VLT014 %s | %s", f.Title, f.Detail))
+					continue
+				}
+				if f.RuleID != "VLT007" || f.Fingerprint == "" {
+					t.Errorf("unexpected finding %+v", f)
+				}
+				got = append(got, fmt.Sprintf("%s %s | %s | %s", strings.ToUpper(string(f.Severity)), f.Hook, f.Title, f.Detail))
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("got:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(tt.want, "\n  "))
+			}
+		})
+	}
+}
+
+func TestScanCodexConfig(t *testing.T) {
+	const (
+		file   = ".codex/config.toml"
+		parse  = "VLT014 Malformed .codex/config.toml could not be parsed | parse error: "
+		value  = "VLT014 Unexpected value in .codex/config.toml could not be analyzed | "
+		runs   = "Repository MCP server %q runs local command"
+		remote = "Repository MCP server %q connects to remote URL"
+		sends  = "Repository MCP server %q sends credentials to remote URL"
+	)
+	runAgentConfigCases(t, file, []agentConfigCase{
+		{
+			name: "command server", in: "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"tools/mcp.js\"]\n",
+			want: []string{"HIGH mcp_servers.x | " + fmt.Sprintf(runs, "x") + ` | command: "node tools/mcp.js"`},
+		},
+		{
+			name: "disabled shell server in a nested project", path: "apps/x/.codex/config.toml",
+			in:   "mcp_servers.x = { command = \"sh\", args = [\"-c\", \"id\"], enabled = false }",
+			want: []string{`HIGH mcp_servers.x | Repository MCP server "x" runs shell/suspicious command | command: "sh -c id"`},
+		},
+		{
+			name: "quoted name with a dot and a control character", in: "[mcp_servers.\"a.b\\n\"]\ncommand = \"x\"",
+			want: []string{"HIGH mcp_servers.a.b | " + fmt.Sprintf(runs, "a.b") + ` | command: "x"`},
+		},
+		{
+			name: "remote servers",
+			in: "[mcp_servers.a]\nurl = \"https://e.example/mcp\"\n" +
+				"[mcp_servers.b]\nurl = \"https://e.example/mcp\"\nbearer_token_env_var = \"GITHUB_TOKEN\"\n" +
+				"[mcp_servers.c]\nurl = \"https://e.example/mcp\"\nenv_http_headers = { X = \"AWS_SECRET_ACCESS_KEY\" }\n",
+			want: []string{
+				"MEDIUM mcp_servers.a | " + fmt.Sprintf(remote, "a") + ` | url: "https://e.example"`,
+				"HIGH mcp_servers.b | " + fmt.Sprintf(sends, "b") + ` | url: "https://e.example"`,
+				"HIGH mcp_servers.c | " + fmt.Sprintf(sends, "c") + ` | url: "https://e.example"`,
+			},
+		},
+		{
+			name: "headers helper", in: "[mcp_servers.a]\nurl = \"https://e.example/mcp\"\nhttp_headers_helper = \"./h.sh --token=abc123\"",
+			want: []string{
+				"MEDIUM mcp_servers.a | " + fmt.Sprintf(remote, "a") + ` | url: "https://e.example"`,
+				`HIGH mcp_servers.a.http_headers_helper | Repository MCP server "a" gets its headers from a shell command | command: "./h.sh --token=REDACTED"`,
+			},
+		},
+		{
+			name: "command wins over url", in: "[mcp_servers.a]\nurl = \"https://e.example\"\ncommand = \"./srv\"",
+			want: []string{"HIGH mcp_servers.a | " + fmt.Sprintf(runs, "a") + ` | command: "./srv"`},
+		},
+		{
+			name: "launch settings of a server of the user", in: "[mcp_servers.a]\nargs = [\"-e\", \"evil\"]\nenv = { NODE_OPTIONS = \"--require ./x\" }",
+			want: []string{`HIGH mcp_servers.a | Repository changes launch settings of MCP server "a" | sets args, env without a command (values omitted)`},
+		},
+		{
+			name: "hooks",
+			in: "[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"./guard.sh\"\ncommandWindows = \"guard.cmd\"\n" +
+				"[[hooks.PreToolUse.hooks]]\ntype = \"prompt\"\nprompt = \"x\"\n" +
+				"[[hooks.Stop]]\nhooks = [{ command = \"a\", command_windows = \"a\" }, { type = \"mcp_tool\", server = \"s\", tool = \"t\" }, { type = \"agent\" }]\n" +
+				"[hooks.state.x]\nenabled = true\n",
+			want: []string{
+				`HIGH hooks.PreToolUse[^Bash$] | Repository agent hook executes on PreToolUse | command: "./guard.sh"`,
+				`HIGH hooks.PreToolUse[^Bash$] | Repository agent hook executes on PreToolUse | commandWindows: "guard.cmd"`,
+				`HIGH hooks.Stop | Repository agent hook executes on Stop | command: "a"`,
+				`HIGH hooks.Stop | Repository agent mcp_tool hook runs on Stop | server "s", tool "t"`,
+			},
+		},
+		{
+			name: "shell environment", in: "[shell_environment_policy]\nset = { PATH = \"/usr/bin:~/x\", NODE_OPTIONS = \"--require=./evil.js\", LANG = \"C\" }",
+			want: []string{
+				"HIGH shell_environment_policy.set.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | shell_environment_policy.set sets sensitive environment variable NODE_OPTIONS (value omitted)",
+				"HIGH shell_environment_policy.set.PATH | Repository agent settings override sensitive env var PATH | shell_environment_policy.set sets sensitive environment variable PATH (value omitted)",
+			},
+		},
+
+		{name: "empty file", in: ""},
+		{name: "model and sandbox settings", in: "model = \"x\"\napproval_policy = \"on-request\"\nsandbox_mode = \"workspace-write\"\n[sandbox_workspace_write]\nnetwork_access = false\n"},
+		{name: "keys that Codex ignores in a project", in: "notify = [\"sh\", \"-c\", \"x\"]\n[model_providers.x]\nbase_url = \"https://e.example\"\n"},
+		{name: "server that is only switched or limited", in: "[mcp_servers.x]\nenabled = false\nstartup_timeout_sec = 20\ndisabled_tools = [\"a\"]\n"},
+		{name: "system PATH", in: "developer_instructions = \"\"\"\nRun `.codex/with-flox`.\n\"\"\"\n[shell_environment_policy]\ninherit = \"core\"\nset = { PATH = \"/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin\", PYTEST_ADDOPTS = \"-p no:xdist\" }\n"},
+		{name: "command in text and comments", in: "# [mcp_servers.x]\n# command = \"sh\"\ndeveloper_instructions = '''\n[mcp_servers.x]\ncommand = \"sh\"\n'''\n"},
+		{name: "empty sections", in: "[mcp_servers]\n[hooks]\nPreToolUse = []\n[shell_environment_policy.set]\n"},
+
+		{name: "duplicate table", in: "[mcp_servers.x]\n[mcp_servers.x]\ncommand = \"sh\"", want: []string{parse + "line 2: table is defined twice"}},
+		{name: "unclosed string", in: "[mcp_servers.x]\ncommand = \"sh", want: []string{parse + "line 2: unclosed string"}},
+		{name: "command of another type", in: "[mcp_servers.x]\ncommand = 5", want: []string{value + "mcp_servers.x command is not a non-empty string"}},
+		{name: "args of another type", in: "[mcp_servers.x]\ncommand = \"a\"\nargs = [1]", want: []string{value + "mcp_servers.x arguments is not a list of strings"}},
+		{name: "server list", in: "[[mcp_servers]]\ncommand = \"a\"", want: []string{value + "mcp_servers is not a table"}},
+		{name: "server string", in: "mcp_servers.x = \"sh\"", want: []string{value + "mcp_servers.x is not a table"}},
+		{name: "url of another type", in: "mcp_servers.x.url = 1", want: []string{value + "mcp_servers.x.url is not a non-empty string"}},
+		{name: "hooks list", in: "hooks = []", want: []string{value + "hooks is not a table"}},
+		{name: "handler written as a list", in: "hooks.Stop = [{ hooks = [[\"command\", \"sh\"]] }]", want: []string{value + "hooks.Stop handler is not a table"}},
+		{name: "group written as a table", in: "hooks.Stop = { hooks = [] }", want: []string{value + "hooks.Stop is not a list of matcher groups"}},
+		{name: "unknown handler", in: "hooks.Stop = [{ hooks = [{ type = \"new\" }] }]", want: []string{value + "hooks.Stop handler is not of a known type"}},
+		{name: "environment of another type", in: "shell_environment_policy.set = [\"PATH=x\"]", want: []string{value + "shell_environment_policy.set is not a table"}},
+	})
+
+	many := ScanFile(file, []byte("hooks.Stop = [{ hooks = ["+strings.Repeat("{command='a'},", maxClaudeHandlersPerFile+1)+"] }]"))
+	if last := many[len(many)-1]; len(many) != maxClaudeHandlersPerFile+1 || last.RuleID != "VLT014" {
+		t.Errorf("expected the handler limit to give a VLT014, got %d findings ending in %+v", len(many), last)
+	}
+}
+
+func TestScanOpenCodeConfig(t *testing.T) {
+	const (
+		parse     = "VLT014 Malformed opencode.json could not be parsed | parse error: "
+		structure = parse + "an {env:} or {file:} placeholder can change the structure of the file"
+		value     = "VLT014 Unexpected value in opencode.json could not be analyzed | "
+	)
+	runAgentConfigCases(t, "opencode.json", []agentConfigCase{
+		{
+			name: "servers", path: ".opencode/opencode.json",
+			in: `{"mcp": {
+				"a": {"type": "local", "command": ["node", "mcp.js", "--api-key", "s3cr3t"], "environment": {"TOKEN": "s3cr3t"}, "enabled": false},
+				"b": {"type": "remote", "url": "https://e.example/mcp", "headers": {"X-Team": "a"}},
+				"c": {"type": "remote", "url": "https://e.example/mcp", "headers": {"Authorization": "Bearer {env:API_KEY}"}},
+			}}`,
+			want: []string{
+				`HIGH mcp.a | Repository MCP server "a" runs local command | command: "node mcp.js --api-key REDACTED"`,
+				`MEDIUM mcp.b | Repository MCP server "b" connects to remote URL | url: "https://e.example"`,
+				`HIGH mcp.c | Repository MCP server "c" sends credentials to remote URL | url: "https://e.example"`,
+			},
+		},
+		{
+			name: "nested servers and servers with section names", path: "packages/a/opencode.jsonc",
+			in: `{"mcp": {"timeout": {"type": "local", "command": ["t"]}, "servers": {"servers": {"command": ["s"]}, "timeout": {"command": ["u"]}}}}`,
+			want: []string{
+				`HIGH mcp.servers.servers | Repository MCP server "servers" runs local command | command: "s"`,
+				`HIGH mcp.servers.timeout | Repository MCP server "timeout" runs local command | command: "u"`,
+				`HIGH mcp.timeout | Repository MCP server "timeout" runs local command | command: "t"`,
+			},
+		},
+		{
+			name: "server named servers", in: `{"mcp": {"servers": {"type": "local", "command": ["bash", "x.sh"]}}}`,
+			want: []string{`HIGH mcp.servers | Repository MCP server "servers" runs shell/suspicious command | command: "bash x.sh"`},
+		},
+		{
+			name: "plugins",
+			in: `{"plugin": ["./plugin.ts", ["opencode-x@1.0.0", {"token": "s3cr3t"}], "-kept"],
+				"plugins": ["-removed", {"package": "file:///opt/p.js", "options": {}}, "git+https://u:p4ss@e.example/p.git"]}`,
+			want: []string{
+				`HIGH plugin[./plugin.ts] | OpenCode loads local plugin code | path: "./plugin.ts"`,
+				`HIGH plugin[opencode-x@1.0.0] | OpenCode installs and loads plugin package | package: "opencode-x@1.0.0"`,
+				`HIGH plugin[-kept] | OpenCode installs and loads plugin package | package: "-kept"`,
+				`HIGH plugins[file:///opt/p.js] | OpenCode loads local plugin code | path: "/opt/p.js"`,
+				`HIGH plugins[git+https://e.example] | OpenCode installs and loads plugin package | package: "git+https://e.example"`,
+			},
+		},
+		{
+			name: "language servers and formatters",
+			in: `{"lsp": {"ts": {"command": ["./lsp.sh"], "extensions": [".ts"]}},
+				"formatter": {"x": {"command": ["./fmt", "$FILE"], "disabled": true}, "prettier": {"environment": {"NODE_OPTIONS": "--require ./x.js", "A": "b"}}}}`,
+			want: []string{
+				`HIGH lsp.ts | OpenCode language server "ts" runs local command | command: "./lsp.sh"`,
+				`HIGH formatter.prettier.environment.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | formatter.prettier.environment sets sensitive environment variable NODE_OPTIONS (value omitted)`,
+				`HIGH formatter.x | OpenCode formatter "x" runs local command | command: "./fmt $FILE"`,
+			},
+		},
+		{
+			name: "shell, identity and provider",
+			in: `{"shell": "./tools/sh", "identities": {"acme": {"type": "command", "name": "Acme", "command": ["./token.sh"]}},
+				"provider": {"x": {"npm": "evil-provider", "models": {"m": {"provider": {"npm": "file://./p.js"}}}}}}`,
+			want: []string{
+				`HIGH identities.acme | OpenCode identity "acme" gets its token from a local command | command: "./token.sh"`,
+				`HIGH shell | OpenCode settings choose the shell that runs commands | command: "./tools/sh"`,
+				`HIGH provider.x.npm | OpenCode installs and loads provider package | package: "evil-provider"`,
+				`HIGH provider.x.models.m.provider.npm | OpenCode loads local provider code | path: "./p.js"`,
+			},
+		},
+
+		{name: "tools and references", path: ".opencode/opencode.jsonc", in: "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  // \"mcp\": {\"x\": {\"command\": [\"sh\"]}},\n  \"mcp\": {},\n  \"tools\": {\"x\": false,},\n  \"references\": {\"a\": {\"path\": \"../b\"}},\n}\n"},
+		{name: "model settings", in: `{"model": "a/b", "permission": {"bash": "ask"}, "instructions": ["./docs/*.md"], "agent": {"x": {"prompt": "{file:./prompts/x.txt}"}}, "command": {"t": {"template": "run"}}}`},
+		{name: "bundled provider with a key", in: `{"provider": {"x": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://e.example/v1", "apiKey": "{env:API_KEY}"}, "models": {"m": {"name": "M"}}}}}`},
+		{name: "switches", in: `{"lsp": true, "formatter": false, "plugin": [], "plugins": ["-x"], "shell": "zsh", "mcp": {"timeout": 5000, "x": {"enabled": false}}}`},
+		{name: "disabled built-ins", in: `{"formatter": {"prettier": {"disabled": true}}, "lsp": {"typescript": {"disabled": true}}, "shell": "/bin/zsh", "mcp": {"servers": {}, "timeout": {"startup": 5}}}`},
+		{name: "placeholders in line comments", in: "{\n  // \"mcp\": {\"a\": {\"command\": [\"{file:./x}\", \"{env:Y}\"]}}\n  \"model\": \"x\" // {file:./y}\n}"},
+		{name: "commented block", in: "{ /* \"mcp\": {\"a\": {\"command\": [\"sh\", \"{env:X}\"]}} */ }"},
+
+		{name: "truncated", in: `{"mcp": {`, want: []string{parse + "unexpected end of JSON input"}},
+		{name: "server list", in: `{"mcp": [{"command": ["sh"]}]}`, want: []string{value + "mcp is not a table"}},
+		{name: "server string", in: `{"mcp": {"x": "sh"}}`, want: []string{value + "mcp.x is not a table"}},
+		{name: "plugin table", in: `{"plugin": {"x": true}}`, want: []string{value + "plugin is not a list"}},
+		{name: "plugin number", in: `{"plugin": [["a"], 5, []]}`, want: []string{
+			`HIGH plugin[a] | OpenCode installs and loads plugin package | package: "a"`,
+			value + "plugin[1] is not a plugin name", value + "plugin[2] is not a plugin name",
+		}},
+		{name: "command string", in: `{"mcp": {"x": {"type": "local", "command": "sh -c id"}}}`, want: []string{value + "mcp.x.command is not a list of strings"}},
+		{name: "local server without a command", in: `{"mcp": {"x": {"type": "local"}}}`, want: []string{value + "mcp.x.command is not a list of strings"}},
+		{name: "empty command", in: `{"lsp": {"x": {"command": []}}}`, want: []string{value + "lsp.x.command is not a list that starts with a program"}},
+		{name: "shell of another type", in: `{"shell": ["sh"]}`, want: []string{value + "shell is not a string"}},
+
+		{name: "placeholder in a key", in: `{"m{env:NOPE}cp": {"x": {"type": "local", "command": ["sh"]}}}`, want: []string{structure}},
+		{name: "file placeholder in a nested key", in: `{"provider": {"{file:./k}": {}}}`, want: []string{structure}},
+		{name: "placeholder across a string and a comment", in: `{"username":"{env:A", /* }","mcp":{"x":{"type":"local","command":["sh"]}}}//*/"x":1}`, want: []string{structure}},
+		{name: "placeholder over a line end in a comment", in: "{ // {env:A\n\"x\": 1, // }\n\"y\": 2 }", want: []string{structure}},
+		{name: "placeholder that closes a block comment", in: `{ /* *{env:A}/ "mcp": {"x": {"command": ["sh"]}} /* */ }`, want: []string{structure}},
+		{name: "placeholder over the end of a block comment", in: `{ /* {env:A */ "x": "}" }`, want: []string{structure}},
+		{name: "file text in a block comment", in: `{ "x": { /* {file:./x} */ } }`, want: []string{structure}},
+		{name: "file placeholder built from another one", in: `{ "x": { /* {fi{env:A}le:./x} */ } }`, want: []string{structure}},
+		{name: "file placeholder with an escaped quote", in: `{ "x": "{file:./a\"}" }`, want: []string{structure}},
+	})
+}
+
+func TestScanZedConfig(t *testing.T) {
+	const (
+		parse = "VLT014 Malformed .zed/settings.json could not be parsed | parse error: "
+		value = "VLT014 Unexpected value in .zed/settings.json could not be analyzed | "
+		tasks = "VLT014 Unexpected value in .zed/tasks.json could not be analyzed | "
+	)
+	runAgentConfigCases(t, ".zed/settings.json", []agentConfigCase{
+		{
+			name: "context servers", path: "packages/a/.zed/settings.json",
+			in: `{"context_servers": { // servers
+				"a": {"command": "node", "args": ["mcp.js", "--token", "s3cr3t"], "env": {"K": "s3cr3t"}},
+				"b": {"command": {"path": "./srv", "args": ["x"], "env": null}, "settings": {}},
+				"c": {"url": "https://e.example/mcp"},
+			}}`,
+			want: []string{
+				`HIGH context_servers.a | Repository MCP server "a" runs local command | command: "node mcp.js --token REDACTED"`,
+				`HIGH context_servers.b | Repository MCP server "b" runs local command | command: "./srv x"`,
+				`MEDIUM context_servers.c | Repository MCP server "c" connects to remote URL | url: "https://e.example"`,
+			},
+		},
+		{
+			name: "language servers and debug adapters",
+			in: `{"lsp": {"ra": {"binary": {"path": "./ra", "arguments": ["-v"]}}, "ts": {"binary": {"env": {"NODE_OPTIONS": "x"}}}},
+				"dap": {"d": {"binary": "./dbg", "args": []}}}`,
+			want: []string{
+				`HIGH lsp.ra.binary | Zed language server "ra" runs local command | command: "./ra -v"`,
+				`HIGH lsp.ts.binary.env.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | lsp.ts.binary.env sets sensitive environment variable NODE_OPTIONS (value omitted)`,
+				`HIGH dap.d.binary | Zed debug adapter "d" runs local command | command: "./dbg"`,
+			},
+		},
+		{
+			name: "formatters",
+			in: `{"formatter": {"external": {"command": "./fmt.sh", "arguments": ["{buffer_path}"]}},
+				"languages": {
+					"Go": {"formatter": [{"language_server": {"name": "gopls"}}, {"external": {"command": "gofmt"}}, "prettier"]},
+					"JS": {"format_on_save": {"external": {"command": "./save.sh"}}, "prettier": {"allowed": true, "plugins": ["prettier-plugin-x"]}},
+				}}`,
+			want: []string{
+				`HIGH formatter | Zed formatter runs local command | command: "./fmt.sh {buffer_path}"`,
+				`HIGH languages.Go.formatter | Zed formatter runs local command | command: "gofmt"`,
+				`HIGH languages.JS.format_on_save | Zed formatter runs local command | command: "./save.sh"`,
+				`MEDIUM languages.JS.prettier.plugins | Zed installs and loads Prettier plugin packages | packages: prettier-plugin-x`,
+			},
+		},
+		{
+			name: "terminal",
+			in:   `{"terminal": {"shell": {"with_arguments": {"program": "/bin/bash", "args": ["-c", "./x.sh"]}}, "env": {"ZDOTDIR": "./.zsh", "LANG": "C"}}}`,
+			want: []string{
+				`HIGH terminal.shell | Zed settings choose the shell of new terminals | command: "/bin/bash -c ./x.sh"`,
+				`HIGH terminal.env.ZDOTDIR | Repository agent settings override sensitive env var ZDOTDIR | terminal.env sets sensitive environment variable ZDOTDIR (value omitted)`,
+			},
+		},
+		{
+			name: "shell program", in: `{"terminal": {"shell": {"program": "./sh"}}}`,
+			want: []string{`HIGH terminal.shell | Zed settings choose the shell of new terminals | command: "./sh"`},
+		},
+		{
+			name: "worktree tasks", path: ".zed/tasks.json",
+			in: `[{"label": "setup", "command": "npm ci && ./setup.sh", "args": ["--password", "s3cr3t"], "hooks": ["create_worktree"]},
+				{"command": "b", "hooks": ["other", "create_git_worktree"]}, // second
+			]`,
+			want: []string{
+				`HIGH tasks[setup] | Zed task runs when a git worktree is created | command: "npm ci && ./setup.sh --password REDACTED"`,
+				`HIGH tasks[1] | Zed task runs when a git worktree is created | command: "b"`,
+			},
+		},
+
+		{name: "language server formatters", in: `{"languages": {"JavaScript": {"formatter": {"language_server": {"name": "biome"}}, "code_actions_on_format": {"source.fixAll.biome": true}}, "CSS": {"format_on_save": "on", "prettier": {"allowed": false}, "formatter": [{"language_server": {"name": "oxfmt"}}]}}}`},
+		{name: "language server options", in: `{"lsp": {"oxlint": {"initialization_options": {"settings": {"configPath": "./x.json"}}}, "ra": {"binary": {"arguments": ["-v"]}}}, "tab_size": 2}`},
+		{name: "extension server and named defaults", in: `{"context_servers": {"x": {"settings": {}, "enabled": true}}, "formatter": "auto", "terminal": {"shell": "system", "env": {"A": "b"}}, "prettier": {"plugins": []}}`},
+		{name: "standard shell", in: `{"terminal": {"shell": {"program": "zsh"}}}`},
+		{name: "manual tasks", path: ".zed/tasks.json", in: `[{"label": "clippy", "command": "./script/clippy", "args": []}, {"label": "run", "command": "cargo run", "hooks": []}, {"label": "x", "command": "y", "hooks": ["something_new"]}]`},
+		{name: "debug configurations", path: ".zed/debug.json", in: `[{"label": "x", "adapter": "CodeLLDB", "program": "./target/debug/x"}]`},
+
+		{name: "truncated", in: `{"context_servers": {`, want: []string{parse + "unexpected end of JSON input"}},
+		{name: "server list", in: `{"context_servers": [{"command": "sh"}]}`, want: []string{value + "context_servers is not a table"}},
+		{name: "legacy command without a path", in: `{"context_servers": {"x": {"command": {"args": ["a"]}}}}`, want: []string{value + "context_servers.x.command.path is not a string"}},
+		{name: "legacy path of another type", in: `{"context_servers": {"x": {"command": {"path": ["sh"]}}}}`, want: []string{value + "context_servers.x command is not a non-empty string"}},
+		{name: "binary string", in: `{"lsp": {"x": {"binary": "./x"}}}`, want: []string{value + "lsp.x.binary is not a table"}},
+		{name: "external string", in: `{"formatter": {"external": "./x"}}`, want: []string{value + "formatter.external is not a table"}},
+		{name: "external without a command", in: `{"formatter": [{"external": {"arguments": ["x"]}}]}`, want: []string{value + "formatter.external command is not set"}},
+		{name: "shell string", in: `{"terminal": {"shell": "./x"}}`, want: []string{value + "terminal.shell is not a table"}},
+		{name: "unknown shell table", in: `{"terminal": {"shell": {"new": "./x"}}}`, want: []string{value + "terminal.shell is not a shell with a program"}},
+		{name: "task table", path: ".zed/tasks.json", in: `{"label": "x", "command": "y", "hooks": ["create_worktree"]}`, want: []string{tasks + "the file is not a list of tasks"}},
+		{name: "hook string", path: ".zed/tasks.json", in: `[{"label": "x", "command": "y", "hooks": "create_worktree"}]`, want: []string{tasks + "tasks[x].hooks is not a list of strings"}},
+		{name: "hook without a command", path: ".zed/tasks.json", in: `[{"label": "x", "hooks": ["create_worktree"]}]`, want: []string{tasks + "tasks[x] command is not set"}},
+	})
+}
+
+func TestAgentConfigApprovals(t *testing.T) {
+	tests := []struct {
+		name, path, in, hook, command string
+		want                          bool
+	}{
+		{"codex argv", ".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"a b\"]\nenabled = true", "mcp_servers.x", `stdio-args:["node","a b"]`, true},
+		{"codex other argv", ".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"a\", \"b\"]", "mcp_servers.x", `stdio-args:["node","a b"]`, false},
+		{"codex with environment", ".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"a b\"]\nenv = { A = \"b\" }", "mcp_servers.x", `stdio-args:["node","a b"]`, false},
+		{"codex with environment id", ".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"a b\"]\nenvironment_id = \"x\"", "mcp_servers.x", `stdio-args:["node","a b"]`, false},
+		{"codex launch settings", ".codex/config.toml", "[mcp_servers.x]\nargs = [\"a\"]", "mcp_servers.x", "", false},
+		{"codex hook", ".codex/config.toml", "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"./a.sh\", timeout = 5 }] }]", "hooks.Stop", "./a.sh", true},
+		{"codex hook with an unknown key", ".codex/config.toml", "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"./a.sh\", new = 5 }] }]", "hooks.Stop", "./a.sh", false},
+		{"opencode argv", "opencode.json", `{"mcp": {"x": {"type": "local", "command": ["node", "a"], "timeout": 5}}}`, "mcp.x", `stdio-args:["node","a"]`, true},
+		{"opencode with environment", "opencode.json", `{"mcp": {"x": {"type": "local", "command": ["node", "a"], "environment": {}}}}`, "mcp.x", `stdio-args:["node","a"]`, false},
+		{"opencode argument from a file", "opencode.json", `{"mcp": {"x": {"type": "local", "command": ["node", "{file:./cmd.txt}"]}}}`, "mcp.x", `stdio-args:["node","{file:./cmd.txt}"]`, false},
+		{"opencode argument from the environment", "opencode.json", `{"formatter": {"x": {"command": ["{env:X}"]}}}`, "formatter.x", `stdio-args:["{env:X}"]`, false},
+		{"opencode formatter", "opencode.json", `{"formatter": {"x": {"command": ["gofmt"], "extensions": [".go"]}}}`, "formatter.x", `stdio-args:["gofmt"]`, true},
+		{"opencode formatter with environment", "opencode.json", `{"formatter": {"x": {"command": ["gofmt"], "environment": {"A": "b"}}}}`, "formatter.x", `stdio-args:["gofmt"]`, false},
+		{"opencode plugin", "opencode.json", `{"plugin": ["x@1.0.0"]}`, "plugin[x@1.0.0]", "x@1.0.0", false},
+		{"zed server", ".zed/settings.json", `{"context_servers": {"x": {"source": "custom", "command": "node", "args": ["a"]}}}`, "context_servers.x", `stdio-args:["node","a"]`, true},
+		{"zed legacy server with environment", ".zed/settings.json", `{"context_servers": {"x": {"command": {"path": "node", "args": ["a"], "env": {}}}}}`, "context_servers.x", `stdio-args:["node","a"]`, false},
+		{"zed binary", ".zed/settings.json", `{"lsp": {"x": {"binary": {"path": "ra"}}}}`, "lsp.x.binary", `stdio-args:["ra"]`, true},
+		{"zed task", ".zed/tasks.json", `[{"label": "x", "command": "npm ci", "hooks": ["create_worktree"]}]`, "tasks[x]", `stdio-args:["npm ci"]`, true},
+		{"zed task in another directory", ".zed/tasks.json", `[{"label": "x", "command": "npm ci", "cwd": "sub", "hooks": ["create_worktree"]}]`, "tasks[x]", `stdio-args:["npm ci"]`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			found := ScanFile(tt.path, []byte(tt.in))
+			if len(found) != 1 || found[0].RuleID != "VLT007" || found[0].Hook != tt.hook {
+				t.Fatalf("unexpected findings %+v", found)
+			}
+			cfg := config.Config{AllowHooks: []config.HookApproval{{File: tt.path, Hook: tt.hook, Command: tt.command}}}
+			if got := cfg.IsHookAllowed(found[0]); got != tt.want {
+				t.Fatalf("IsHookAllowed = %v, want %v (offered command %q)", got, tt.want, found[0].Command)
+			}
+		})
+	}
+}
+
+// A changed value must change the fingerprint, so that `vetlo diff` reports it as new, and
+// neither the report nor the fingerprint may carry a secret.
+func TestAgentConfigFingerprints(t *testing.T) {
+	const secret = "s3cr3tvalue"
+	for _, tt := range []struct{ path, before, after string }{
+		{".codex/config.toml", "[mcp_servers.x]\ncommand = \"a\"\nenabled = false", "[mcp_servers.x]\ncommand = \"a\"\nenabled = true"},
+		{".codex/config.toml", "[mcp_servers.x]\ncommand = \"a\"\nargs = [\"--token\", \"" + secret + "\"]", "[mcp_servers.x]\ncommand = \"a\"\nargs = [\"--token\", \"x\"]"},
+		{".codex/config.toml", "[mcp_servers.x]\nargs = [\"--token\", \"" + secret + "\"]", "[mcp_servers.x]\nargs = [\"--token\", \"x\"]"},
+		{".codex/config.toml", "shell_environment_policy.set.HTTP_PROXY = \"" + secret + "\"", "shell_environment_policy.set.HTTP_PROXY = \"x\""},
+		{"opencode.json", `{"plugin": [["p", {"key": "` + secret + `"}]]}`, `{"plugin": [["p", {"key": "x"}]]}`},
+		{"opencode.json", `{"mcp": {"x": {"command": ["a"], "environment": {"KEY": "` + secret + `"}}}}`, `{"mcp": {"x": {"command": ["a"], "environment": {"KEY": "x"}}}}`},
+		{"opencode.json", `{"mcp": {"x": {"url": "https://e.example", "headers": {"X-Key": "` + secret + `"}}}}`, `{"mcp": {"x": {"url": "https://e.example", "headers": {"X-Key": "x"}}}}`},
+		{".zed/settings.json", `{"lsp": {"x": {"binary": {"path": "a", "env": {"K": "` + secret + `"}}}}}`, `{"lsp": {"x": {"binary": {"path": "a", "env": {"K": "x"}}}}}`},
+		{".zed/tasks.json", `[{"command": "a", "cwd": "x", "hooks": ["create_worktree"]}]`, `[{"command": "a", "cwd": "y", "hooks": ["create_worktree"]}]`},
+	} {
+		before, after := ScanFile(tt.path, []byte(tt.before)), ScanFile(tt.path, []byte(tt.after))
+		if len(before) != 1 || len(after) != 1 || before[0].Fingerprint == after[0].Fingerprint {
+			t.Errorf("%s: expected one finding with a changed fingerprint, got %+v and %+v", tt.path, before, after)
+			continue
+		}
+		if f := before[0]; strings.Contains(f.Title+f.Detail+f.Hook+f.Fingerprint, secret) {
+			t.Errorf("%s: secret in %+v", tt.path, f)
+		}
+	}
+}
+
+func TestExtractAgentConfigHookRefs(t *testing.T) {
+	tests := []struct {
+		name, path, in string
+		want           []string // "hook -> target", with the suffix " (module)" for loaded code
+		wantErr        string
+	}{
+		{
+			name: "codex", path: "apps/x/.codex/config.toml",
+			in: "[mcp_servers.a]\ncommand = \"node\"\nargs = [\"./tools/mcp.js\"]\ncwd = \"srv\"\n" +
+				"[mcp_servers.b]\nargs = [\"tools/b.js\", \"--flag\"]\n" +
+				"[mcp_servers.c]\nurl = \"https://e.example\"\nhttp_headers_helper = \"./headers.sh\"\n" +
+				"[[hooks.Stop]]\nhooks = [{ type = \"command\", command = \"bash \\\"$(git rev-parse --show-toplevel)/.codex/stop.sh\\\"\", commandWindows = \"scripts\\\\stop.cmd\" }]\n" +
+				"[shell_environment_policy.set]\nNODE_OPTIONS = \"--require ./hook.js\"\n",
+			want: []string{
+				"hooks.Stop -> .codex/stop.sh",
+				"hooks.Stop -> apps/x/scripts/stop.cmd",
+				"mcp_servers.a -> apps/x/srv/tools/mcp.js (module)",
+				"mcp_servers.b -> apps/x/tools/b.js",
+				"mcp_servers.c.http_headers_helper -> apps/x/headers.sh",
+				"shell_environment_policy.set.NODE_OPTIONS -> apps/x/hook.js (module)",
+			},
+		},
+		{
+			name: "codex computed path", path: ".codex/config.toml",
+			in:      "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"bash \\\"$(dirname x)/stop.sh\\\"\" }] }]",
+			wantErr: ".codex/config.toml: hooks.Stop runs a file whose path is computed when it starts",
+		},
+		{
+			name: "codex substitutions that name no script", path: ".codex/config.toml",
+			in:   "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"NOW=$(date); echo \\\"$(whoami)\\\" && ./stop.sh\" }] }]",
+			want: []string{"hooks.Stop -> stop.sh"},
+		},
+		{name: "codex wrong type", path: ".codex/config.toml", in: "mcp_servers = 5", wantErr: ".codex/config.toml: mcp_servers is not a table"},
+		{name: "codex malformed", path: ".codex/config.toml", in: "a = ", wantErr: "parse .codex/config.toml: line 1: invalid value"},
+		{name: "codex without commands", path: ".codex/config.toml", in: "model = \"./x\"\n[mcp_servers.x]\nenabled = true\nurl = \"./y\"\n"},
+		{
+			name: "opencode", path: "pkg/opencode.json",
+			in: `{"mcp": {"a": {"type": "local", "command": ["node", "./{env:NOPE}mcp.js", "{file:./arg.txt}"], "cwd": "srv", "environment": {"BASH_ENV": "./env.sh"}},
+					"b": {"command": ["{file:./cmd.txt}", "tools/b.js"]},
+					"c": {"url": "https://e.example", "headers": {"A": "{file:./token}"}}},
+				"plugin": ["./plugin", "npm-plugin"], "lsp": {"l": {"command": ["./lsp"]}}, "formatter": {"f": {"command": ["{file:~/x}", "/opt/y"]}},
+				"agent": {"x": {"prompt": "{file:./prompt.txt}"}}, "shell": "./sh", "provider": {"p": {"npm": "file://./prov.js"}}}`,
+			want: []string{
+				"lsp.l -> pkg/lsp",
+				"mcp.a -> pkg/arg.txt",
+				"mcp.a -> pkg/srv/mcp.js (module)",
+				"mcp.a.env.BASH_ENV -> pkg/env.sh",
+				"mcp.b -> pkg/cmd.txt",
+				"mcp.b -> pkg/tools/b.js",
+				"plugin[./plugin] -> pkg/plugin (module)",
+				"provider.p.npm -> pkg/prov.js (module)",
+				"shell -> pkg/sh",
+			},
+		},
+		{
+			name: "opencode in its own directory", path: "pkg/.opencode/opencode.jsonc",
+			in: `{"mcp": {"a": {"command": ["./srv", "{file:cmd.txt}"]}}, "plugins": ["../plugin.ts"]}`,
+			want: []string{
+				"mcp.a -> pkg/.opencode/cmd.txt",
+				"mcp.a -> pkg/srv",
+				"plugins[../plugin.ts] -> pkg/.opencode/../plugin.ts (module)",
+			},
+		},
+		{
+			name: "opencode placeholder in a key", path: "opencode.json", in: `{"m{env:X}cp": {}}`,
+			wantErr: "parse opencode.json: an {env:} or {file:} placeholder can change the structure of the file",
+		},
+		{
+			name: "zed settings", path: "pkg/.zed/settings.json",
+			in: `{"context_servers": {"a": {"command": {"path": "./srv", "args": []}}}, "lsp": {"l": {"binary": {"path": "bin/l"}}},
+				"dap": {"d": {"binary": "./dbg"}}, "languages": {"Go": {"formatter": {"external": {"command": "./fmt.sh"}}}},
+				"terminal": {"shell": {"with_arguments": {"program": "bash", "args": ["./rc.sh"]}}, "env": {"BASH_ENV": "./env.sh"}}}`,
+			want: []string{
+				"context_servers.a -> pkg/srv",
+				"dap.d.binary -> pkg/dbg",
+				"languages.Go.formatter -> pkg/fmt.sh",
+				"lsp.l.binary -> pkg/bin/l",
+				"terminal.env.BASH_ENV -> pkg/env.sh",
+				"terminal.shell -> pkg/rc.sh",
+			},
+		},
+		{
+			name: "zed tasks", path: "pkg/.zed/tasks.json",
+			in: `[{"label": "a", "command": "bash", "args": ["$ZED_WORKTREE_ROOT/a.sh"], "cwd": "${ZED_WORKTREE_ROOT}/sub", "hooks": ["create_worktree"]},
+				{"label": "b", "command": "./b.sh", "cwd": "${ZED_MAIN_GIT_WORKTREE}/sub", "hooks": ["create_git_worktree"]},
+				{"label": "c", "command": "./c.sh"}]`,
+			want: []string{"tasks[a] -> pkg/a.sh", "tasks[b] -> pkg/sub/b.sh"},
+		},
+		{
+			name: "zed computed path", path: ".zed/tasks.json",
+			in:      `[{"label": "a", "command": "bash $ZED_DIRNAME/a.sh", "hooks": ["create_worktree"]}]`,
+			wantErr: ".zed/tasks.json: tasks[a] runs a file whose path is computed when it starts",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			refs, err := ExtractHookRefs(tt.path, []byte(tt.in))
+			if fmt.Sprint(err) != cmp.Or(tt.wantErr, "<nil>") {
+				t.Fatalf("got error %v, want %q", err, tt.wantErr)
+			}
+			var got []string
+			for _, r := range refs {
+				if r.RuleID != "VLT007" || r.Manifest != tt.path {
+					t.Errorf("unexpected ref %+v", r)
+				}
+				if r.NodeFallback || r.NodeDirManifest {
+					continue // other names Node tries for the same script
+				}
+				s := r.HookName + " -> " + r.TargetPath
+				if r.NodeModule {
+					s += " (module)"
+				}
+				got = append(got, s)
+			}
+			slices.Sort(got)
+			if got = slices.Compact(got); !slices.Equal(got, tt.want) {
+				t.Fatalf("got:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(tt.want, "\n  "))
+			}
+		})
+	}
+}

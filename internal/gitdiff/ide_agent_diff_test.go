@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2642,5 +2643,99 @@ func TestAnalyzePythonOpusAuditHardeningDiff(t *testing.T) {
 	}
 	if !sawZipPYW || !sawPkgPyw || !sawFixPywVLT014 {
 		t.Fatalf("expected HIGH findings for _build/zipfile.PYW, mybackend/util/__init__.pyw, and unparseable fixture .pyw, got %+v", resPyw.NewFindings)
+	}
+}
+
+func TestAnalyzeAgentConfigScriptTracking(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+	writeFile("opencode.json", `{
+		"mcp": {"a": {"type": "local", "command": ["node", "tools/oc-mcp.js"]},
+			"b": {"type": "local", "command": ["{file:./tools/oc-cmd.txt}"]}},
+		"plugin": ["./tools/oc-plugin"],
+		"agent": {"x": {"prompt": "{file:./prompts/x.txt}"}}
+	}`)
+	writeFile(".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"tools/cx-mcp.js\"]\nenabled = false\n"+
+		"[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = 'python3 \"$(git rev-parse --show-toplevel)/tools/cx-hook.py\"'\n")
+	writeFile(".zed/settings.json", `{"formatter": {"external": {"command": "./tools/zed-fmt.sh"}}}`)
+	writeFile(".zed/tasks.json", `[{"label": "setup", "command": "$ZED_WORKTREE_ROOT/tools/zed-setup.sh", "hooks": ["create_worktree"]},
+		{"label": "manual", "command": "./tools/zed-manual.sh"}]`)
+	scripts := []string{
+		"tools/oc-mcp.js", "tools/oc-cmd.txt", "tools/oc-plugin/index.ts",
+		"tools/cx-mcp.js", "tools/cx-hook.py", "tools/zed-fmt.sh", "tools/zed-setup.sh",
+	}
+	unrelated := []string{"README.md", "prompts/x.txt", "tools/zed-manual.sh", "tools/other.js"}
+	for _, p := range append(unrelated, scripts...) {
+		writeFile(p, "base\n")
+	}
+	mustGit("add", "-A")
+	mustGit("commit", "-m", "base")
+
+	analyze := func(change string) []finding.Finding {
+		t.Helper()
+		mustGit("add", "-A")
+		mustGit("commit", "-m", change)
+		res, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+		if err != nil {
+			t.Fatalf("Analyze %s: %v", change, err)
+		}
+		defer res.Close()
+		return res.NewFindings
+	}
+
+	for _, p := range unrelated {
+		writeFile(p, "changed\n")
+	}
+	if got := analyze("unrelated files"); len(got) != 0 {
+		t.Fatalf("unrelated edits must not be flagged: %+v", got)
+	}
+
+	for _, p := range scripts {
+		writeFile(p, "changed\n")
+	}
+	flagged := map[string]bool{}
+	for _, f := range analyze("scripts") {
+		if f.RuleID != "VLT007" || f.Severity != finding.SeverityHigh || flagged[f.File] {
+			t.Errorf("unexpected finding %+v", f)
+		}
+		flagged[f.File] = true
+	}
+	for _, p := range scripts {
+		if !flagged[p] {
+			t.Errorf("edit to %s was not flagged", p)
+		}
+	}
+
+	writeFile(".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"tools/cx-mcp.js\"]\nenabled = true\n")
+	if got := analyze("enable server"); len(got) != 1 || got[0].RuleID != "VLT007" || got[0].File != ".codex/config.toml" {
+		t.Fatalf("enabling a server must give one new finding, got %+v", got)
+	}
+
+	writeFile(".codex/config.toml", "[mcp_servers.x\n")
+	if got := analyze("malformed config"); len(got) != 1 || got[0].RuleID != "VLT014" || got[0].File != ".codex/config.toml" {
+		t.Fatalf("a malformed config must give one VLT014, got %+v", got)
+	}
+}
+
+func TestAnalyzeAgentConfigSymlinkedDirs(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+	writeFile("README.md", "base\n")
+	mustGit("add", "-A")
+	mustGit("commit", "-m", "base")
+	dirs := []string{".codex", ".opencode", ".zed"}
+	for _, d := range dirs {
+		if err := os.Symlink(t.TempDir(), filepath.Join(dir, d)); err != nil {
+			t.Skipf("symlink creation not permitted in this environment: %v", err)
+		}
+	}
+	writeFile("README.md", "changed\n")
+	res, err := Analyze(dir, ParsedRange{Base: "HEAD", Head: ""})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	defer res.Close()
+	for _, d := range dirs {
+		if !slices.ContainsFunc(res.NewFindings, func(f finding.Finding) bool { return f.RuleID == "VLT014" && f.File == d }) {
+			t.Errorf("symlinked %s gave no VLT014: %+v", d, res.NewFindings)
+		}
 	}
 }

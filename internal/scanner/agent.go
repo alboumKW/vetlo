@@ -137,54 +137,56 @@ func scanMCPConfigMap(relPath string, root map[string]any) []finding.Finding {
 	var out []finding.Finding
 	for _, e := range entries {
 		section, name, srv := e.section, e.name, e.srv
-		srvJSON, _ := json.Marshal(srv)
-		cmd := formatAnyCommand(srv["command"])
-		argsStr := formatAnyCommand(srv["args"])
-		urlStr, _ := srv["url"].(string)
-		urlStr = strings.TrimSpace(urlStr)
-
-		if cmd != "" {
-			fullCmd := strings.TrimSpace(cmd + " " + argsStr)
-			var safeDisplay string
-			if argv, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
-				safeDisplay = redactArgvForDisplay(argv)
-			} else {
-				safeDisplay = redactCommandSecrets(fullCmd)
-			}
-			firstToken := strings.ToLower(strings.Fields(cmd)[0])
-			// Local MCP server commands execute repository-chosen binaries automatically in
-			// coding agents (e.g. Claude Code / Cursor / VS Code), so rate them HIGH.
-			sev := finding.SeverityHigh
-			title := fmt.Sprintf("Repository MCP server %q runs local command", name)
-			if shellCommands[firstToken] || isSuspiciousCommand(fullCmd) {
-				title = fmt.Sprintf("Repository MCP server %q runs shell/suspicious command", name)
-			}
-			approvalCmd := buildMCPApprovalCommand(srv)
-			out = append(out, finding.Finding{
-				RuleID:      "VLT007",
-				Severity:    sev,
-				Title:       title,
-				Detail:      fmt.Sprintf("command: %q", truncateText(safeDisplay, 140)),
-				File:        relPath,
-				Hook:        section + "." + name,
-				Command:     approvalCmd,
-				Fingerprint: section + "." + name + "=" + sha256Hex(string(srvJSON)),
-			})
+		sev, title, detail := describeMCPServer(name, srv)
+		if title == "" {
 			continue
 		}
-		if urlStr != "" {
-			safeURL := redactCommandSecrets(urlStr)
-			out = append(out, finding.Finding{
-				RuleID:      "VLT007",
-				Severity:    finding.SeverityMedium,
-				Title:       fmt.Sprintf("Repository MCP server %q connects to remote URL", name),
-				Detail:      fmt.Sprintf("url: %q", truncateText(safeURL, 140)),
-				File:        relPath,
-				Fingerprint: section + "." + name + "=" + sha256Hex(string(srvJSON)),
-			})
+		srvJSON, _ := json.Marshal(srv)
+		f := finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    sev,
+			Title:       title,
+			Detail:      detail,
+			File:        relPath,
+			Fingerprint: section + "." + name + "=" + sha256Hex(string(srvJSON)),
 		}
+		if sev == finding.SeverityHigh {
+			f.Hook = section + "." + name
+			f.Command = buildMCPApprovalCommand(srv)
+		}
+		out = append(out, f)
 	}
 	return out
+}
+
+// describeMCPServer rates one MCP server entry. title is empty when the entry neither runs a
+// command nor names a URL. label is the server name as it should be displayed.
+func describeMCPServer(label string, srv map[string]any) (sev finding.Severity, title, detail string) {
+	cmd := formatAnyCommand(srv["command"])
+	if cmd == "" {
+		urlStr, _ := srv["url"].(string)
+		urlStr = strings.TrimSpace(urlStr)
+		if urlStr == "" {
+			return "", "", ""
+		}
+		return finding.SeverityMedium,
+			fmt.Sprintf("Repository MCP server %q connects to remote URL", label),
+			fmt.Sprintf("url: %q", truncateText(redactCommandSecrets(urlStr), 140))
+	}
+	fullCmd := strings.TrimSpace(cmd + " " + formatAnyCommand(srv["args"]))
+	var safeDisplay string
+	if argv, ok := structuredCommandAndArgs(srv["command"], srv["args"], true); ok {
+		safeDisplay = redactArgvForDisplay(argv)
+	} else {
+		safeDisplay = redactCommandSecrets(fullCmd)
+	}
+	title = fmt.Sprintf("Repository MCP server %q runs local command", label)
+	if shellCommands[strings.ToLower(strings.Fields(cmd)[0])] || isSuspiciousCommand(fullCmd) {
+		title = fmt.Sprintf("Repository MCP server %q runs shell/suspicious command", label)
+	}
+	// Local MCP server commands execute repository-chosen binaries automatically in
+	// coding agents (e.g. Claude Code / Cursor / VS Code), so rate them HIGH.
+	return finding.SeverityHigh, title, fmt.Sprintf("command: %q", truncateText(safeDisplay, 140))
 }
 
 // scanClaudeSettings checks repo-committed .claude/settings.json and

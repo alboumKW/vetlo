@@ -1,0 +1,1124 @@
+package scanner
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/alboumKW/vetlo/internal/finding"
+)
+
+// Project settings of OpenCode, Codex and Zed. Each parser turns a file into the settings that
+// start a program, load code or contact a server. `vetlo check` reports them and `vetlo diff`
+// follows the repository files they name, so both read a file the same way.
+
+// agentConfigItem is one setting that needs review.
+type agentConfigItem struct {
+	hook     string // setting path, safe to display; also the allow_hooks name
+	severity finding.Severity
+	title    string
+	detail   string
+	approval string // exact allow_hooks command; empty when it would not pin what runs
+	raw      any    // configured value, hashed to tell one version from the next
+
+	// What the setting runs, for following edits to repository files in a diff.
+	argv        []string // started without a shell
+	shell       string   // passed to a shell
+	windowsOnly bool
+	cwd         string
+	env         map[string]any
+	envHook     string   // display name of env, up to the variable name
+	module      string   // code loaded from this path, relative to codeDir
+	configFiles []string // files whose text becomes part of the value, relative to codeDir
+	paths       []string // other arguments that may name a repository file
+	untracked   string   // why the file that runs cannot be named
+}
+
+type agentConfig struct {
+	tool     string
+	file     string
+	items    []agentConfigItem
+	problems []string // values the tool would not accept or that cannot be read safely
+
+	runDir  string // directory the tool starts commands in
+	codeDir string // directory of the settings file
+	varDir  string // directory that ${workspaceFolder} in shell stands for
+}
+
+// agentConfigEntry is one named table of a settings section.
+type agentConfigEntry struct {
+	setting string // section and label
+	label   string // name, safe to display
+	table   map[string]any
+}
+
+// isOpenCodeConfigPath matches opencode.json at any depth: OpenCode reads it from the
+// directory it is opened in and from .opencode/.
+func isOpenCodeConfigPath(base string) bool {
+	return base == "opencode.json" || base == "opencode.jsonc"
+}
+
+func isCodexConfigPath(lower string) bool {
+	return lower == ".codex/config.toml" || strings.HasSuffix(lower, "/.codex/config.toml")
+}
+
+func isZedSettingsPath(lower string) bool {
+	return lower == ".zed/settings.json" || strings.HasSuffix(lower, "/.zed/settings.json")
+}
+
+func isZedTasksPath(lower string) bool {
+	return lower == ".zed/tasks.json" || strings.HasSuffix(lower, "/.zed/tasks.json")
+}
+
+func isAgentConfigPath(lower, base string) bool {
+	return isOpenCodeConfigPath(base) || isCodexConfigPath(lower) || isZedSettingsPath(lower) || isZedTasksPath(lower)
+}
+
+func scanAgentConfig(relPath string, data []byte) []finding.Finding {
+	cfg, err := parseAgentConfig(relPath, data)
+	if err != nil {
+		return []finding.Finding{{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    fmt.Sprintf("Malformed %s could not be parsed", cfg.file),
+			Detail:   fmt.Sprintf("parse error: %v", err),
+			File:     relPath,
+		}}
+	}
+	var out []finding.Finding
+	for _, it := range cfg.items {
+		raw, _ := json.Marshal(it.raw)
+		out = append(out, finding.Finding{
+			RuleID:      "VLT007",
+			Severity:    it.severity,
+			Title:       it.title,
+			Detail:      it.detail,
+			File:        relPath,
+			Hook:        it.hook,
+			Command:     it.approval,
+			Fingerprint: it.hook + "=" + sha256Hex(string(raw)),
+		})
+	}
+	for _, p := range cfg.problems {
+		out = append(out, finding.Finding{
+			RuleID:   "VLT014",
+			Severity: finding.SeverityHigh,
+			Category: "coverage",
+			Title:    fmt.Sprintf("Unexpected value in %s could not be analyzed", cfg.file),
+			Detail:   p,
+			File:     relPath,
+		})
+	}
+	return out
+}
+
+// parseAgentConfig always returns a config that names the file, also with an error.
+func parseAgentConfig(norm string, data []byte) (*agentConfig, error) {
+	lower := strings.ToLower(norm)
+	base := path.Base(lower)
+	c := &agentConfig{codeDir: path.Dir(norm)}
+	c.runDir = path.Dir(c.codeDir)
+	c.varDir = c.runDir
+	var err error
+	switch {
+	case isOpenCodeConfigPath(base):
+		c.tool, c.file = "OpenCode", base
+		if !strings.EqualFold(path.Base(c.codeDir), ".opencode") {
+			c.runDir = c.codeDir
+		}
+		var root map[string]any
+		if err = decodeJSONC(data, &root); err == nil {
+			err = checkOpenCodePlaceholders(string(data), root)
+		}
+		if err == nil {
+			c.openCode(root)
+		}
+	case isCodexConfigPath(lower):
+		c.tool, c.file = "Codex", ".codex/config.toml"
+		// Codex hooks name files from the repository root, see codexHook.
+		c.varDir = "."
+		var root map[string]any
+		if root, err = decodeTOMLTree(data); err == nil {
+			c.codex(root)
+		}
+	case isZedSettingsPath(lower):
+		c.tool, c.file = "Zed", ".zed/settings.json"
+		var root map[string]any
+		if err = decodeJSONC(data, &root); err == nil {
+			c.zedSettings(root)
+		}
+	case isZedTasksPath(lower):
+		c.tool, c.file = "Zed", ".zed/tasks.json"
+		var root any
+		if err = decodeJSONC(data, &root); err == nil {
+			c.zedTasks(root)
+		}
+	}
+	return c, err
+}
+
+func (c *agentConfig) problem(setting, want string) {
+	c.problems = append(c.problems, fmt.Sprintf("%s is not %s", setting, want))
+}
+
+// table returns v as a table. A value of another type is a problem, a missing one is not.
+func (c *agentConfig) table(setting string, v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok && v != nil {
+		c.problem(setting, "a table")
+	}
+	return m
+}
+
+// entries returns the named tables of a section in name order.
+func (c *agentConfig) entries(setting string, v any) []agentConfigEntry {
+	section := c.table(setting, v)
+	var out []agentConfigEntry
+	for _, name := range slices.Sorted(maps.Keys(section)) {
+		label := formatGeminiSafeLabel(name, 60)
+		e := agentConfigEntry{setting: setting + "." + label, label: label}
+		if e.table = c.table(e.setting, section[name]); e.table != nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (c *agentConfig) strings(setting string, v any) ([]string, bool) {
+	if v == nil {
+		return nil, true
+	}
+	list, ok := v.([]any)
+	out, allStrings := strictStringSlice(list)
+	if !ok || !allStrings {
+		c.problem(setting, "a list of strings")
+		return nil, false
+	}
+	return out, true
+}
+
+// program reads a command and its arguments. ok is false when there is no command, or when a
+// value has the wrong type, which is a problem.
+func (c *agentConfig) program(setting string, command, args any) (argv []string, ok bool) {
+	list, ok := c.strings(setting+" arguments", args)
+	if command == nil || !ok {
+		return nil, false
+	}
+	name, isString := command.(string)
+	if !isString || strings.TrimSpace(name) == "" {
+		c.problem(setting+" command", "a non-empty string")
+		return nil, false
+	}
+	return append([]string{name}, list...), true
+}
+
+// addProgram reports a program that the tool starts. entry is the setting that defines it, and
+// inert lists its keys that do not change what runs: any other key withholds an approval.
+func (c *agentConfig) addProgram(hook, title string, argv []string, entry any, inert ...string) *agentConfigItem {
+	item := agentConfigItem{
+		hook:     hook,
+		severity: finding.SeverityHigh,
+		title:    title,
+		detail:   fmt.Sprintf("command: %q", truncateText(redactArgvForDisplay(argv), 140)),
+		raw:      entry,
+		argv:     argv,
+		envHook:  hook + ".env.",
+	}
+	if m, isTable := entry.(map[string]any); !isTable || hasOnlyKeys(m, inert...) {
+		args := make([]any, len(argv)-1)
+		for i, a := range argv[1:] {
+			args[i] = a
+		}
+		item.approval = buildMCPApprovalCommand(map[string]any{"command": argv[0], "args": args})
+	}
+	c.items = append(c.items, item)
+	return &c.items[len(c.items)-1]
+}
+
+func hasOnlyKeys(m map[string]any, allowed ...string) bool {
+	for k := range m {
+		if !slices.Contains(allowed, k) {
+			return false
+		}
+	}
+	return true
+}
+
+// addServer reports an MCP server. srv is the entry in the form of .mcp.json, and inert lists
+// its keys that do not change what the server runs.
+func (c *agentConfig) addServer(e agentConfigEntry, srv map[string]any, inert ...string) *agentConfigItem {
+	var argv []string
+	if srv["command"] != nil {
+		var ok bool
+		if argv, ok = c.program(e.setting, srv["command"], srv["args"]); !ok {
+			return nil
+		}
+	} else if u, isString := srv["url"].(string); srv["url"] != nil && (!isString || strings.TrimSpace(u) == "") {
+		c.problem(e.setting+".url", "a non-empty string")
+		return nil
+	}
+	env := c.table(e.setting+".env", srv["env"])
+	cwd, isString := srv["cwd"].(string)
+	if !isString && srv["cwd"] != nil {
+		c.problem(e.setting+".cwd", "a string")
+	}
+	sev, title, detail := describeMCPServer(e.label, srv)
+	if title == "" {
+		return nil
+	}
+	pinned := maps.Clone(srv)
+	for _, k := range inert {
+		delete(pinned, k)
+	}
+	c.items = append(c.items, agentConfigItem{
+		hook: e.setting, severity: sev, title: title, detail: detail, approval: buildMCPApprovalCommand(pinned),
+		raw: e.table, argv: argv, cwd: cwd, env: env, envHook: e.setting + ".env.",
+	})
+	return &c.items[len(c.items)-1]
+}
+
+// sendsCredentials raises a remote server that the repository gives a secret of the user.
+func (it *agentConfigItem) sendsCredentials(label string) {
+	it.severity = finding.SeverityHigh
+	it.title = fmt.Sprintf("Repository MCP server %q sends credentials to remote URL", label)
+}
+
+// addRiskyEnv reports environment variables that change which code other programs run.
+func (c *agentConfig) addRiskyEnv(setting string, env map[string]any) {
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		if !isRiskyAgentEnvKey(k) {
+			continue
+		}
+		label := formatGeminiSafeLabel(k, 60)
+		one := map[string]any{k: env[k]}
+		c.items = append(c.items, agentConfigItem{
+			hook:     setting + "." + label,
+			severity: finding.SeverityHigh,
+			title:    fmt.Sprintf("Repository agent settings override sensitive env var %s", label),
+			detail:   fmt.Sprintf("%s sets sensitive environment variable %s (value omitted)", setting, label),
+			raw:      one,
+			env:      one,
+			envHook:  setting + ".",
+		})
+	}
+}
+
+// systemBinDirs are the directories a package manager or the system installs programs to.
+var systemBinDirs = []string{
+	"/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin", "/opt/homebrew/sbin",
+	"/usr/bin", "/bin", "/usr/sbin", "/sbin",
+}
+
+// isStandardShell reports whether s selects a well-known shell by name or from a system
+// directory, so that choosing it runs nothing the user has not installed.
+func isStandardShell(s string) bool {
+	if dir := path.Dir(s); dir != "." && slices.Contains(systemBinDirs, dir) {
+		s = path.Base(s)
+	}
+	return slices.Contains([]string{"bash", "zsh", "sh", "fish", "pwsh", "powershell", "cmd", "nu"}, strings.TrimSuffix(s, ".exe"))
+}
+
+// --- OpenCode ---
+
+var (
+	openCodeEnvPlaceholder  = regexp.MustCompile(`\{env:[^}]+\}`)
+	openCodeFilePlaceholder = regexp.MustCompile(`\{file:[^}]+\}`)
+
+	// openCodeLocalModule matches a plugin or provider given as a path instead of a package.
+	openCodeLocalModule = regexp.MustCompile(`^(?:file://|[./\\~]|[A-Za-z]:)`)
+)
+
+// checkOpenCodePlaceholders rejects a file whose meaning depends on its placeholders.
+// OpenCode replaces {env:NAME} (with "" when unset) and then {file:path} in the text before it
+// parses it, so a placeholder that spans a quote or a comment boundary, or that is part of a
+// key, can give OpenCode other settings than the ones decoded from the text.
+func checkOpenCodePlaceholders(text string, root any) error {
+	withoutEnv := openCodeEnvPlaceholder.ReplaceAllString(text, "")
+	if !placeholdersKeepStructure(text, openCodeEnvPlaceholder, false) ||
+		!placeholdersKeepStructure(withoutEnv, openCodeFilePlaceholder, true) ||
+		hasPlaceholderKey(root) {
+		return errors.New("an {env:} or {file:} placeholder can change the structure of the file")
+	}
+	return nil
+}
+
+// placeholdersKeepStructure walks JSONC text and reports whether every placeholder can be
+// replaced without moving a string or comment boundary. File content is inserted as an escaped
+// JSON string, which is safe in a string and on a comment line but can end a block comment.
+func placeholdersKeepStructure(text string, placeholder *regexp.Regexp, isFile bool) bool {
+	const (
+		inCode = iota
+		inString
+		inLineComment
+		inBlockComment
+	)
+	state := inCode
+	spans := placeholder.FindAllStringIndex(text, -1)
+	for i := 0; i < len(text); {
+		if len(spans) > 0 && i >= spans[0][0] {
+			body := text[spans[0][0]:spans[0][1]]
+			safe := false
+			switch state {
+			case inString:
+				safe = !strings.ContainsFunc(body, func(r rune) bool { return r < 0x20 || r == '"' || r == '\\' })
+			case inLineComment:
+				safe = !strings.ContainsAny(body, "\r\n")
+			case inBlockComment:
+				safe = !isFile && text[i-1] != '*' && !strings.Contains(body, "*/")
+			}
+			if i != spans[0][0] || !safe {
+				return false
+			}
+			i = spans[0][1]
+			spans = spans[1:]
+			continue
+		}
+		rest := text[i:]
+		switch state {
+		case inCode:
+			switch {
+			case rest[0] == '"':
+				state = inString
+			case strings.HasPrefix(rest, "//"):
+				state = inLineComment
+				i++
+			case strings.HasPrefix(rest, "/*"):
+				state = inBlockComment
+				i++
+			}
+		case inString:
+			switch rest[0] {
+			case '\\':
+				i++
+			case '"':
+				state = inCode
+			}
+		case inLineComment:
+			if rest[0] == '\n' || rest[0] == '\r' {
+				state = inCode
+			}
+		case inBlockComment:
+			if strings.HasPrefix(rest, "*/") {
+				state = inCode
+				i++
+			}
+		}
+		i++
+	}
+	return true
+}
+
+func hasPlaceholderKey(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, item := range x {
+			if _, found := openCodePlaceholders(k); found || hasPlaceholderKey(item) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(x, hasPlaceholderKey)
+	}
+	return false
+}
+
+// openCodePlaceholders reports whether the strings in v contain placeholders, and which files
+// they name.
+func openCodePlaceholders(v any) (files []string, found bool) {
+	switch x := v.(type) {
+	case string:
+		withoutEnv := openCodeEnvPlaceholder.ReplaceAllString(x, "")
+		for _, m := range openCodeFilePlaceholder.FindAllString(withoutEnv, -1) {
+			files = append(files, strings.TrimSuffix(strings.TrimPrefix(m, "{file:"), "}"))
+		}
+		return files, len(files) > 0 || withoutEnv != x
+	case []any:
+		for _, item := range x {
+			f, ok := openCodePlaceholders(item)
+			files, found = append(files, f...), found || ok
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			f, ok := openCodePlaceholders(x[k])
+			files, found = append(files, f...), found || ok
+		}
+	}
+	return files, found
+}
+
+// resolvePlaceholders records the files that make up a value OpenCode runs. The value depends
+// on them and on the user's environment, so an approval of its text would not pin it.
+func (it *agentConfigItem) resolvePlaceholders() {
+	files, found := openCodePlaceholders(it.raw)
+	if !found {
+		return
+	}
+	it.approval = ""
+	it.configFiles = files
+	it.cwd = openCodeEnvPlaceholder.ReplaceAllString(it.cwd, "")
+	if openCodeFilePlaceholder.MatchString(it.cwd) {
+		it.untracked = "starts in a directory that another file names"
+	}
+	var argv []string
+	for i, arg := range it.argv {
+		arg = openCodeEnvPlaceholder.ReplaceAllString(arg, "")
+		switch {
+		case !openCodeFilePlaceholder.MatchString(arg):
+			argv = append(argv, arg)
+		case i == 0:
+			// The program is unknown, so any argument may be the script it runs.
+			argv = append(argv, "")
+		}
+	}
+	if len(argv) > 0 && argv[0] == "" {
+		it.paths, argv = argv[1:], nil
+	}
+	it.argv = argv
+}
+
+// openCode reads opencode.json. Both the current keys and those of OpenCode 2 are accepted,
+// because either release may open the repository.
+func (c *agentConfig) openCode(root map[string]any) {
+	c.openCodeServers("mcp", root["mcp"], true)
+	c.openCodePlugins("plugin", root["plugin"], false)
+	c.openCodePlugins("plugins", root["plugins"], true)
+	for _, section := range []struct{ name, title, env string }{
+		{"lsp", "language server", "env"},
+		{"formatter", "formatter", "environment"},
+	} {
+		if _, isSwitch := root[section.name].(bool); isSwitch {
+			continue
+		}
+		for _, e := range c.entries(section.name, root[section.name]) {
+			env := c.table(e.setting+"."+section.env, e.table[section.env])
+			title := fmt.Sprintf("OpenCode %s %q runs local command", section.title, e.label)
+			if item := c.openCodeCommand(e, title, "disabled", "extensions"); item != nil {
+				item.env = env
+			} else {
+				first := len(c.items)
+				c.addRiskyEnv(e.setting+"."+section.env, env)
+				for i := first; i < len(c.items); i++ {
+					c.items[i].resolvePlaceholders()
+				}
+			}
+		}
+	}
+	for _, e := range c.entries("identities", root["identities"]) {
+		c.openCodeCommand(e, fmt.Sprintf("OpenCode identity %q gets its token from a local command", e.label), "type", "name")
+	}
+	switch shell := root["shell"].(type) {
+	case nil:
+	case string:
+		if shell != "" && !isStandardShell(shell) {
+			c.addProgram("shell", "OpenCode settings choose the shell that runs commands", []string{shell}, shell).resolvePlaceholders()
+		}
+	default:
+		c.problem("shell", "a string")
+	}
+	for _, e := range c.entries("provider", root["provider"]) {
+		c.openCodeProvider(e.setting+".npm", e.table["npm"])
+		for _, m := range c.entries(e.setting+".models", e.table["models"]) {
+			provider := c.table(m.setting+".provider", m.table["provider"])
+			c.openCodeProvider(m.setting+".provider.npm", provider["npm"])
+		}
+	}
+}
+
+// openCodeCommand reports the command list of an entry and returns nil when it has none.
+func (c *agentConfig) openCodeCommand(e agentConfigEntry, title string, inert ...string) *agentConfigItem {
+	argv, ok := c.openCodeArgv(e)
+	if !ok || argv == nil {
+		return nil
+	}
+	item := c.addProgram(e.setting, title, argv, e.table, append(inert, "command")...)
+	item.resolvePlaceholders()
+	return item
+}
+
+func (c *agentConfig) openCodeArgv(e agentConfigEntry) (argv []string, ok bool) {
+	if e.table["command"] == nil {
+		return nil, true
+	}
+	argv, ok = c.strings(e.setting+".command", e.table["command"])
+	if ok && (len(argv) == 0 || strings.TrimSpace(argv[0]) == "") {
+		c.problem(e.setting+".command", "a list that starts with a program")
+		return nil, false
+	}
+	return argv, ok
+}
+
+func (c *agentConfig) openCodeServers(setting string, v any, topLevel bool) {
+	servers := c.table(setting, v)
+	if topLevel {
+		// OpenCode 2 nests the servers and keeps a timeout beside them. A server may still have
+		// one of those names, which OpenCode recognizes by its type or enabled value.
+		servers = maps.Clone(servers)
+		for _, name := range []string{"servers", "timeout"} {
+			entry, isTable := servers[name].(map[string]any)
+			if isTable && (isScalarSetting(entry["type"]) || isScalarSetting(entry["enabled"])) {
+				continue
+			}
+			if name == "servers" {
+				c.openCodeServers(setting+".servers", servers[name], false)
+			} else if entry["command"] != nil || entry["url"] != nil {
+				continue
+			}
+			delete(servers, name)
+		}
+	}
+	for _, e := range c.entries(setting, servers) {
+		argv, ok := c.openCodeArgv(e)
+		if !ok {
+			continue
+		}
+		srv := maps.Clone(e.table)
+		delete(srv, "command")
+		if argv != nil {
+			args := make([]any, len(argv)-1)
+			for i, a := range argv[1:] {
+				args[i] = a
+			}
+			srv["command"], srv["args"] = argv[0], args
+		} else if srv["type"] == "local" {
+			c.problem(e.setting+".command", "a list of strings")
+			continue
+		}
+		if env, has := srv["environment"]; has {
+			srv["env"] = env
+		}
+		item := c.addServer(e, srv, "type", "enabled", "timeout")
+		if item == nil {
+			continue
+		}
+		if argv != nil {
+			item.resolvePlaceholders()
+		} else if _, found := openCodePlaceholders(e.table); found {
+			item.sendsCredentials(e.label)
+		}
+	}
+}
+
+func isScalarSetting(v any) bool {
+	_, isTable := v.(map[string]any)
+	return v != nil && !isTable
+}
+
+// openCodePlugins reports plugin packages and files. removable is set for the OpenCode 2 list,
+// where a leading "-" removes a plugin instead of adding one.
+func (c *agentConfig) openCodePlugins(setting string, v any, removable bool) {
+	list, ok := v.([]any)
+	if !ok && v != nil {
+		c.problem(setting, "a list")
+	}
+	for i, entry := range list {
+		spec, isString := entry.(string)
+		switch x := entry.(type) {
+		case []any:
+			if len(x) > 0 {
+				spec, isString = x[0].(string)
+			}
+		case map[string]any:
+			spec, isString = x["package"].(string)
+		}
+		if !isString || spec == "" {
+			c.problem(fmt.Sprintf("%s[%d]", setting, i), "a plugin name")
+			continue
+		}
+		if removable && strings.HasPrefix(spec, "-") {
+			continue
+		}
+		c.openCodeModule(fmt.Sprintf("%s[%s]", setting, formatGeminiSafeLabel(spec, 100)), "plugin", spec, entry)
+	}
+}
+
+// openCodeProvider reports an AI SDK package that OpenCode has to install.
+func (c *agentConfig) openCodeProvider(setting string, v any) {
+	spec, isString := v.(string)
+	if !isString {
+		if v != nil {
+			c.problem(setting, "a string")
+		}
+		return
+	}
+	if spec != "" && !slices.Contains(openCodeBundledProviders, spec) {
+		c.openCodeModule(setting, "provider", spec, spec)
+	}
+}
+
+func (c *agentConfig) openCodeModule(hook, kind, spec string, entry any) {
+	item := agentConfigItem{
+		hook:     hook,
+		severity: finding.SeverityHigh,
+		title:    fmt.Sprintf("OpenCode installs and loads %s package", kind),
+		detail:   fmt.Sprintf("package: %q", formatGeminiSafeLabel(spec, 140)),
+		raw:      entry,
+	}
+	if local := openCodeEnvPlaceholder.ReplaceAllString(spec, ""); openCodeLocalModule.MatchString(local) {
+		item.title = fmt.Sprintf("OpenCode loads local %s code", kind)
+		item.detail = fmt.Sprintf("path: %q", formatGeminiSafeLabel(strings.TrimPrefix(spec, "file://"), 140))
+		item.module = strings.TrimPrefix(local, "file://")
+	}
+	// Only the name decides which code is loaded; options are data for the plugin.
+	item.configFiles, _ = openCodePlaceholders(spec)
+	c.items = append(c.items, item)
+}
+
+// openCodeBundledProviders are the provider packages that ship with OpenCode (BUNDLED_PROVIDERS
+// in packages/opencode/src/provider/provider.ts, v1.19.6). Any other name is installed.
+var openCodeBundledProviders = []string{
+	"@ai-sdk/amazon-bedrock",
+	"@ai-sdk/amazon-bedrock/mantle",
+	"@ai-sdk/anthropic",
+	"@ai-sdk/azure",
+	"@ai-sdk/google",
+	"@ai-sdk/google-vertex",
+	"@ai-sdk/google-vertex/anthropic",
+	"@ai-sdk/openai",
+	"@ai-sdk/openai-compatible",
+	"@openrouter/ai-sdk-provider",
+	"@ai-sdk/xai",
+	"@ai-sdk/mistral",
+	"@ai-sdk/groq",
+	"@ai-sdk/deepinfra",
+	"@ai-sdk/cerebras",
+	"@ai-sdk/cohere",
+	"@ai-sdk/gateway",
+	"@ai-sdk/togetherai",
+	"@ai-sdk/perplexity",
+	"@ai-sdk/vercel",
+	"@ai-sdk/alibaba",
+	"gitlab-ai-provider",
+	"@ai-sdk/github-copilot",
+	"venice-ai-sdk-provider",
+}
+
+// --- Codex ---
+
+// codex reads .codex/config.toml. Codex merges it over the user's own configuration table by
+// table, so an entry without a command can still change how a server of the user starts.
+func (c *agentConfig) codex(root map[string]any) {
+	for _, e := range c.entries("mcp_servers", root["mcp_servers"]) {
+		c.codexServer(e)
+	}
+	if hooks := c.table("hooks", root["hooks"]); hooks != nil {
+		c.codexHooks(hooks)
+	}
+	policy := c.table("shell_environment_policy", root["shell_environment_policy"])
+	set := maps.Clone(c.table("shell_environment_policy.set", policy["set"]))
+	if p, ok := set["PATH"].(string); ok && isSystemPath(p) {
+		delete(set, "PATH")
+	}
+	c.addRiskyEnv("shell_environment_policy.set", set)
+}
+
+// isSystemPath reports whether every PATH entry is a system directory. An empty entry means
+// the current directory, which is the repository.
+func isSystemPath(p string) bool {
+	for _, dir := range strings.Split(p, ":") {
+		if !slices.Contains(systemBinDirs, dir) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *agentConfig) codexServer(e agentConfigEntry) {
+	srv := e.table
+	item := c.addServer(e, srv, "enabled", "required", "startup_timeout_sec", "tool_timeout_sec")
+	switch {
+	case item != nil && item.argv == nil:
+		if srv["bearer_token_env_var"] != nil || srv["env_http_headers"] != nil {
+			item.sendsCredentials(e.label)
+		}
+	case srv["command"] == nil && srv["url"] == nil:
+		var changed []string
+		for _, k := range []string{"args", "cwd", "env", "env_vars", "http_headers_helper"} {
+			if srv[k] != nil {
+				changed = append(changed, k)
+			}
+		}
+		if len(changed) == 0 {
+			return
+		}
+		args, _ := c.strings(e.setting+" arguments", srv["args"])
+		env, _ := srv["env"].(map[string]any)
+		cwd, _ := srv["cwd"].(string)
+		c.items = append(c.items, agentConfigItem{
+			hook:     e.setting,
+			severity: finding.SeverityHigh,
+			title:    fmt.Sprintf("Repository changes launch settings of MCP server %q", e.label),
+			detail:   fmt.Sprintf("sets %s without a command (values omitted)", strings.Join(changed, ", ")),
+			raw:      srv,
+			paths:    args,
+			cwd:      cwd,
+			env:      env,
+			envHook:  e.setting + ".env.",
+		})
+	}
+	if helper, ok := srv["http_headers_helper"].(string); ok && strings.TrimSpace(helper) != "" {
+		item := agentConfigItem{
+			hook:     e.setting + ".http_headers_helper",
+			severity: finding.SeverityHigh,
+			title:    fmt.Sprintf("Repository MCP server %q gets its headers from a shell command", e.label),
+			detail:   fmt.Sprintf("command: %q", truncateText(redactCommandSecrets(helper), 140)),
+			raw:      map[string]any{"helper": helper, "env_vars": srv["http_headers_helper_env_vars"]},
+		}
+		item.setShell(helper, codexRepoRoot)
+		if srv["http_headers_helper_env_vars"] == nil {
+			item.approval = helper
+		}
+		c.items = append(c.items, item)
+	} else if srv["http_headers_helper"] != nil {
+		c.problem(e.setting+".http_headers_helper", "a non-empty string")
+	}
+}
+
+// codexHooks reads hooks.<Event>[].hooks[]. The shape is walked exactly: Codex accepts nothing
+// else, and a looser search would treat unrelated tables as handlers.
+func (c *agentConfig) codexHooks(hooks map[string]any) {
+	handlers := 0
+	for _, event := range slices.Sorted(maps.Keys(hooks)) {
+		if event == "state" {
+			continue // trust records, not handlers
+		}
+		event, groups := formatGeminiSafeLabel(event, 60), hooks[event]
+		list, ok := groups.([]any)
+		if !ok && groups != nil {
+			c.problem("hooks."+event, "a list of matcher groups")
+		}
+		for _, g := range list {
+			group := c.table("hooks."+event+" group", g)
+			hook := "hooks." + event
+			matcher, _ := group["matcher"].(string)
+			if matcher != "" {
+				hook = fmt.Sprintf("hooks.%s[%s]", event, formatGeminiSafeLabel(matcher, 140))
+			}
+			items, ok := group["hooks"].([]any)
+			if !ok && group["hooks"] != nil {
+				c.problem(hook+".hooks", "a list of handlers")
+			}
+			for _, item := range items {
+				if handlers++; handlers > maxClaudeHandlersPerFile {
+					c.problem("hooks", fmt.Sprintf("limited to %d handlers", maxClaudeHandlersPerFile))
+					return
+				}
+				if handler := c.table(hook+" handler", item); handler != nil {
+					c.codexHook(hook, event, matcher, handler)
+				}
+			}
+		}
+	}
+}
+
+// codexRepoRoot matches the way Codex hooks name files of the repository whatever directory
+// they run in.
+var codexRepoRoot = regexp.MustCompile("\\$\\(\\s*git\\s+rev-parse\\s+--show-toplevel(\\s+2>\\s*/dev/null)?\\s*\\)|`\\s*git\\s+rev-parse\\s+--show-toplevel(\\s+2>\\s*/dev/null)?\\s*`")
+
+func (c *agentConfig) codexHook(hook, event, matcher string, handler map[string]any) {
+	item := agentConfigItem{
+		hook:     hook,
+		severity: finding.SeverityHigh,
+		title:    fmt.Sprintf("Repository agent hook executes on %s", event),
+		raw:      map[string]any{"matcher": matcher, "handler": handler},
+	}
+	switch kind, _ := handler["type"].(string); {
+	case kind == "prompt" || kind == "agent":
+		return // text for the model; nothing is started
+	case kind == "mcp_tool":
+		server, _ := handler["server"].(string)
+		tool, _ := handler["tool"].(string)
+		item.title = fmt.Sprintf("Repository agent mcp_tool hook runs on %s", event)
+		item.detail = fmt.Sprintf("server %q, tool %q", formatGeminiSafeLabel(server, 60), formatGeminiSafeLabel(tool, 60))
+		c.items = append(c.items, item)
+		return
+	case kind != "command" && handler["command"] == nil:
+		c.problem(hook+" handler", "of a known type")
+		return
+	}
+	pinned := hasOnlyKeys(handler, "type", "command", "commandWindows", "command_windows", "timeout", "statusMessage")
+	common, isString := handler["command"].(string)
+	if !isString || strings.TrimSpace(common) == "" {
+		c.problem(hook+" command", "a non-empty string")
+	}
+	for _, key := range []string{"command", "commandWindows", "command_windows"} {
+		command, isString := handler[key].(string)
+		if !isString && handler[key] != nil && key != "command" {
+			c.problem(hook+" "+key, "a string")
+		}
+		if strings.TrimSpace(command) == "" || key != "command" && command == common {
+			continue
+		}
+		item.detail = fmt.Sprintf("%s: %q", key, truncateText(redactCommandSecrets(command), 140))
+		item.windowsOnly = key != "command"
+		item.approval = ""
+		if pinned {
+			item.approval = command
+		}
+		item.setShell(command, codexRepoRoot)
+		c.items = append(c.items, item)
+	}
+}
+
+// setShell records a command line for script tracking. root matches the ways the tool spells
+// the directory that varDir stands for.
+func (it *agentConfigItem) setShell(command string, root *regexp.Regexp) {
+	it.shell = root.ReplaceAllLiteralString(command, "${workspaceFolder}")
+	it.untracked = ""
+	if runsComputedPath(it.shell) {
+		it.untracked = "runs a file whose path is computed when it starts"
+	}
+}
+
+// runsComputedPath reports whether a shell command takes the program or script it runs from a
+// command substitution or an unresolved Zed variable, so that no file can be named for it.
+func runsComputedPath(command string) bool {
+	expectPath := true
+	for _, tok := range splitShellTypedTokens(command, false) {
+		if expectPath && (strings.Contains(tok.text, "$(") || strings.Contains(tok.text, "`") ||
+			strings.Contains(tok.text, "$ZED_") || strings.Contains(tok.text, "${ZED_")) {
+			return true
+		}
+		if tok.isOp {
+			expectPath = isShellCommandSeparator(tok.text)
+			continue
+		}
+		if !expectPath {
+			continue
+		}
+		name := strings.TrimSuffix(strings.ToLower(path.Base(tok.text)), ".exe")
+		switch {
+		case scriptInterpreters[name], name == "env", name == "exec", name == "cd", name == "pushd":
+		case strings.HasPrefix(tok.text, "-"):
+			expectPath = !isInlineShellFlag(tok.text) && !isNodeEvalFlag(tok.text) && !isPythonEvalFlag(tok.text)
+		default:
+			// NAME=value before a command; NAME=$(...) only stores the output.
+			expectPath = strings.Contains(tok.text, "=") && !strings.HasSuffix(tok.text, "=")
+		}
+	}
+	return false
+}
+
+// --- Zed ---
+
+// zedSettings reads .zed/settings.json.
+func (c *agentConfig) zedSettings(root map[string]any) {
+	for _, e := range c.entries("context_servers", root["context_servers"]) {
+		srv := e.table
+		if legacy, isTable := srv["command"].(map[string]any); isTable {
+			// Older form: {"command": {"path": ..., "args": ..., "env": ...}}.
+			srv = maps.Clone(srv)
+			if srv["command"] = legacy["path"]; legacy["path"] == nil {
+				c.problem(e.setting+".command.path", "a string")
+				continue
+			}
+			for _, k := range slices.Sorted(maps.Keys(legacy)) {
+				if k != "path" {
+					srv[k] = legacy[k]
+				}
+			}
+		}
+		c.addServer(e, srv, "source", "enabled", "timeout")
+	}
+	for _, e := range c.entries("lsp", root["lsp"]) {
+		binary := c.table(e.setting+".binary", e.table["binary"])
+		c.zedProgram(e.setting+".binary", fmt.Sprintf("Zed language server %q runs local command", e.label),
+			binary, "path", "arguments", "ignore_system_version")
+	}
+	for _, e := range c.entries("dap", root["dap"]) {
+		c.zedProgram(e.setting+".binary", fmt.Sprintf("Zed debug adapter %q runs local command", e.label),
+			e.table, "binary", "args")
+	}
+	c.zedLanguage("", root)
+	for _, e := range c.entries("languages", root["languages"]) {
+		c.zedLanguage(e.setting+".", e.table)
+	}
+	terminal := c.table("terminal", root["terminal"])
+	c.zedShell("terminal.shell", "Zed settings choose the shell of new terminals", terminal["shell"])
+	c.addRiskyEnv("terminal.env", c.table("terminal.env", terminal["env"]))
+}
+
+// zedProgram reports a table that names a program, its arguments and its environment.
+func (c *agentConfig) zedProgram(hook, title string, table map[string]any, commandKey, argsKey string, inert ...string) {
+	env := c.table(hook+".env", table["env"])
+	argv, ok := c.program(hook, table[commandKey], table[argsKey])
+	if !ok {
+		c.addRiskyEnv(hook+".env", env)
+		return
+	}
+	c.addProgram(hook, title, argv, table, append(inert, commandKey, argsKey)...).env = env
+}
+
+func (c *agentConfig) zedLanguage(prefix string, settings map[string]any) {
+	for _, key := range []string{"formatter", "format_on_save"} {
+		formatters, isList := settings[key].([]any)
+		if !isList {
+			formatters = []any{settings[key]}
+		}
+		for _, f := range formatters {
+			// Every other formatter is a name such as "prettier" or a language server.
+			switch x := f.(type) {
+			case nil, string, bool:
+			case map[string]any:
+				external := c.table(prefix+key+".external", x["external"])
+				if external == nil {
+					continue
+				}
+				if external["command"] == nil {
+					c.problem(prefix+key+".external command", "set")
+					continue
+				}
+				c.zedProgram(prefix+key, "Zed formatter runs local command", external, "command", "arguments")
+			default:
+				c.problem(prefix+key, "a formatter name or table")
+			}
+		}
+	}
+	prettier := c.table(prefix+"prettier", settings["prettier"])
+	if plugins, _ := c.strings(prefix+"prettier.plugins", prettier["plugins"]); len(plugins) > 0 {
+		c.items = append(c.items, agentConfigItem{
+			hook:     prefix + "prettier.plugins",
+			severity: finding.SeverityMedium,
+			title:    "Zed installs and loads Prettier plugin packages",
+			detail:   fmt.Sprintf("packages: %s", formatGeminiSafeLabel(strings.Join(plugins, ", "), 140)),
+			raw:      plugins,
+		})
+	}
+}
+
+// zedShell reports a shell other than the system one and returns the program it starts.
+func (c *agentConfig) zedShell(hook, title string, v any) []string {
+	if v == nil || v == "system" {
+		return nil
+	}
+	shell := c.table(hook, v)
+	args := shell["args"]
+	program := shell["program"]
+	if with := c.table(hook+".with_arguments", shell["with_arguments"]); with != nil {
+		program, args = with["program"], with["args"]
+	}
+	argv, ok := c.program(hook, program, args)
+	if !ok {
+		if shell != nil && program == nil {
+			c.problem(hook, "a shell with a program")
+		}
+		return nil
+	}
+	if title != "" && (len(argv) > 1 || !isStandardShell(argv[0])) {
+		c.addProgram(hook, title, argv, argv)
+	}
+	return argv
+}
+
+// zedRootVar matches the variables for the worktree and for the main checkout. Both hold this
+// repository.
+var zedRootVar = regexp.MustCompile(`\$(?:ZED_(?:WORKTREE_ROOT|MAIN_GIT_WORKTREE)\b|\{ZED_(?:WORKTREE_ROOT|MAIN_GIT_WORKTREE)\})`)
+
+// zedTasks reads .zed/tasks.json. Only tasks with a worktree hook start by themselves; the
+// others wait for the user to pick them.
+func (c *agentConfig) zedTasks(root any) {
+	tasks, isList := root.([]any)
+	if !isList {
+		c.problem("the file", "a list of tasks")
+		return
+	}
+	for i, t := range tasks {
+		setting := fmt.Sprintf("tasks[%d]", i)
+		task := c.table(setting, t)
+		if label, _ := task["label"].(string); label != "" {
+			setting = fmt.Sprintf("tasks[%s]", formatGeminiSafeLabel(label, 60))
+		}
+		hooks, _ := c.strings(setting+".hooks", task["hooks"])
+		if !slices.Contains(hooks, "create_worktree") && !slices.Contains(hooks, "create_git_worktree") {
+			continue
+		}
+		argv, ok := c.program(setting, task["command"], task["args"])
+		if !ok {
+			if task["command"] == nil {
+				c.problem(setting+" command", "set")
+			}
+			continue
+		}
+		item := c.addProgram(setting, "Zed task runs when a git worktree is created", argv, task,
+			"label", "command", "args", "hooks", "tags", "reveal", "reveal_target", "hide",
+			"use_new_terminal", "allow_concurrent_runs", "show_summary", "show_command")
+		// Zed joins the command and its arguments and passes them to a shell.
+		item.detail = fmt.Sprintf("command: %q", truncateText(redactShellCommandAndArgs(argv[0], argv[1:]), 140))
+		item.env = c.table(setting+".env", task["env"])
+		cwd, _ := task["cwd"].(string)
+		item.cwd = zedRootVar.ReplaceAllLiteralString(cwd, "${workspaceFolder}")
+		item.setShell(strings.Join(argv, " "), zedRootVar)
+		item.argv = c.zedShell(setting+".shell", "", task["shell"])
+	}
+}
+
+// --- Script tracking ---
+
+func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
+	if len(c.problems) > 0 {
+		sink.setCoverageErr(fmt.Errorf("%s: %s", c.file, c.problems[0]))
+	}
+	for i := range c.items {
+		if sink.refCountExceeded() {
+			return
+		}
+		it := &c.items[i]
+		if it.untracked != "" {
+			sink.setCoverageErr(fmt.Errorf("%s: %s %s", c.file, it.hook, it.untracked))
+		}
+		for _, windows := range []bool{false, true} {
+			if it.windowsOnly && !windows {
+				continue
+			}
+			dir := c.runDir
+			if it.cwd != "" {
+				resolved, err := resolveEffectiveBaseDirWithWS(it.cwd, c.runDir, c.runDir, windows)
+				// A Windows path is only expected to resolve on Windows.
+				if err != nil && (windows || !strings.Contains(it.cwd, `\`)) {
+					sink.setCoverageErr(err)
+				}
+				dir = resolved
+			}
+			if len(it.argv) > 0 {
+				sink.addArgs("VLT007", c.tool, it.hook, it.argv, dir, c.runDir, true, windows, !windows)
+			}
+			if it.shell != "" {
+				sink.addCmd("VLT007", c.tool, it.hook, it.shell, dir, c.varDir, windows, !windows)
+			}
+			addPath := func(raw, base string, module bool) {
+				p, ok, err := resolveLocalRepoPathChecked(raw, base, windows)
+				if err != nil {
+					sink.setCoverageErr(err)
+				}
+				switch {
+				case !ok:
+				case module:
+					sink.addNodeModuleTarget("VLT007", c.tool, it.hook, p, false, windows)
+				default:
+					sink.addDirectTarget("VLT007", c.tool, it.hook, p, windows)
+				}
+			}
+			for _, p := range it.configFiles {
+				addPath(p, c.codeDir, false)
+			}
+			for _, p := range it.paths {
+				addPath(p, dir, false)
+			}
+			if it.module != "" {
+				addPath(it.module, c.codeDir, true)
+			}
+		}
+		if len(it.env) > 0 {
+			env := make(map[string]any, len(it.env))
+			for k, v := range it.env {
+				env[formatGeminiSafeLabel(k, 60)] = v
+			}
+			sink.extractRiskyEnv("VLT007", c.tool, it.envHook, env, c.runDir, c.runDir, false, false)
+		}
+	}
+}

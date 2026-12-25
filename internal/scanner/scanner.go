@@ -45,6 +45,9 @@ var securitySensitiveDirNames = map[string]bool{
 	".devcontainer": true,
 	".cargo":        true,
 	".yarn":         true,
+	".codex":        true,
+	".opencode":     true,
+	".zed":          true,
 	".clinerules":   true,
 	".windsurf":     true,
 	".roo":          true,
@@ -741,6 +744,9 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	if isGeminiEnvPath(lower) {
 		out = append(out, scanGeminiEnvFile(norm, data)...)
 	}
+	if isAgentConfigPath(lower, base) {
+		out = append(out, scanAgentConfig(norm, data)...)
+	}
 	if base == "build.rs" {
 		out = append(out, scanBuildRS(norm, data)...)
 	}
@@ -798,6 +804,7 @@ func IsSecurityRelevant(norm string) bool {
 		isPythonBuildScriptPath(base) || isPyProjectTOMLPath(base) ||
 		isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
 		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) || isGeminiEnvPath(lower) ||
+		isAgentConfigPath(lower, base) ||
 		isGitHubWorkflowPath(lower) ||
 		lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||
 		lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") ||

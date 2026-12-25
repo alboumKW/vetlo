@@ -838,7 +838,7 @@ func TestCLIUsageAndRulesDocsAlignment(t *testing.T) {
 		t.Fatalf("rules exited %d", code)
 	}
 	rules := out.String()
-	for _, want := range []string{"low/med/high", "med/high/crit", ".pnpmfile.mjs", "pnpm-workspace.yaml", ".gitmodules", ".husky/"} {
+	for _, want := range []string{"low/med/high", "med/high/crit", ".pnpmfile.mjs", "pnpm-workspace.yaml", ".gitmodules", ".husky/", "opencode.json", ".codex/config.toml", ".zed/settings.json"} {
 		if !strings.Contains(rules, want) {
 			t.Errorf("rules output missing %q:\n%s", want, rules)
 		}

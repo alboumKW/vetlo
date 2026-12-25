@@ -772,6 +772,29 @@ func TestEmptySecurityFilesAndMultiLockfileOrigins(t *testing.T) {
 	}
 }
 
+func TestYarnLockDependencyWithoutEntry(t *testing.T) {
+	const lock = "# yarn lockfile v1\n\n\ndebug@^4.0.0:\n  version \"4.3.4\"\n  resolved \"https://registry.yarnpkg.com/debug/-/debug-4.3.4.tgz\"\n  dependencies:\n    ms \"^2.1.0\"\n"
+	const ms = "\nms@^2.1.0:\n  version \"2.1.3\"\n  resolved \"https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz\"\n"
+	for data, want := range map[string]int{lock: 1, lock + ms: 0} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := ScanRepo(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Findings) != want || len(res.Packages) == 0 {
+			t.Errorf("want %d finding(s) and the packages, got %+v %+v", want, res.Findings, res.Packages)
+		}
+		for _, f := range res.Findings {
+			if f.RuleID != "VLT014" || f.Severity != finding.SeverityMedium || f.File != "yarn.lock" || f.CoverageCheck != "lockfiles" || !strings.HasSuffix(f.Detail, ": ms@^2.1.0") {
+				t.Errorf("unexpected finding %+v", f)
+			}
+		}
+	}
+}
+
 func TestNonEmojiSymbolZWJAndInRepoRelativeSymlink(t *testing.T) {
 	// U+2605 BLACK STAR has Emoji=No in Unicode 17.0.0: ZWJ between non-emoji symbols
 	// must NOT be exempted from VLT005 detection.

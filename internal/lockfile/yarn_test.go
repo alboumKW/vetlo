@@ -253,6 +253,13 @@ func TestParseYarnFailClosed(t *testing.T) {
 		"explicit key without its colon":      b + "\n? \"x@npm:^1.0.0\"\n  version: 1.0.0\n",
 		"classic entry without resolved":      sub(c, "  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz#679591c564c3bffaae8454cf0b3df370c3d6911c\"\n", ""),
 		"classic entry without version":       sub(c, "  version \"4.17.21\"\n", ""),
+		"malformed local name":                sub(c, "lodash@^4.0.0:", "a/b@^4.0.0:"),
+		"local name with a leading dot":       sub(c, "lodash@^4.0.0:", "\".a@npm:lodash@^4.0.0\":"),
+		"malformed second local name":         sub(c, "lodash@^4.0.0:", "lodash@^4.0.0, \"@a/b/c@npm:lodash@^4.0.0\":"),
+		"malformed name field":                sub(c, "https://registry.yarnpkg.com/lodash", "https://npm.corp.example/lodash") + "  name a/b\n",
+		"malformed uid":                       sub(c, "  resolved", "  uid \"a/b\"\n  resolved"),
+		"unknown registry field":              sub(c, "  integrity", "  registry other\n  integrity"),
+		"prebuilt variants":                   c + "  prebuiltVariants:\n    lodash-v4.17.21 \"679591c564c3bffaae8454cf0b3df370c3d6911c\"\n",
 		"foreign name field":                  sub(c, "  version", "  name evil\n  version"),
 		"resolved without a URL":              sub(c, "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz#", "#"),
 		"malformed sha1 fragment":             sub(c, "#679591c564c3bffaae8454cf0b3df370c3d6911c", "#679591"),
@@ -293,6 +300,10 @@ func TestParseYarnFailClosed(t *testing.T) {
 		"BOM":                        "\ufeff" + c,
 		"no trailing newline":        strings.TrimSuffix(b, "\n"),
 		"no classic header":          classic,
+		"empty uid":                  sub(c, "  resolved", "  uid \"\"\n  resolved"),
+		"commit uid":                 sub(c, "  resolved", "  uid \"679591c564c3bffaae8454cf0b3df370c3d6911c\"\n  resolved"),
+		"npm registry field":         sub(c, "  integrity", "  registry npm\n  integrity"),
+		"yarn registry field":        sub(c, "  integrity", "  registry yarn\n  integrity"),
 		"metadata without cacheKey":  sub(sub(b, "  cacheKey: 10c0\n", ""), "10c0/", ""),
 		"newer berry version":        sub(b, "version: 8", "version: 11"),
 		"plain long key (storybook)": sub(b, "lodash@npm:^4.0.0", longKey),
@@ -369,6 +380,8 @@ func TestYarnDiffIntegrity(t *testing.T) {
 		{"http to https (gatsby)", classic("http://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz#"+shaA, ""), classic(yarnpkg+"#"+shaA, yarnSHA1SRI(t, shaA)), nil, false},
 		{"https to http", classic(npmjs+"#"+shaA, "sha512-abc=="), classic("http://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz#"+shaA, "sha512-abc=="), []string{"lodash@4.17.21 source"}, false},
 		{"http to https with another hash", classic("http://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz#"+shaA, ""), classic(npmjs+"#"+shaB, ""), []string{"lodash@4.17.21 changed source"}, false},
+		{"override added for a listed package", yarnClassicLock("nop@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/nop/-/nop-1.0.0.tgz#" + shaA + "\"\n"),
+			yarnClassicLock("canvas@^2.6.1, \"canvas@npm:nop@1.0.0\", nop@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/nop/-/nop-1.0.0.tgz#" + shaA + "\"\n"), []string{"nop@1.0.0"}, false},
 		{"tarball moved to another host", classic(yarnpkg+"#"+shaA, "sha512-abc=="), classic("https://evil.example/lodash-4.17.21.tgz#"+shaA, "sha512-abc=="), []string{"lodash@4.17.21 source"}, false},
 		{"git commit moved", classic("https://github.com/o/lodash.git#"+shaA, ""), classic("https://github.com/o/lodash.git#"+shaB, ""), []string{"lodash@4.17.21 source"}, false},
 	} {
@@ -404,5 +417,44 @@ func TestYarnDiffIntegrity(t *testing.T) {
 	}
 	if detail, _ := YarnChecksumFormatChange(mustParseYarn(t, berry("8", A, B)), mustParseYarn(t, berry("10c0", "10c0/"+A, "10c0/"+C))); !strings.Contains(detail, "8") || !strings.Contains(detail, "10c0") || !strings.Contains(detail, "1 of 2") {
 		t.Errorf("detail should name both cache keys and count the changed hashes, got %q", detail)
+	}
+}
+
+func TestYarnUnlockedDependencies(t *testing.T) {
+	entry := func(key, name, version, deps string) string {
+		return fmt.Sprintf("%q:\n  version %q\n  resolved \"https://registry.yarnpkg.com/%s/-/%s-%s.tgz\"\n%s", key, version, name, name, version, deps)
+	}
+	ms := entry("ms@^2.1.0", "ms", "2.1.3", "")
+	debug := func(deps string) string { return entry("debug@^4.0.0", "debug", "4.3.4", deps) }
+	complete := yarnClassicLock(debug("  dependencies:\n    ms \"^2.1.0\"\n"), ms)
+	missing := yarnClassicLock(debug("  dependencies:\n    extra \"^1.0.0\"\n    ms \"^2.1.0\"\n"), ms)
+	many := "  optionalDependencies:\n"
+	for i := range 7 {
+		many += fmt.Sprintf("    p%d \"*\"\n", i)
+	}
+	for _, tc := range []struct {
+		name, base, head string
+		want             string // end of the detail text, or "" for no report
+	}{
+		{"every dependency has an entry", "", complete, ""},
+		{"dependency without an entry", complete, missing, "1 dependency pattern(s) have no entry, so Yarn picks the version during the install and vetlo did not check it: extra@^1.0.0"},
+		{"new lockfile", "", missing, ": extra@^1.0.0"},
+		{"already in the base (react)", missing, missing, ""},
+		{"entry has another range", complete, yarnClassicLock(debug("  dependencies:\n    ms \"^2.1.1\"\n"), ms), ": ms@^2.1.1"},
+		{"entry removed", complete, yarnClassicLock(debug("  dependencies:\n    ms \"^2.1.0\"\n")), ": ms@^2.1.0"},
+		{"optional dependencies, long list", complete, yarnClassicLock(debug(many)), ": p0@*, p1@*, p2@*, p3@*, p4@*, 2 more"},
+		{"same dependency twice", "", yarnClassicLock(debug("  dependencies:\n    x \"1\"\n"), entry("ms@^2.1.0", "ms", "2.1.3", "  dependencies:\n    x \"1\"\n")), ": x@1"},
+		{"credentials in a range", "", yarnClassicLock(debug("  dependencies:\n    x \"https://user:secret@corp.example/x.tgz\"\n")), ": x@https://corp.example/REDACTED"},
+		{"range without a version", "", yarnClassicLock(debug("  dependencies:\n    x \"\"\n"), entry("x@", "x", "1.0.0", "")), ""},
+		{"local directory", "", yarnClassicLock(ms, "\"x@file:./x\":\n  version \"1.0.0\"\n  dependencies:\n    extra \"^1.0.0\"\n"), ""},
+		{"berry", "", yarnBerryLock("10c0", yarnBerryEntry("ms@npm:^2.0.0", "ms@npm:2.1.3", "2.1.3", "")+"  dependencies:\n    extra: \"npm:^1.0.0\"\n"), ""},
+	} {
+		detail, found := YarnUnlockedDependencies(mustParseYarn(t, tc.base), mustParseYarn(t, tc.head))
+		if found != (tc.want != "") || !strings.HasSuffix(detail, tc.want) {
+			t.Errorf("%s: got %q found=%v, want %q", tc.name, detail, found, tc.want)
+		}
+	}
+	if detail, found := YarnUnlockedDependencies(nil, mustParseYarn(t, yarnClassicLock(debug("  dependencies:\n    x \""+strings.Repeat("é", 5000)+"\"\n")))); !found || len(detail) > 400 {
+		t.Errorf("a long range should be cut, got %d bytes found=%v", len(detail), found)
 	}
 }

@@ -448,6 +448,18 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 						})
 						continue
 					}
+					// Medium, because a workspace of the repository can provide the dependency.
+					if detail, found := lockfile.YarnUnlockedDependencies(nil, pkgs); found {
+						localFindings = append(localFindings, finding.Finding{
+							RuleID:        "VLT014",
+							Severity:      finding.SeverityMedium,
+							Category:      "coverage",
+							Title:         "yarn.lock has dependencies without a locked version",
+							Detail:        detail,
+							File:          job.relPath,
+							CoverageCheck: "lockfiles",
+						})
+					}
 					localPackages = append(localPackages, pkgs...)
 					continue
 				}

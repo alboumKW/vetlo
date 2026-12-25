@@ -963,6 +963,17 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 					CoverageCheck: "lockfiles",
 				})
 			}
+			if detail, found := lockfile.YarnUnlockedDependencies(basePkgs, headPkgs); found {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "yarn.lock gained dependencies without a locked version",
+					Detail:        detail,
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+			}
 			added := lockfile.DiffAddedOrUpdated(basePkgs, headPkgs)
 			res.NewPackages = append(res.NewPackages, added...)
 			continue

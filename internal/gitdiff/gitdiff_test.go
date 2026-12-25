@@ -3646,8 +3646,13 @@ func TestAnalyzeYarnLock(t *testing.T) {
 			"\"lodash@npm:^4.0.0\":\n  version: " + lodashVersion + "\n  resolution: \"lodash@npm:" + lodashVersion + "\"\n  checksum: " + cacheKey + "/" + strings.Repeat(lodashHash, 128) + "\n  languageName: node\n  linkType: hard\n\n" +
 			"\"ms@npm:^2.0.0\":\n  version: 2.1.3\n  resolution: \"ms@npm:2.1.3\"\n  checksum: " + cacheKey + "/" + strings.Repeat(msHash, 128) + "\n  languageName: node\n  linkType: hard\n"
 	}
+	classic := func(version, dependencies string) string {
+		return "# yarn lockfile v1\n\n\ndebug@^4.0.0:\n  version \"" + version + "\"\n  resolved \"https://registry.yarnpkg.com/debug/-/debug-" + version + ".tgz\"\n  dependencies:\n" + dependencies +
+			"\nms@^2.1.0:\n  version \"2.1.3\"\n  resolved \"https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz\"\n"
+	}
 	writeFile("README.md", "v1\n")
 	writeFile("yarn.lock", berry("10c0", "4.17.20", "a", "b"))
+	writeFile("classic/yarn.lock", classic("4.3.4", "    ms \"^2.1.0\"\n    workspace \"^1.0.0\"\n"))
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
 
@@ -3668,12 +3673,18 @@ func TestAnalyzeYarnLock(t *testing.T) {
 		name     string
 		change   func()
 		packages []string // expected NewPackages; a trailing "!" marks a same-version integrity change
-		titles   []string // expected findings, all HIGH VLT014 on yarn.lock
+		titles   []string // expected findings, all HIGH VLT014 on a yarn.lock
 	}{
 		{"README only", func() { writeFile("README.md", "v2\n") }, nil, nil},
 		{"checksum changed", func() { writeFile("yarn.lock", berry("10c0", "4.17.20", "c", "b")) }, []string{"lodash@4.17.20!"}, nil},
 		{"version bump", func() { writeFile("yarn.lock", berry("10c0", "4.17.21", "c", "b")) }, []string{"lodash@4.17.21"}, nil},
 		{"cache key bump", func() { writeFile("yarn.lock", berry("11c0", "4.17.20", "c", "d")) }, nil, []string{"yarn.lock checksum format changed, same-version checksums could not be compared"}},
+		{"classic version bump", func() {
+			writeFile("classic/yarn.lock", classic("4.3.5", "    ms \"^2.1.0\"\n    workspace \"^1.0.0\"\n"))
+		}, []string{"debug@4.3.5"}, nil},
+		{"classic dependency without an entry", func() {
+			writeFile("classic/yarn.lock", classic("4.3.4", "    extra \"^1.0.0\"\n    ms \"^2.1.0\"\n    workspace \"^1.0.0\"\n"))
+		}, nil, []string{"yarn.lock gained dependencies without a locked version"}},
 		{"conflict markers", func() {
 			writeFile("yarn.lock", "<<<<<<< HEAD\n"+berry("10c0", "4.17.20", "a", "b"))
 		}, nil, []string{"Changed lockfile could not be parsed"}},
@@ -3707,7 +3718,7 @@ func TestAnalyzeYarnLock(t *testing.T) {
 				packages = append(packages, s)
 			}
 			for _, f := range res.NewFindings {
-				if f.RuleID != "VLT014" || f.Severity != finding.SeverityHigh || f.File != "yarn.lock" || f.CoverageCheck != "lockfiles" {
+				if f.RuleID != "VLT014" || f.Severity != finding.SeverityHigh || filepath.Base(f.File) != "yarn.lock" || f.CoverageCheck != "lockfiles" {
 					t.Errorf("unexpected finding %+v", f)
 				}
 				titles = append(titles, f.Title)

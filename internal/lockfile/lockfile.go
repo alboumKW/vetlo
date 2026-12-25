@@ -38,6 +38,7 @@ type Package struct {
 	prevUVHashes           map[string][]string
 	yarnFormat             string            // checksum format shared by the entries of one yarn.lock
 	yarnTarballSHA1        string            // sha1 fragment of a Yarn Classic URL
+	yarnUnlocked           []string          // sorted dependency patterns that one yarn.lock has no entry for
 	yarnPatched            map[string]string // Yarn Berry patch: locator to the checksum of its archive
 	File                   string
 	NonStandardSource      bool

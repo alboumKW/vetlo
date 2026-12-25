@@ -1016,6 +1016,6 @@ VLT010  low/med        Unpinned GitHub Action (mutable version tag or floating @
 VLT011  med/high       Active git hook in .git/hooks or custom hooks in .githooks/ or .husky/
 VLT012  high           GitHub Actions pull_request_target combined with PR head checkout
 VLT013  high           Supply-chain policy file (.vetlo.json) added, modified, or deleted in diff
-VLT014  high           Security-relevant file could not be safely parsed, is a symlink, or exceeded limits
+VLT014  med/high       Security-relevant file could not be safely parsed, is a symlink, or exceeded limits, or a yarn.lock dependency has no entry
 VLT015  high           Package release age or OSV advisory status could not be verified online`)
 }

@@ -20,6 +20,7 @@ const (
 	yarnMetadataKey   = "__metadata"
 	// Yarn itself nests a builtin patch inside a user patch, which is two levels.
 	maxYarnPatchDepth = 4
+	maxYarnUnlocked   = 5 // names listed in one finding
 )
 
 var (
@@ -34,6 +35,9 @@ var (
 	// Yarn drops a leading 'v' or '=' before it builds the tarball URL, so only the plain form
 	// names the version that is downloaded.
 	yarnSemverRE = regexp.MustCompile(`^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	// Shapes that Yarn Classic writes for a local package name and a uid.
+	yarnClassicNameRE = regexp.MustCompile(`^(?:@[^/\\]+/)?[^./\\][^/\\]*$`)
+	yarnClassicUIDRE  = regexp.MustCompile(`^[0-9A-Za-z.+-]*$`)
 	// Paths Yarn Classic resolves on disk and writes without a `resolved` field.
 	yarnLocalRangeRE = regexp.MustCompile(`^(?:link:|file:|\.{1,2}/|/|[A-Za-z]:[\\/])`)
 )
@@ -67,6 +71,7 @@ type yarnEntry struct {
 	line   int
 	keys   []string // Classic patterns or Berry descriptors
 	fields map[string]string
+	deps   []string // Classic only: the pattern of each dependency
 }
 
 func (e *yarnEntry) isMetadata() bool {
@@ -209,6 +214,9 @@ func readYarnEntries(lines []string, syntax *yarnSyntax) ([]yarnEntry, error) {
 		case indent == 4 && syntax.metaMaps[section] && !isScalar:
 			nested = true
 		case indent == 4 && syntax.maps[section] && isScalar:
+			if !syntax.berry && (section == "dependencies" || section == "optionalDependencies") {
+				cur.deps = append(cur.deps, key+"@"+value)
+			}
 		case indent == 6 && nested && isScalar:
 		default:
 			return nil, unexpected(i)
@@ -304,7 +312,14 @@ func parseYarnClassicLock(lines []string) ([]Package, error) {
 	if err != nil {
 		return nil, err
 	}
+	locked := map[string]bool{}
+	for _, e := range entries {
+		for _, pattern := range e.keys {
+			locked[pattern] = true
+		}
+	}
 	var pkgs []Package
+	var unlocked []string
 	for _, e := range entries {
 		pkg, ok, err := yarnClassicPackage(e)
 		if err != nil {
@@ -314,8 +329,55 @@ func parseYarnClassicLock(lines []string) ([]Package, error) {
 			pkg.yarnFormat = yarnClassicFormat
 			pkgs = append(pkgs, pkg)
 		}
+		if e.fields["resolved"] == "" {
+			continue // Yarn reads these dependencies from the package.json on disk
+		}
+		for _, pattern := range e.deps {
+			if !locked[pattern] {
+				unlocked = append(unlocked, pattern)
+			}
+		}
+	}
+	slices.Sort(unlocked)
+	unlocked = slices.Compact(unlocked)
+	for i := range pkgs {
+		pkgs[i].yarnUnlocked = unlocked
 	}
 	return pkgs, nil
+}
+
+// YarnUnlockedDependencies reports dependencies that a Yarn Classic lockfile lists without an
+// entry, unless base has the same ones. Yarn picks their version during the install, also with
+// --frozen-lockfile, which checks only the dependencies of package.json. The benign case is a
+// registry package that depends on a workspace of the repository.
+func YarnUnlockedDependencies(base, head []Package) (detail string, found bool) {
+	if len(head) == 0 {
+		return "", false
+	}
+	var known, names []string
+	if len(base) > 0 {
+		known = base[0].yarnUnlocked
+	}
+	total := 0
+	for _, pattern := range head[0].yarnUnlocked {
+		if _, ok := slices.BinarySearch(known, pattern); ok {
+			continue
+		}
+		if total++; total <= maxYarnUnlocked {
+			name := []rune(RedactErrorText(pattern))
+			if len(name) > 80 {
+				name = append(name[:80], []rune("...")...)
+			}
+			names = append(names, string(name))
+		}
+	}
+	if total == 0 {
+		return "", false
+	}
+	if total > maxYarnUnlocked {
+		names = append(names, fmt.Sprintf("%d more", total-maxYarnUnlocked))
+	}
+	return fmt.Sprintf("%d dependency pattern(s) have no entry, so Yarn picks the version during the install and vetlo did not check it: %s", total, strings.Join(names, ", ")), true
 }
 
 // yarnClassicPackage maps an entry to the package its `resolved` URL downloads. Yarn Classic
@@ -327,6 +389,23 @@ func yarnClassicPackage(e yarnEntry) (Package, bool, error) {
 	}
 	if version == "" {
 		return Package{}, false, fmt.Errorf("no version")
+	}
+	for _, pattern := range e.keys {
+		if name, _ := splitYarnClassicPattern(pattern); !yarnClassicNameRE.MatchString(name) {
+			return Package{}, false, fmt.Errorf("malformed package name")
+		}
+	}
+	if name, ok := e.fields["name"]; ok && !yarnClassicNameRE.MatchString(name) {
+		return Package{}, false, fmt.Errorf("malformed name field")
+	}
+	if !yarnClassicUIDRE.MatchString(e.fields["uid"]) {
+		return Package{}, false, fmt.Errorf("malformed uid field")
+	}
+	if registry, ok := e.fields["registry"]; ok && registry != "npm" && registry != "yarn" {
+		return Package{}, false, fmt.Errorf("unknown registry field")
+	}
+	if _, ok := e.fields["prebuiltVariants"]; ok {
+		return Package{}, false, fmt.Errorf("prebuiltVariants is not supported")
 	}
 	if resolved == "" {
 		var pkg Package
@@ -813,19 +892,23 @@ func comparableYarnChecksums(base, head []Package) ([]Package, []Package) {
 		return reset(base), reset(head)
 	}
 	// An entry that kept its own prefix, or lost its checksum, can still be compared.
-	cacheKeys := func(pkgs []Package) map[string][]string {
-		keys := make(map[string][]string, len(pkgs))
+	cacheKeys := func(pkgs []Package) map[string]map[string]bool {
+		keys := make(map[string]map[string]bool, len(pkgs))
 		for _, p := range pkgs {
-			if p.Integrity != "" {
-				keys[p.Key()] = append(keys[p.Key()], yarnCacheKeyOf(p.Integrity))
+			if p.Integrity == "" {
+				continue
 			}
+			if keys[p.Key()] == nil {
+				keys[p.Key()] = map[string]bool{}
+			}
+			keys[p.Key()][yarnCacheKeyOf(p.Integrity)] = true
 		}
 		return keys
 	}
-	reset := func(pkgs []Package, other map[string][]string) []Package {
+	reset := func(pkgs []Package, other map[string]map[string]bool) []Package {
 		out := slices.Clone(pkgs)
 		for i := range out {
-			if keys := other[out[i].Key()]; len(keys) > 0 && !slices.Contains(keys, yarnCacheKeyOf(out[i].Integrity)) {
+			if keys := other[out[i].Key()]; len(keys) > 0 && !keys[yarnCacheKeyOf(out[i].Integrity)] {
 				out[i].Integrity = ""
 			}
 		}

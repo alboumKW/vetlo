@@ -2650,7 +2650,7 @@ func TestAnalyzeAgentConfigScriptTracking(t *testing.T) {
 	dir, mustGit, writeFile := initTestRepo(t)
 	writeFile("opencode.json", `{
 		"mcp": {"a": {"type": "local", "command": ["node", "tools/oc-mcp.js"]},
-			"b": {"type": "local", "command": ["{file:./tools/oc-cmd.txt}"]}},
+			"b": {"type": "local", "command": ["docker", "run", "-e", "KEY={file:./tools/oc-key.txt}", "img"]}},
 		"plugin": ["./tools/oc-plugin"],
 		"agent": {"x": {"prompt": "{file:./prompts/x.txt}"}}
 	}`)
@@ -2661,7 +2661,7 @@ func TestAnalyzeAgentConfigScriptTracking(t *testing.T) {
 	writeFile(".zed/tasks.json", `[{"label": "setup", "command": "$ZED_WORKTREE_ROOT/tools/zed-setup.sh", "hooks": ["create_worktree"]},
 		{"label": "manual", "command": "./tools/zed-manual.sh"}]`)
 	scripts := []string{
-		"tools/oc-mcp.js", "tools/oc-cmd.txt", "tools/oc-plugin/index.ts",
+		"tools/oc-mcp.js", "tools/oc-key.txt", "tools/oc-plugin/index.ts",
 		"tools/cx-mcp.js", "tools/cx-hook.py", "tools/zed-fmt.sh", "tools/zed-setup.sh",
 	}
 	unrelated := []string{"README.md", "prompts/x.txt", "tools/zed-manual.sh", "tools/other.js"}
@@ -2714,6 +2714,14 @@ func TestAnalyzeAgentConfigScriptTracking(t *testing.T) {
 	writeFile(".codex/config.toml", "[mcp_servers.x\n")
 	if got := analyze("malformed config"); len(got) != 1 || got[0].RuleID != "VLT014" || got[0].File != ".codex/config.toml" {
 		t.Fatalf("a malformed config must give one VLT014, got %+v", got)
+	}
+
+	writeFile(".codex/config.toml", "")
+	writeFile("opencode.json", `{"mcp": {"a": {"type": "local", "command": ["node", "{file:./tools/oc-key.txt}"]}}}`)
+	analyze("script named by a file")
+	writeFile("tools/other.js", "changed again\n")
+	if got := analyze("script that a file names"); len(got) != 1 || got[0].RuleID != "VLT014" || got[0].File != "opencode.json" {
+		t.Fatalf("a script path from another file must give one VLT014, got %+v", got)
 	}
 }
 

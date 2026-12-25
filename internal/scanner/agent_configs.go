@@ -452,6 +452,28 @@ func openCodePlaceholders(v any) (files []string, found bool) {
 	return files, found
 }
 
+// openCodeFileText stands for the text of a repository file in a value OpenCode runs. That text
+// can be a path, so a path with this name in it cannot be followed.
+const openCodeFileText = "vetlo-file-text.js"
+
+// withoutPlaceholders returns a value OpenCode runs in a form that script tracking can read. root
+// is the directory OpenCode is opened in. The user chooses the other values.
+func withoutPlaceholders(value, root string) string {
+	value = strings.ReplaceAll(value, "{env:PWD}", root)
+	value = openCodeEnvPlaceholder.ReplaceAllString(value, "")
+	value = openCodeFilePlaceholder.ReplaceAllStringFunc(value, func(placeholder string) string {
+		file := strings.TrimPrefix(placeholder, "{file:")
+		if strings.HasPrefix(file, "~/") || strings.HasPrefix(file, "/") || strings.IndexByte(file, ':') == 1 {
+			return ""
+		}
+		return openCodeFileText
+	})
+	if value == openCodeFileText {
+		value = "./" + value
+	}
+	return value
+}
+
 // resolvePlaceholders records the files that make up a value OpenCode runs. The value depends
 // on them and on the user's environment, so an approval of its text would not pin it.
 func (it *agentConfigItem) resolvePlaceholders() {
@@ -459,27 +481,33 @@ func (it *agentConfigItem) resolvePlaceholders() {
 	if !found {
 		return
 	}
+	const root = "${workspaceFolder}"
 	it.approval = ""
 	it.configFiles = files
-	it.cwd = openCodeEnvPlaceholder.ReplaceAllString(it.cwd, "")
 	if openCodeFilePlaceholder.MatchString(it.cwd) {
 		it.untracked = "starts in a directory that another file names"
 	}
-	var argv []string
+	it.cwd = withoutPlaceholders(it.cwd, root)
+	it.argv = slices.Clone(it.argv)
 	for i, arg := range it.argv {
-		arg = openCodeEnvPlaceholder.ReplaceAllString(arg, "")
-		switch {
-		case !openCodeFilePlaceholder.MatchString(arg):
-			argv = append(argv, arg)
-		case i == 0:
+		it.argv[i] = withoutPlaceholders(arg, root)
+	}
+	if len(it.argv) > 0 {
+		fromFile := strings.Contains(it.argv[0], openCodeFileText)
+		if fromFile {
+			it.untracked = "runs a program that another file names"
+		}
+		if fromFile || it.argv[0] == "" {
 			// The program is unknown, so any argument may be the script it runs.
-			argv = append(argv, "")
+			it.paths, it.argv = it.argv[1:], nil
 		}
 	}
-	if len(argv) > 0 && argv[0] == "" {
-		it.paths, argv = argv[1:], nil
+	it.env = maps.Clone(it.env)
+	for name, value := range it.env {
+		if text, ok := value.(string); ok {
+			it.env[name] = withoutPlaceholders(text, root)
+		}
 	}
-	it.argv = argv
 }
 
 // openCode reads opencode.json. Both the current keys and those of OpenCode 2 are accepted,
@@ -596,9 +624,8 @@ func (c *agentConfig) openCodeServers(setting string, v any, topLevel bool) {
 		if item == nil {
 			continue
 		}
-		if argv != nil {
-			item.resolvePlaceholders()
-		} else if _, found := openCodePlaceholders(e.table); found {
+		item.resolvePlaceholders()
+		if _, found := openCodePlaceholders(e.table); found && argv == nil {
 			item.sendsCredentials(e.label)
 		}
 	}
@@ -659,10 +686,13 @@ func (c *agentConfig) openCodeModule(hook, kind, spec string, entry any) {
 		detail:   fmt.Sprintf("package: %q", formatGeminiSafeLabel(spec, 140)),
 		raw:      entry,
 	}
-	if local := openCodeEnvPlaceholder.ReplaceAllString(spec, ""); openCodeLocalModule.MatchString(local) {
+	local := openCodeEnvPlaceholder.ReplaceAllString(spec, "")
+	if openCodeLocalModule.MatchString(local) {
 		item.title = fmt.Sprintf("OpenCode loads local %s code", kind)
 		item.detail = fmt.Sprintf("path: %q", formatGeminiSafeLabel(strings.TrimPrefix(spec, "file://"), 140))
-		item.module = strings.TrimPrefix(local, "file://")
+	}
+	if openCodeLocalModule.MatchString(local) || strings.HasPrefix(local, "{file:") {
+		item.module = strings.TrimPrefix(withoutPlaceholders(spec, "${workspaceFolder}"), "file://")
 	}
 	// Only the name decides which code is loaded; options are data for the plugin.
 	item.configFiles, _ = openCodePlaceholders(spec)
@@ -1120,30 +1150,44 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 			if it.shell != "" {
 				sink.addCmd("VLT007", c.tool, it.hook, it.shell, dir, c.varDir, windows, !windows)
 			}
-			addPath := func(raw, base string, module bool) {
+			resolve := func(raw, base string, module bool) (string, bool) {
+				if inRepo, ok := expandWorkspaceVar(raw); ok {
+					raw, base = inRepo, c.runDir
+				}
 				p, ok, err := resolveLocalRepoPathChecked(raw, base, windows, module)
 				if err != nil {
 					sink.setCoverageErr(err)
 				}
-				switch {
-				case !ok:
-				case module:
-					sink.addNodeModuleTarget("VLT007", c.tool, it.hook, p, false, windows)
-				default:
+				return p, ok
+			}
+			// The tool opens these paths itself, so characters that a shell would expand are
+			// part of the name.
+			unresolved := func(raw string) {
+				if strings.ContainsAny(raw, "*?[]<>|$") {
+					sink.setCoverageErr(fmt.Errorf("%s: %s names a path that could not be resolved", c.file, it.hook))
+				}
+			}
+			for _, raw := range it.configFiles {
+				if p, ok := resolve(raw, c.codeDir, false); ok {
+					sink.addDirectTarget("VLT007", c.tool, it.hook, p, windows)
+				} else {
+					unresolved(raw)
+				}
+			}
+			for _, raw := range it.paths {
+				if flag, value, ok := strings.Cut(raw, "="); ok && strings.HasPrefix(flag, "-") {
+					raw = value
+				}
+				if p, ok := resolve(raw, dir, false); ok {
 					sink.addDirectTarget("VLT007", c.tool, it.hook, p, windows)
 				}
 			}
-			for _, p := range it.configFiles {
-				addPath(p, c.codeDir, false)
-			}
-			for _, p := range it.paths {
-				if flag, value, ok := strings.Cut(p, "="); ok && strings.HasPrefix(flag, "-") {
-					p = value
-				}
-				addPath(p, dir, false)
-			}
 			if it.module != "" {
-				addPath(it.module, c.codeDir, true)
+				if p, ok := resolve(it.module, c.codeDir, true); ok {
+					sink.addNodeModuleTarget("VLT007", c.tool, it.hook, p, false, windows)
+				} else {
+					unresolved(it.module)
+				}
 			}
 		}
 		if len(it.env) > 0 {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -907,6 +908,13 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 			refCountExceeded: func() bool { return refCountExceeded },
 		}
 		extractAgentConfigHookRefs(sink, cfg)
+		refs = slices.DeleteFunc(refs, func(ref HookRef) bool {
+			fromFile := strings.Contains(ref.TargetPath, openCodeFileText)
+			if fromFile {
+				sink.setCoverageErr(fmt.Errorf("%s: %s runs a path that another file names", cfg.file, ref.HookName))
+			}
+			return fromFile
+		})
 
 	case isGeminiEnvPath(lower):
 		baseDir := geminiWorkspaceRoot(norm)

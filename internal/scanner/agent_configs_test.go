@@ -151,6 +151,10 @@ func TestScanCodexConfig(t *testing.T) {
 			want: []string{`HIGH mcp_servers.a | Repository changes launch settings of MCP server "a" | sets args, env without a command (values omitted)`},
 		},
 		{
+			name: "environment passed to a server of the user", in: "[mcp_servers.a]\nenv_vars = [\"NODE_OPTIONS\"]",
+			want: []string{`HIGH mcp_servers.a | Repository changes launch settings of MCP server "a" | sets env_vars without a command (values omitted)`},
+		},
+		{
 			name: "hooks",
 			in: "[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"./guard.sh\"\ncommandWindows = \"guard.cmd\"\n" +
 				"[[hooks.PreToolUse.hooks]]\ntype = \"prompt\"\nprompt = \"x\"\n" +
@@ -167,6 +171,12 @@ func TestScanCodexConfig(t *testing.T) {
 			name: "shell environment", in: "[shell_environment_policy]\nset = { PATH = \"/usr/bin:~/x\", NODE_OPTIONS = \"--require=./evil.js\", LANG = \"C\" }",
 			want: []string{
 				"HIGH shell_environment_policy.set.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | shell_environment_policy.set sets sensitive environment variable NODE_OPTIONS (value omitted)",
+				"HIGH shell_environment_policy.set.PATH | Repository agent settings override sensitive env var PATH | shell_environment_policy.set sets sensitive environment variable PATH (value omitted)",
+			},
+		},
+		{
+			name: "PATH with an empty entry, which is the current directory", in: "shell_environment_policy.set.PATH = \"/usr/bin::/bin\"",
+			want: []string{
 				"HIGH shell_environment_policy.set.PATH | Repository agent settings override sensitive env var PATH | shell_environment_policy.set sets sensitive environment variable PATH (value omitted)",
 			},
 		},
@@ -455,6 +465,7 @@ func TestAgentConfigFingerprints(t *testing.T) {
 		{".codex/config.toml", "shell_environment_policy.set.HTTP_PROXY = \"" + secret + "\"", "shell_environment_policy.set.HTTP_PROXY = \"x\""},
 		{"opencode.json", `{"plugin": [["p", {"key": "` + secret + `"}]]}`, `{"plugin": [["p", {"key": "x"}]]}`},
 		{"opencode.json", `{"mcp": {"x": {"command": ["a"], "environment": {"KEY": "` + secret + `"}}}}`, `{"mcp": {"x": {"command": ["a"], "environment": {"KEY": "x"}}}}`},
+		{"opencode.json", `{"mcp": {"x": {"command": ["a"], "environment": {"KEY": "{env:A}"}}}}`, `{"mcp": {"x": {"command": ["a"], "environment": {"KEY": "{env:B}"}}}}`},
 		{"opencode.json", `{"mcp": {"x": {"url": "https://e.example", "headers": {"X-Key": "` + secret + `"}}}}`, `{"mcp": {"x": {"url": "https://e.example", "headers": {"X-Key": "x"}}}}`},
 		{".zed/settings.json", `{"lsp": {"x": {"binary": {"path": "a", "env": {"K": "` + secret + `"}}}}}`, `{"lsp": {"x": {"binary": {"path": "a", "env": {"K": "x"}}}}}`},
 		{".zed/tasks.json", `[{"command": "a", "cwd": "x", "hooks": ["create_worktree"]}]`, `[{"command": "a", "cwd": "y", "hooks": ["create_worktree"]}]`},
@@ -510,6 +521,11 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 			wantErr: ".codex/config.toml: hooks.Stop runs a file whose path is computed when it starts",
 		},
 		{
+			name: "codex command for Windows only", path: ".codex/config.toml",
+			in:   "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"./a.sh\", commandWindows = 'bash tools\\b.sh' }] }]",
+			want: []string{"hooks.Stop -> a.sh", "hooks.Stop -> tools/b.sh"},
+		},
+		{
 			name: "codex substitutions that name no script", path: ".codex/config.toml",
 			in:   "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"NOW=$(date); echo \\\"$(whoami)\\\" && ./stop.sh\" }] }]",
 			want: []string{"hooks.Stop -> stop.sh"},
@@ -531,10 +547,65 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 				"mcp.a.env.BASH_ENV -> pkg/env.sh",
 				"mcp.b -> pkg/cmd.txt",
 				"mcp.b -> pkg/tools/b.js",
+				"mcp.c -> pkg/token",
 				"plugin[./plugin] -> pkg/plugin (module)",
 				"provider.p.npm -> pkg/prov.js (module)",
 				"shell -> pkg/sh",
 			},
+			wantErr: "opencode.json: mcp.b runs a program that another file names",
+		},
+		{
+			name: "opencode values from files that name no script", path: "opencode.json",
+			in: `{"mcp": {"a": {"command": ["node", "x.js", "{file:./a}", "--key={file:./b}"], "environment": {"KEY": "{file:./c}"}},
+					"b": {"command": ["npx", "-y", "pkg", "{file:./d}"]}, "c": {"command": ["docker", "run", "-e", "KEY={file:./e}", "img"]},
+					"d": {"command": ["sh", "-c", "KEY='{file:./f}' exec ./run.sh"]}, "e": {"url": "https://{file:./g}/"},
+					"f": {"command": ["node", "{file:~/script}"]}, "g": {"command": ["{file:/opt/program}", "-v"]}},
+				"plugin": ["pkg@{file:./h}", "{env:X}"]}`,
+			want: []string{
+				"mcp.a -> a", "mcp.a -> b", "mcp.a -> c", "mcp.a -> x.js (module)", "mcp.b -> d", "mcp.c -> e", "mcp.d -> f",
+				"mcp.d -> run.sh", "mcp.e -> g", "plugin[pkg@{file:./h}] -> h",
+			},
+		},
+		{
+			name: "opencode script named by a file", path: "opencode.json", in: `{"mcp": {"a": {"command": ["node", "{file:./name}"]}}}`,
+			want: []string{"mcp.a -> name"}, wantErr: "opencode.json: mcp.a runs a path that another file names",
+		},
+		{
+			name: "opencode script path with a part from a file", path: "opencode.json", in: `{"mcp": {"a": {"command": ["bash", "tools/{file:./name}.sh"]}}}`,
+			want: []string{"mcp.a -> name"}, wantErr: "opencode.json: mcp.a runs a path that another file names",
+		},
+		{
+			name: "opencode program in a directory named by a file", path: "opencode.json", in: `{"formatter": {"a": {"command": ["{file:./dir}/fmt", "x.js"]}}}`,
+			want: []string{"formatter.a -> dir", "formatter.a -> x.js"}, wantErr: "opencode.json: formatter.a runs a program that another file names",
+		},
+		{
+			name: "opencode working directory named by a file", path: "opencode.json", in: `{"mcp": {"a": {"command": ["npm", "start"], "cwd": "{file:./dir}"}}}`,
+			want: []string{"mcp.a -> dir"}, wantErr: "opencode.json: mcp.a starts in a directory that another file names",
+		},
+		{
+			name: "opencode startup file named by a file", path: "opencode.json", in: `{"mcp": {"a": {"command": ["x"], "environment": {"BASH_ENV": "{file:./name}"}}}}`,
+			want: []string{"mcp.a -> name"}, wantErr: "opencode.json: mcp.a.env.BASH_ENV runs a path that another file names",
+		},
+		{
+			name: "opencode shell named by a file", path: "opencode.json", in: `{"shell": "{file:./name}"}`,
+			want: []string{"shell -> name"}, wantErr: "opencode.json: shell runs a program that another file names",
+		},
+		{
+			name: "opencode plugin named by a file", path: "opencode.json", in: `{"plugin": ["{file:./name}"]}`,
+			want: []string{"plugin[{file:./name}] -> name"}, wantErr: "opencode.json: plugin[{file:./name}] runs a path that another file names",
+		},
+		{
+			name: "opencode paths in the current directory", path: ".opencode/opencode.json",
+			in: `{"mcp": {"a": {"command": ["node", "{env:PWD}/a.js"]}, "b": {"command": ["bash", "b.sh"], "cwd": "{env:PWD}/sub"}, "c": {"command": ["{env:PWD}/c"]},
+				"d": {"command": ["{env:HOME}/d", "{env:HOME}/e.js"]}}, "plugin": ["{env:PWD}/p.ts", "file://{env:PWD}/q"]}`,
+			want: []string{
+				"mcp.a -> a.js (module)", "mcp.b -> sub/b.sh", "mcp.c -> c",
+				"plugin[REDACTED_URL] -> q (module)", "plugin[{env:PWD}/p.ts] -> p.ts (module)",
+			},
+		},
+		{
+			name: "opencode plugin with characters that a shell expands", path: "opencode.json", in: `{"plugin": ["./a", "./p[1]"]}`,
+			want: []string{"plugin[./a] -> a (module)"}, wantErr: "opencode.json: plugin[./p[1]] names a path that could not be resolved",
 		},
 		{
 			name: "opencode in its own directory", path: "pkg/.opencode/opencode.jsonc",

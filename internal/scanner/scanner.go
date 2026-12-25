@@ -163,7 +163,6 @@ type RepoScanResult struct {
 }
 
 type scanJob struct {
-	absPath    string
 	relPath    string
 	isLockfile bool
 	maxBytes   int64

@@ -139,7 +139,7 @@ func scanHiddenUnicode(relPath string, data []byte) []finding.Finding {
 				zwMaxLine = zwLineCount
 			}
 			vsRun = 0
-		case isVariationSelector(r) && !(r == 0xFE0F && i > 0 && isEmojiPresentationBase(runes[i-1])):
+		case isVariationSelector(r) && !(i > 0 && isStandardVariationSequence(runes[i-1], r)):
 			vsRun++
 			vsTotal++
 			if vsLine == 0 {
@@ -638,7 +638,7 @@ func isEmojiBase(r rune) bool {
 	return unicode.Is(unicodeEmojiTable, r)
 }
 
-// ASCII digits, hash and star also take VS16 in keycap emoji.
+// ASCII digits, hash and star also take VS15 and VS16 in keycap emoji.
 func isEmojiPresentationBase(r rune) bool {
 	return isASCIIDigit(r) || r == '#' || r == '*' || isEmojiBase(r)
 }
@@ -822,4 +822,22 @@ func isJoinerScriptRune(r rune) bool {
 
 func isVariationSelector(r rune) bool {
 	return (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF)
+}
+
+// isStandardVariationSequence reports whether a selector picks a documented style of the
+// visible character directly before it: text (VS15) or emoji (VS16) style, or one of the
+// 14 math symbols that HTML named character references pair with VS1. Each selector needs
+// its own base, so the second selector in a row still counts.
+func isStandardVariationSequence(base, selector rune) bool {
+	switch selector {
+	case 0xFE0E, 0xFE0F:
+		return isEmojiPresentationBase(base)
+	case 0xFE00:
+		switch base {
+		case 0x2229, 0x222A, 0x2268, 0x2269, 0x228A, 0x228B, 0x2293, 0x2294,
+			0x22DA, 0x22DB, 0x2AAC, 0x2AAD, 0x2ACB, 0x2ACC:
+			return true
+		}
+	}
+	return false
 }

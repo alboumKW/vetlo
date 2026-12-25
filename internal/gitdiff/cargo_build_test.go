@@ -17,12 +17,14 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 		more    = evil + "fn more() {\n    let _ = std::process::Command::new(\"curl\").status();\n}\n"
 		comment = "// comment\n"
 		remove  = "\x00"
+		gitlink = "\x01" // a submodule that is not checked out
 	)
 	manifest := func(lines ...string) string {
 		return "[package]\nname = \"p\"\nversion = \"0.1.0\"\n" + strings.Join(lines, "\n") + "\n"
 	}
 	custom := manifest(`build = "tools/gen.rs"`)
 	oversized := custom + strings.Repeat("# padding\n", maxDiffFileBytes/9)
+	bigScript := ok + strings.Repeat("// padding\n", maxDiffFileBytes/10)
 
 	type tree map[string]string // a value starting with "->" is a symlink
 	cases := []struct {
@@ -49,6 +51,13 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 		{name: "outside the package, no extension", base: tree{"p/Cargo.toml": manifest(`build = "../shared/gen"`), "shared/gen": ok}, head: tree{"shared/gen": evil}, want: "VLT009 shared/gen"},
 		{name: "array", base: tree{"p/Cargo.toml": manifest(), "p/a.rs": ok, "p/b.rs": evil}, head: tree{"p/Cargo.toml": manifest(`build = ["a.rs", "b.rs"]`)}, want: "VLT009 p/b.rs"},
 		{name: "two manifests, one script", base: tree{"p/Cargo.toml": manifest(`build = "../gen.rs"`), "q/Cargo.toml": manifest(`build = "../gen.rs"`), "gen.rs": ok}, head: tree{"gen.rs": evil}, want: "VLT009 gen.rs"},
+		{name: "new crate reuses a build.rs", worktree: true, base: tree{"a/Cargo.toml": manifest(`build = "../build.rs"`), "build.rs": evil}, head: tree{"b/Cargo.toml": manifest(`build = "../build.rs"`)}},
+		{name: "new crate reuses a custom script", base: tree{"b/Cargo.toml": manifest(`build = "../shared/gen.rs"`), "shared/gen.rs": evil}, head: tree{"a/Cargo.toml": manifest(`build = "../shared/gen.rs"`)}},
+		{name: "new crate reuses the default script of a crate", base: tree{"a/Cargo.toml": manifest(), "a/build.rs": evil}, head: tree{"b/Cargo.toml": manifest(`build = "../a/build.rs"`)}},
+		{name: "new crate reuses a script that changes", base: tree{"a/Cargo.toml": manifest(`build = "../gen.rs"`), "gen.rs": evil}, head: tree{"b/Cargo.toml": manifest(`build = "../gen.rs"`), "gen.rs": more}, want: "VLT009 gen.rs"},
+		{name: "new crate names a script that is turned off", base: tree{"a/Cargo.toml": manifest("build = false"), "a/build.rs": evil}, head: tree{"b/Cargo.toml": manifest(`build = "../a/build.rs"`)}, want: "VLT009 a/build.rs"},
+		{name: "script too large to read", worktree: true, base: tree{"p/Cargo.toml": custom, "p/tools/gen.rs": ok}, head: tree{"p/tools/gen.rs": bigScript}, want: "VLT014 p/tools/gen.rs"},
+		{name: "script inside a submodule", base: tree{"p/Cargo.toml": manifest(), "sub": gitlink}, head: tree{"p/Cargo.toml": manifest(`build = "../sub/gen.rs"`)}, want: "VLT014 sub/gen.rs"},
 		{name: "path leaves the repository", base: tree{"p/Cargo.toml": manifest()}, head: tree{"p/Cargo.toml": manifest(`build = "../../gen.rs"`)}, want: "VLT014 p/Cargo.toml"},
 		{name: "old bad path moves to another line", base: tree{"p/Cargo.toml": manifest(`build = "../../gen.rs"`)}, head: tree{"p/Cargo.toml": manifest(`license = "MIT"`, `build = "../../gen.rs"`)}},
 		{name: "old bad path changes", base: tree{"p/Cargo.toml": manifest(`build = "../../gen.rs"`)}, head: tree{"p/Cargo.toml": manifest(`build = "../../other.rs"`)}, want: "VLT014 p/Cargo.toml"},
@@ -61,6 +70,7 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 		{name: "symlinked manifest, bad path added in its target", base: tree{"p/Cargo.toml": "->../m.toml", "m.toml": manifest()}, head: tree{"m.toml": manifest(`build = "../../gen.rs"`)}, want: "VLT014 p/Cargo.toml"},
 		{name: "symlinked manifest, script changed", worktree: true, base: tree{"p/Cargo.toml": "->../m.toml", "m.toml": custom, "p/tools/gen.rs": ok}, head: tree{"p/tools/gen.rs": evil}, want: "VLT009 p/tools/gen.rs"},
 		{name: "symlinked manifest, benign edit", base: tree{"p/Cargo.toml": "->../m.toml", "m.toml": custom, "p/tools/gen.rs": evil}, head: tree{"m.toml": custom + "links = \"z\"\n"}},
+		{name: "symlinked manifest, target too large to read", base: tree{"p/Cargo.toml": "->../m.toml", "m.toml": oversized, "a.txt": "1"}, head: tree{"a.txt": "2"}, want: "VLT014 p/Cargo.toml"},
 		{name: "symlinked manifest outside the repository", base: tree{"p/Cargo.toml": "->../../m.toml", "a.txt": "1"}, head: tree{"a.txt": "2"}, want: "VLT014 p/Cargo.toml"},
 		// A harmless case variant must not hide the file that a case-sensitive Cargo runs.
 		{name: "case variant is a symlinked directory", caseSensitive: true, base: tree{"p/Cargo.toml": manifest(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": ok, "p/tools": "->../shared", "shared/gen.rs": ok}, head: tree{"p/Tools/gen.rs": evil}, want: "VLT009 p/Tools/gen.rs"},
@@ -86,6 +96,13 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 				apply := func(files tree) {
 					for rel, content := range files {
 						p := filepath.Join(dir, filepath.FromSlash(rel))
+						if content == gitlink {
+							if err := os.Mkdir(p, 0o755); err != nil {
+								t.Fatal(err)
+							}
+							git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+","+rel)
+							continue
+						}
 						target, isLink := strings.CutPrefix(content, "->")
 						if !isLink && content != remove {
 							write(rel, content)

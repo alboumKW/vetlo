@@ -31,6 +31,7 @@ type cargoBuildDiff struct {
 
 	index    *repoFileIndex
 	selected []cargoSelection
+	inBase   map[string]bool // files that were already a build script in the base
 	covered  map[string]bool // files that have a VLT014 finding
 	out      []finding.Finding
 }
@@ -72,6 +73,7 @@ func (d *cargoBuildDiff) run(manifests []manifestQueueItem) []finding.Finding {
 		d.rx.links = safefs.NewLinkFinder(d.rx.repoDir)
 		defer d.rx.links.Close()
 	}
+	d.inBase = map[string]bool{}
 	d.covered = map[string]bool{}
 	for _, f := range d.reported {
 		if f.RuleID == "VLT014" {
@@ -151,6 +153,7 @@ func (d *cargoBuildDiff) selectScripts(manifest string, data, old []byte, change
 	}
 	for _, s := range scanner.ExtractCargoBuildScripts(manifest, data) {
 		if s.Implicit && !changed {
+			d.inBase[s.Path] = true // the per-file pass scans it when it changes
 			continue
 		}
 		isNew := changed && !slices.ContainsFunc(before, func(b scanner.CargoBuildScript) bool { return b.Path == s.Path })
@@ -237,16 +240,19 @@ func (d *cargoBuildDiff) scanSelected() {
 		files, relinked, unsafe := d.resolve(s.script)
 		s.isNew = s.isNew || relinked
 		if unsafe != "" && s.isNew {
-			d.cover(s.manifest, s.script, unsafe)
+			d.cover(s.manifest, path.Clean(s.script), unsafe)
 		}
 		for _, file := range files {
 			for dir := file; dir != "." && s.isNew; dir = path.Dir(dir) {
 				if d.submodules[dir] {
-					d.cover(s.manifest, s.script, "the script is inside a git submodule")
+					d.cover(s.manifest, path.Clean(s.script), "the script is inside a git submodule")
 				}
 			}
-			if !s.isNew && !d.modified[file] {
-				continue
+			if !s.isNew {
+				d.inBase[file] = true
+				if !d.modified[file] {
+					continue
+				}
 			}
 			use, ok := uses[file]
 			if !ok {
@@ -268,6 +274,10 @@ func (d *cargoBuildDiff) scanSelected() {
 	sort.Strings(files)
 	for _, file := range files {
 		use := uses[file]
+		use.isNew = use.isNew && !d.inBase[file]
+		if !use.isNew && !d.modified[file] {
+			continue
+		}
 		data, err := readFileAt(d.rx, d.head, file, maxDiffFileBytes)
 		if err != nil {
 			if !isFileMissing(err) { // Cargo cannot compile a missing script either

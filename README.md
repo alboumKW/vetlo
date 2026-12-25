@@ -196,11 +196,12 @@ An untrusted repository cannot suppress its own findings:
 
 ## Lockfiles, Reporting & Scope
 
-- **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9/v10, JSON lockfiles, and branch lockfiles `pnpm-lock.*.yaml`), `Cargo.lock` (v1-v4), `uv.lock`, `go.mod`, `go.work`.
+- **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9/v10, JSON lockfiles, and branch lockfiles `pnpm-lock.*.yaml`), `Cargo.lock` (v1-v4), `uv.lock`, `poetry.lock` (lock-version 1.x and 2.x), `go.mod`, `go.work`.
 - **Go replacements** — For a requirement in the same file, an exact-version `replace` takes precedence over an unversioned replacement. Vetlo records the selected remote target and skips local directories. It flags cross-path replacements as non-standard sources and excludes them from public lookups. Standalone remote replacements remain visible because a workspace member or transitive dependency may select them.
 - **uv artifacts** — A same-version diff reports files added or removed separately from digest changes. For a URL present on both sides, Vetlo still flags a changed or missing digest even if other wheels were added or removed.
+- **Poetry artifacts** — `poetry.lock` records file names and hashes, not URLs. A same-version diff reports added, removed, and re-hashed files. For packages from PyPI, online checks require each locked `sha256` to exist in that PyPI release; a package with an empty file list gets a version-level lookup only. Local directory packages in `poetry.lock` are skipped. Locks written by Poetry before 1.0 (`[metadata.hashes]`) fail closed as `VLT014` and must be regenerated with `poetry lock`.
 - **Online coverage** — If no packages qualify for public lookup, cooldown and OSV report `skipped` with a reason. This includes empty dependency diffs and scans containing only private packages.
-- **Detected as unsupported:** `yarn.lock`, `bun.lock`, `bun.lockb`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`.
+- **Detected as unsupported:** `yarn.lock`, `bun.lock`, `bun.lockb`, `Pipfile.lock`, `pdm.lock`.
 - **Output formats & check coverage:** `--format text` (default), `json`, `markdown`, `sarif` (2.1.0), plus `--markdown-out` and `--sarif-out`. Every report surfaces per-check coverage (`static`, `lockfiles`, `cooldown`, `osv` as `ran`, `skipped`, `partial`, or `failed`): `checks` in JSON, `Coverage:` in Markdown, header notes in Text, and `runs[0].properties.checks` plus `invocations[0].toolExecutionNotifications` in SARIF.
 - **Exit codes:** `0` pass, `1` blocking finding at or above `--fail-on`, `2` CLI or runtime error.
 

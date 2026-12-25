@@ -639,6 +639,37 @@ func TestCLICoveragePoliciesScopedApprovalsAndHookTargetOverride(t *testing.T) {
 	}
 }
 
+func TestCheckPoetryLockCoverage(t *testing.T) {
+	dir := t.TempDir()
+	const lock = "[[package]]\nname = \"six\"\nversion = \"1.17.0\"\nfiles = [\n    {file = \"six-1.17.0.tar.gz\", hash = \"sha256:aa\"},\n]\n\n[metadata]\nlock-version = \"2.1\"\n"
+	cfgPath := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"fail_on_unsupported_lockfile": true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, content, status string
+		code                  int
+	}{
+		{"supported", lock, "ran", 0},
+		{"malformed", strings.Replace(lock, "[metadata]", "[meta]", 1), "failed", 1},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "poetry.lock"), []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		if code := run([]string{"check", dir, "--offline", "--config", cfgPath, "--format", "json"}, &out, &errOut); code != tc.code {
+			t.Fatalf("%s: exited %d, want %d\n%s\n%s", tc.name, code, tc.code, out.String(), errOut.String())
+		}
+		var sum report.Summary
+		if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if got := sum.Checks["lockfiles"]; got.Status != tc.status {
+			t.Errorf("%s: got lockfiles coverage %+v, want %s", tc.name, got, tc.status)
+		}
+	}
+}
+
 func TestEffectiveVersionResolution(t *testing.T) {
 	if version != "dev" {
 		t.Fatalf("default version variable = %q, want dev", version)

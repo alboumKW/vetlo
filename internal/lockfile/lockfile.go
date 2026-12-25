@@ -19,6 +19,13 @@ const (
 	EcosystemGo    Ecosystem = "go"
 )
 
+// ArtifactFile is a locked distribution that the lockfile identifies by file name and hash
+// ("algorithm:digest"), without a URL.
+type ArtifactFile struct {
+	Name string
+	Hash string
+}
+
 type Package struct {
 	Ecosystem              Ecosystem
 	Name                   string
@@ -34,7 +41,9 @@ type Package struct {
 	MatchedBaseSameVersion bool
 	ArtifactURLs           []string
 	PrevArtifactURLs       []string
-	uvHashes               map[string][]string
+	ArtifactFiles          []ArtifactFile
+	PrevArtifactFiles      []ArtifactFile
+	uvHashes               map[string][]string // by artifact URL (uv.lock) or file name (poetry.lock)
 	prevUVHashes           map[string][]string
 	File                   string
 	NonStandardSource      bool
@@ -219,7 +228,7 @@ func IsSupportedLockfile(path string) bool {
 		return true
 	}
 	switch base {
-	case "package-lock.json", "npm-shrinkwrap.json", "cargo.lock", "uv.lock", "go.mod", "go.work":
+	case "package-lock.json", "npm-shrinkwrap.json", "cargo.lock", "uv.lock", "poetry.lock", "go.mod", "go.work":
 		return true
 	default:
 		return false
@@ -228,7 +237,7 @@ func IsSupportedLockfile(path string) bool {
 
 func IsUnsupportedLockfile(path string) bool {
 	switch strings.ToLower(filepath.Base(path)) {
-	case "yarn.lock", "bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock", "pdm.lock":
+	case "yarn.lock", "bun.lock", "bun.lockb", "pipfile.lock", "pdm.lock":
 		return true
 	default:
 		return false
@@ -265,6 +274,8 @@ func Parse(relPath string, data []byte) ([]Package, error) {
 			pkgs, err = parseCargoLock(norm, data)
 		case "uv.lock":
 			pkgs, err = parseUVLock(norm, data)
+		case "poetry.lock":
+			pkgs, err = parsePoetryLock(norm, data)
 		case "go.mod", "go.work":
 			pkgs, err = parseGoMod(norm, data)
 		default:
@@ -535,6 +546,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			if len(matchedBase.ArtifactURLs) > 0 {
 				p.PrevArtifactURLs = append([]string(nil), matchedBase.ArtifactURLs...)
 			}
+			p.PrevArtifactFiles = slices.Clone(matchedBase.ArtifactFiles)
 			if !stringSlicesEqual(matchedBase.ArtifactURLs, p.ArtifactURLs) && p.PrevVersion == "" {
 				p.PrevVersion = matchedBase.Version
 			}
@@ -572,7 +584,7 @@ func (p Package) IntegrityChanges() (changed, removed bool) {
 	if prev == "" || prev == current {
 		return false, false
 	}
-	// Packages without structured uv data use the original checksum comparison.
+	// Packages without structured uv or Poetry data use the original checksum comparison.
 	if p.prevUVHashes == nil || p.uvHashes == nil {
 		return current != "", current == ""
 	}
@@ -590,6 +602,30 @@ func (p Package) IntegrityChanges() (changed, removed bool) {
 		}
 	}
 	return changed, removed
+}
+
+// ArtifactFileChanges returns the sorted names of the files that were added to and removed from
+// an existing list while the version stayed the same. IntegrityChanges covers retained files.
+func (p Package) ArtifactFileChanges() (added, removed []string) {
+	if !p.MatchedBaseSameVersion || len(p.PrevArtifactFiles) == 0 {
+		return nil, nil
+	}
+	missing := func(files, from []ArtifactFile) []string {
+		skip := make(map[string]bool, len(from)+len(files))
+		for _, f := range from {
+			skip[f.Name] = true
+		}
+		var names []string
+		for _, f := range files {
+			if !skip[f.Name] {
+				skip[f.Name] = true
+				names = append(names, f.Name)
+			}
+		}
+		sort.Strings(names)
+		return names
+	}
+	return missing(p.ArtifactFiles, p.PrevArtifactFiles), missing(p.PrevArtifactFiles, p.ArtifactFiles)
 }
 
 func integrityAlgorithm(h string) string {

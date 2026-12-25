@@ -1,6 +1,8 @@
 package lockfile
 
 import (
+	"fmt"
+	"reflect"
 	"testing"
 )
 
@@ -89,6 +91,35 @@ func FuzzParseUVLock(f *testing.F) {
 		for _, p := range pkgs {
 			if p.Ecosystem != EcosystemPyPI {
 				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
+			}
+		}
+	})
+}
+
+func FuzzParsePoetryLock(f *testing.F) {
+	seeds := [][]byte{
+		[]byte("[[package]]\nname = \"six\"\nversion = \"1.17.0\"\nfiles = [\n    {file = \"six-1.17.0.tar.gz\", hash = \"sha256:abcd\"},\n]\n\n[package.dependencies]\n\"zope.event\" = \"*\"\n\n[metadata]\nlock-version = \"2.1\"\n"),
+		[]byte("[[package]]\nname = \"numpy\"\nversion = \"1.21.1\"\n\n[[package]]\nname = \"numpy\"\nversion = \"1.24.4\"\n\n[metadata]\nlock-version = \"1.1\"\n\n[metadata.files]\nnumpy = [\n    {file = \"numpy-1.21.1.zip\", hash = \"sha256:01\"},\n    {file = \"numpy-1.24.4-cp311-cp311-win32.whl\", hash = \"sha256:02\"},\n]\n"),
+		[]byte("[[package]]\nname = \"evil\"\nversion = \"1.0.0\"\nfiles = []\n\n[package.source]\ntype = \"git\"\nurl = \"https://evil.example/repo.git\"\nresolved_reference = \"abc\"\n\n[metadata]\nlock-version = \"2.0\"\n"),
+		[]byte("[[package]]\nname = \"six\"\nversion = \"1.17.0\"\n\n[[package.files]]\nfile = \"six-1.17.0.tar.gz\"\nhash = \"sha256:abcd\"\n\n[metadata]\nlock-version = \"2.0\"\n"),
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pkgs, err := parsePoetryLock("poetry.lock", data)
+		again, errAgain := parsePoetryLock("poetry.lock", data)
+		if !reflect.DeepEqual(pkgs, again) || fmt.Sprint(err) != fmt.Sprint(errAgain) {
+			t.Fatalf("non-deterministic parsePoetryLock on %q", data)
+		}
+		for _, p := range pkgs {
+			if p.Ecosystem != EcosystemPyPI {
+				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
+			}
+			for _, a := range p.ArtifactFiles {
+				if checkPoetryFile(a) != nil {
+					t.Fatalf("unchecked file entry %+v", a)
+				}
 			}
 		}
 	})

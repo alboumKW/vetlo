@@ -19,6 +19,13 @@ const (
 	EcosystemGo    Ecosystem = "go"
 )
 
+// ArtifactFile is a locked distribution that the lockfile identifies by file name and hash
+// ("algorithm:digest"), without a URL.
+type ArtifactFile struct {
+	Name string
+	Hash string
+}
+
 type Package struct {
 	Ecosystem              Ecosystem
 	Name                   string
@@ -28,14 +35,22 @@ type Package struct {
 	PrevSourceURL          string
 	DeclaredSource         string
 	PrevDeclaredSource     string
+	Index                  string // name of the package index that poetry.lock selects, in lower case
+	PrevIndex              string // set if the matched base entry selects another one
 	Integrity              string
 	PrevIntegrity          string
 	PrevVersion            string
 	MatchedBaseSameVersion bool
 	ArtifactURLs           []string
 	PrevArtifactURLs       []string
-	uvHashes               map[string][]string
+	ArtifactFiles          []ArtifactFile
+	PrevArtifactFiles      []ArtifactFile
+	uvHashes               map[string][]string // by artifact URL (uv.lock) or file name (poetry.lock)
 	prevUVHashes           map[string][]string
+	yarnFormat             string            // checksum format shared by the entries of one yarn.lock
+	yarnTarballSHA1        string            // sha1 fragment of a Yarn Classic URL
+	yarnUnlocked           []string          // sorted dependency patterns that one yarn.lock has no entry for
+	yarnPatched            map[string]string // Yarn Berry patch: locator to the checksum of its archive
 	File                   string
 	NonStandardSource      bool
 	SourceMismatch         bool
@@ -205,6 +220,9 @@ func (p Package) DiffKey() string {
 		fmt.Sprintf("%t", p.NonStandardSource),
 		fmt.Sprintf("%t", p.SourceMismatch),
 	}
+	if p.Index != "" {
+		parts = append(parts, p.Index)
+	}
 	if len(p.ArtifactURLs) > 0 {
 		cp := append([]string(nil), p.ArtifactURLs...)
 		sort.Strings(cp)
@@ -219,7 +237,7 @@ func IsSupportedLockfile(path string) bool {
 		return true
 	}
 	switch base {
-	case "package-lock.json", "npm-shrinkwrap.json", "cargo.lock", "uv.lock", "go.mod", "go.work":
+	case "package-lock.json", "npm-shrinkwrap.json", "cargo.lock", "uv.lock", "poetry.lock", "go.mod", "go.work", "yarn.lock":
 		return true
 	default:
 		return false
@@ -228,7 +246,7 @@ func IsSupportedLockfile(path string) bool {
 
 func IsUnsupportedLockfile(path string) bool {
 	switch strings.ToLower(filepath.Base(path)) {
-	case "yarn.lock", "bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock", "pdm.lock":
+	case "bun.lock", "bun.lockb", "pipfile.lock", "pdm.lock":
 		return true
 	default:
 		return false
@@ -265,8 +283,12 @@ func Parse(relPath string, data []byte) ([]Package, error) {
 			pkgs, err = parseCargoLock(norm, data)
 		case "uv.lock":
 			pkgs, err = parseUVLock(norm, data)
+		case "poetry.lock":
+			pkgs, err = parsePoetryLock(norm, data)
 		case "go.mod", "go.work":
 			pkgs, err = parseGoMod(norm, data)
+		case "yarn.lock":
+			pkgs, err = parseYarnLock(norm, data)
 		default:
 			return nil, fmt.Errorf("unsupported lockfile %s", relPath)
 		}
@@ -383,6 +405,27 @@ func effectiveComparableSource(p Package) string {
 	return ImplicitDefaultSource(p.Ecosystem)
 }
 
+func comparablePackageVersion(p Package) string {
+	if p.Ecosystem == EcosystemPyPI {
+		if _, eq, ok := canonicalizePEP440(p.Version); ok {
+			return eq
+		}
+	}
+	return p.Version
+}
+
+func samePackageVersion(a, b Package) bool {
+	if a.Version == b.Version {
+		return true
+	}
+	if a.Ecosystem == EcosystemPyPI && b.Ecosystem == EcosystemPyPI {
+		_, eqA, okA := canonicalizePEP440(a.Version)
+		_, eqB, okB := canonicalizePEP440(b.Version)
+		return okA && okB && eqA == eqB
+	}
+	return false
+}
+
 func stringSlicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -404,6 +447,7 @@ func stringSlicesEqual(a, b []string) bool {
 // resolved URL swaps (including implicit-registry transitions and duplicate installations),
 // and individual wheel/sdist URL swaps.
 func DiffAddedOrUpdated(base, head []Package) []Package {
+	base, head = comparableYarnChecksums(base, head)
 	baseSet := make(map[string]bool, len(base))
 	headSet := make(map[string]bool, len(head))
 	baseByInstall := make(map[string]Package, len(base))
@@ -425,6 +469,9 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			continue
 		}
 		nk := pkgNameKey(p)
+		if yarnClassicPinRetained(baseByName[nk], p) {
+			continue
+		}
 		headEff := effectiveComparableSource(p)
 		headDecl := strings.TrimSpace(p.DeclaredSource)
 		headInt := strings.TrimSpace(p.Integrity)
@@ -443,8 +490,9 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 				alreadyExistsAtSameVersion := false
 				for i := range prevs {
 					b := &prevs[i]
-					if b.Version == p.Version &&
+					if samePackageVersion(*b, p) &&
 						effectiveComparableSource(*b) == headEff &&
+						b.Index == p.Index &&
 						strings.TrimSpace(b.DeclaredSource) == headDecl &&
 						strings.TrimSpace(b.Integrity) == headInt &&
 						stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
@@ -453,34 +501,58 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 					}
 				}
 				if !alreadyExistsAtSameVersion {
-					// Reserve same-version swap matching for an identified transition against a
-					// displaced baseline entry (no longer present unchanged in head) so adding a
-					// new install path alongside untouched baseline entries never invents a swap.
+					// For lockfiles with InstallPath (e.g. nested node_modules), reserve same-version
+					// swap matching for a displaced baseline entry so adding a new install path
+					// alongside untouched entries never invents a swap. For lockfiles without
+					// InstallPath (e.g. poetry.lock), match any existing same-version baseline entry
+					// even when retained in head so duplicate entries cannot strip hashes, switch
+					// indexes, or swap hashes on a private registry silently.
 					var displacedSameVer *Package
+					var displacedSameVerExactSrc *Package
+					var anySameVer *Package
+					var anySameVerExactSrc *Package
 					var displacedDiffVer *Package
 					var anyDiffVer *Package
 					for i := range prevs {
 						b := &prevs[i]
 						baseEff := effectiveComparableSource(*b)
-						if baseEff == headEff && strings.TrimSpace(b.DeclaredSource) == headDecl && strings.TrimSpace(b.Integrity) == headInt && stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
+						if baseEff == headEff && b.Index == p.Index && strings.TrimSpace(b.DeclaredSource) == headDecl && strings.TrimSpace(b.Integrity) == headInt && stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
 							continue
 						}
+						sameV := samePackageVersion(*b, p)
+						sameSrc := baseEff == headEff && b.Index == p.Index
 						displaced := !headSet[b.DiffKey()]
 						if displaced {
-							if b.Version == p.Version {
+							if sameV {
 								if displacedSameVer == nil {
 									displacedSameVer = b
+								}
+								if sameSrc && displacedSameVerExactSrc == nil {
+									displacedSameVerExactSrc = b
 								}
 							} else if displacedDiffVer == nil {
 								displacedDiffVer = b
 							}
-						} else if b.Version != p.Version && anyDiffVer == nil {
+						} else if sameV {
+							if anySameVer == nil {
+								anySameVer = b
+							}
+							if sameSrc && anySameVerExactSrc == nil {
+								anySameVerExactSrc = b
+							}
+						} else if anyDiffVer == nil {
 							anyDiffVer = b
 						}
 					}
 					switch {
+					case displacedSameVerExactSrc != nil:
+						matchedBase = displacedSameVerExactSrc
 					case displacedSameVer != nil:
 						matchedBase = displacedSameVer
+					case p.InstallPath == "" && anySameVerExactSrc != nil:
+						matchedBase = anySameVerExactSrc
+					case p.InstallPath == "" && anySameVer != nil:
+						matchedBase = anySameVer
 					case displacedDiffVer != nil:
 						matchedBase = displacedDiffVer
 					case p.InstallPath == "" && anyDiffVer != nil:
@@ -493,8 +565,8 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 						for i := range prevs {
 							b := &prevs[i]
 							baseInt := strings.TrimSpace(b.Integrity)
-							if b.Version == p.Version && effectiveComparableSource(*b) == headEff &&
-								baseInt != "" && baseInt != headInt && sameIntegrityAlgorithm(baseInt, headInt) {
+							if samePackageVersion(*b, p) && effectiveComparableSource(*b) == headEff &&
+								baseInt != "" && baseInt != headInt && integrityKind(*b) == integrityKind(p) {
 								matchedBase = b
 								break
 							}
@@ -504,7 +576,8 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			}
 		}
 		if matchedBase != nil {
-			if matchedBase.Version == p.Version {
+			sameMatchedVer := samePackageVersion(*matchedBase, p)
+			if sameMatchedVer {
 				p.MatchedBaseSameVersion = true
 				p.PrevVersion = matchedBase.Version
 			}
@@ -512,6 +585,9 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			if baseEff != headEff {
 				p.PrevSourceURL = baseEff
 				p.PrevVersion = matchedBase.Version
+			}
+			if matchedBase.Index != p.Index {
+				p.PrevIndex = matchedBase.Index
 			}
 			baseDecl := strings.TrimSpace(matchedBase.DeclaredSource)
 			headDecl := strings.TrimSpace(p.DeclaredSource)
@@ -525,7 +601,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 				}
 			}
 			baseInt := strings.TrimSpace(matchedBase.Integrity)
-			if baseInt != "" && baseInt != headInt && (headInt != "" || matchedBase.Version == p.Version) {
+			if baseInt != "" && baseInt != headInt && (headInt != "" || sameMatchedVer) {
 				p.PrevIntegrity = baseInt
 				p.prevUVHashes = matchedBase.uvHashes
 				if p.PrevVersion == "" {
@@ -535,6 +611,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			if len(matchedBase.ArtifactURLs) > 0 {
 				p.PrevArtifactURLs = append([]string(nil), matchedBase.ArtifactURLs...)
 			}
+			p.PrevArtifactFiles = slices.Clone(matchedBase.ArtifactFiles)
 			if !stringSlicesEqual(matchedBase.ArtifactURLs, p.ArtifactURLs) && p.PrevVersion == "" {
 				p.PrevVersion = matchedBase.Version
 			}
@@ -549,7 +626,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 		if hi == "" {
 			continue
 		}
-		k := pkgNameKey(added[i]) + "\x00" + added[i].Version + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityAlgorithm(hi)
+		k := pkgNameKey(added[i]) + "\x00" + comparablePackageVersion(added[i]) + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityKind(added[i])
 		if idx, ok := seenAddedInt[k]; ok {
 			prev := strings.TrimSpace(added[idx].Integrity)
 			if prev != hi && added[i].PrevIntegrity == "" {
@@ -562,7 +639,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			seenAddedInt[k] = i
 		}
 	}
-	return Deduplicate(added)
+	return Deduplicate(append(added, yarnPatchedChecksumChanges(base, head)...))
 }
 
 // IntegrityChanges compares existing digests independently of artifact additions
@@ -572,7 +649,7 @@ func (p Package) IntegrityChanges() (changed, removed bool) {
 	if prev == "" || prev == current {
 		return false, false
 	}
-	// Packages without structured uv data use the original checksum comparison.
+	// Packages without structured uv or Poetry data use the original checksum comparison.
 	if p.prevUVHashes == nil || p.uvHashes == nil {
 		return current != "", current == ""
 	}
@@ -592,6 +669,30 @@ func (p Package) IntegrityChanges() (changed, removed bool) {
 	return changed, removed
 }
 
+// ArtifactFileChanges returns the sorted names of the files that were added to and removed from
+// an existing list while the version stayed the same. IntegrityChanges covers retained files.
+func (p Package) ArtifactFileChanges() (added, removed []string) {
+	if !p.MatchedBaseSameVersion || len(p.PrevArtifactFiles) == 0 {
+		return nil, nil
+	}
+	missing := func(files, from []ArtifactFile) []string {
+		skip := make(map[string]bool, len(from)+len(files))
+		for _, f := range from {
+			skip[f.Name] = true
+		}
+		var names []string
+		for _, f := range files {
+			if !skip[f.Name] {
+				skip[f.Name] = true
+				names = append(names, f.Name)
+			}
+		}
+		sort.Strings(names)
+		return names
+	}
+	return missing(p.ArtifactFiles, p.PrevArtifactFiles), missing(p.PrevArtifactFiles, p.ArtifactFiles)
+}
+
 func integrityAlgorithm(h string) string {
 	fields := strings.Fields(strings.TrimSpace(h))
 	if len(fields) == 0 {
@@ -604,10 +705,13 @@ func integrityAlgorithm(h string) string {
 	return "raw"
 }
 
-func sameIntegrityAlgorithm(a, b string) bool {
-	aa := integrityAlgorithm(a)
-	ab := integrityAlgorithm(b)
-	return aa != "" && aa == ab
+// integrityKind says which packages have comparable digests. A list of locked files starts with
+// a file name instead of an algorithm.
+func integrityKind(p Package) string {
+	if len(p.ArtifactFiles) > 0 {
+		return "files"
+	}
+	return integrityAlgorithm(p.Integrity)
 }
 
 // IsURIReference reports whether s is a URL ("://" or leading "//") or an RFC 3986

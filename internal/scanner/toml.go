@@ -16,9 +16,9 @@ const maxTOMLNodes = 20000
 // source text is kept in a distinct type that callers cannot mistake for a string.
 type tomlScalar string
 
-// tomlTable is a table that later headers or dotted keys may still extend. Inline tables are
+// tomlTableNode is a table that later headers or dotted keys may still extend. Inline tables are
 // closed as soon as they end, so they are stored as a plain map[string]any instead.
-type tomlTable struct {
+type tomlTableNode struct {
 	values map[string]any
 	// How the table came to exist decides what may extend it: [a.b] leaves "a" implicit, and
 	// a header or dotted key may define it once later. Tables made by dotted keys are never
@@ -36,7 +36,7 @@ const (
 
 // tomlTableArray is an array built from [[name]] headers. Static arrays are plain []any.
 type tomlTableArray struct {
-	tables []*tomlTable
+	tables []*tomlTableNode
 }
 
 type tomlParser struct {
@@ -67,11 +67,11 @@ func decodeTOMLTree(data []byte) (map[string]any, error) {
 	return root.plain(), nil
 }
 
-func (t *tomlTable) plain() map[string]any {
+func (t *tomlTableNode) plain() map[string]any {
 	out := make(map[string]any, len(t.values))
 	for k, v := range t.values {
 		switch x := v.(type) {
-		case *tomlTable:
+		case *tomlTableNode:
 			out[k] = x.plain()
 		case *tomlTableArray:
 			items := make([]any, len(x.tables))
@@ -86,8 +86,8 @@ func (t *tomlTable) plain() map[string]any {
 	return out
 }
 
-func (p *tomlParser) document() (*tomlTable, error) {
-	root := &tomlTable{values: map[string]any{}, origin: tomlHeader}
+func (p *tomlParser) document() (*tomlTableNode, error) {
+	root := &tomlTableNode{values: map[string]any{}, origin: tomlHeader}
 	cur, depth := root, 0
 	for {
 		if err := p.skipBlank(); err != nil {
@@ -160,7 +160,7 @@ func (p *tomlParser) countNode() error {
 }
 
 // header parses [a.b] or [[a.b]] and returns the table that the following keys belong to.
-func (p *tomlParser) header(root *tomlTable) (*tomlTable, int, error) {
+func (p *tomlParser) header(root *tomlTableNode) (*tomlTableNode, int, error) {
 	p.pos++
 	isArray := p.pos < len(p.s) && p.s[p.pos] == '['
 	closing := "]"
@@ -184,7 +184,7 @@ func (p *tomlParser) header(root *tomlTable) (*tomlTable, int, error) {
 			if cur, err = p.newTable(cur, part, tomlImplicit); err != nil {
 				return nil, 0, err
 			}
-		case *tomlTable:
+		case *tomlTableNode:
 			cur = x
 		case *tomlTableArray:
 			cur = x.tables[len(x.tables)-1]
@@ -203,7 +203,7 @@ func (p *tomlParser) header(root *tomlTable) (*tomlTable, int, error) {
 		cur.values[last] = arr
 		cur, err = p.appendTable(arr)
 		return cur, len(key), err
-	case *tomlTable:
+	case *tomlTableNode:
 		if !isArray && x.origin == tomlImplicit {
 			x.origin = tomlHeader
 			return x, len(key), nil
@@ -217,26 +217,26 @@ func (p *tomlParser) header(root *tomlTable) (*tomlTable, int, error) {
 	return nil, 0, errors.New("table is defined twice")
 }
 
-func (p *tomlParser) newTable(parent *tomlTable, name string, origin tomlOrigin) (*tomlTable, error) {
+func (p *tomlParser) newTable(parent *tomlTableNode, name string, origin tomlOrigin) (*tomlTableNode, error) {
 	if err := p.countNode(); err != nil {
 		return nil, err
 	}
-	t := &tomlTable{values: map[string]any{}, origin: origin}
+	t := &tomlTableNode{values: map[string]any{}, origin: origin}
 	parent.values[name] = t
 	return t, nil
 }
 
-func (p *tomlParser) appendTable(arr *tomlTableArray) (*tomlTable, error) {
+func (p *tomlParser) appendTable(arr *tomlTableArray) (*tomlTableNode, error) {
 	if err := p.countNode(); err != nil {
 		return nil, err
 	}
-	t := &tomlTable{values: map[string]any{}, origin: tomlHeader}
+	t := &tomlTableNode{values: map[string]any{}, origin: tomlHeader}
 	arr.tables = append(arr.tables, t)
 	return t, nil
 }
 
 // keyValue parses `a.b = value` into table. depth is the nesting depth of table itself.
-func (p *tomlParser) keyValue(table *tomlTable, depth int) error {
+func (p *tomlParser) keyValue(table *tomlTableNode, depth int) error {
 	key, err := p.key(depth)
 	if err != nil {
 		return err
@@ -252,7 +252,7 @@ func (p *tomlParser) keyValue(table *tomlTable, depth int) error {
 			if table, err = p.newTable(table, part, tomlDotted); err != nil {
 				return err
 			}
-		case *tomlTable:
+		case *tomlTableNode:
 			if x.origin != tomlDotted && x.origin != tomlImplicit {
 				return errors.New("dotted key extends a table defined elsewhere")
 			}
@@ -359,7 +359,7 @@ func (p *tomlParser) array(depth int) (any, error) {
 
 func (p *tomlParser) inlineTable(depth int) (any, error) {
 	p.pos++
-	t := &tomlTable{values: map[string]any{}}
+	t := &tomlTableNode{values: map[string]any{}}
 	for {
 		if err := p.skipBlank(); err != nil {
 			return nil, err

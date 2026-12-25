@@ -78,14 +78,10 @@ func scanVSCodeTasks(relPath string, data []byte) []finding.Finding {
 	return folderOpenTaskFindingsWithSettings(relPath, normRoot, nil)
 }
 
-// folderOpenTaskFindings reports every actual VS Code task definition whose runOptions.runOn
-// is folderOpen. Both automatic-task discovery and dependency indexing share the same direct
-// task-array enumeration and unified dependency resolver (label, identifier, and structured
-// task identifiers) so nested settings/inputs objects never produce false positives.
-func folderOpenTaskFindings(relPath string, doc any) []finding.Finding {
-	return folderOpenTaskFindingsWithSettings(relPath, doc, nil)
-}
-
+// folderOpenTaskFindingsWithSettings reports every actual VS Code task definition whose
+// runOptions.runOn is folderOpen. Both automatic-task discovery and dependency indexing share
+// the same direct task-array enumeration and unified dependency resolver (label, identifier, and
+// structured task identifiers) so nested settings/inputs objects never produce false positives.
 func folderOpenTaskFindingsWithSettings(relPath string, doc any, settingsCache *vsCodeSettingsCache) []finding.Finding {
 	allTasks := enumerateVSCodeTasks(doc)
 	var seedIndices []int

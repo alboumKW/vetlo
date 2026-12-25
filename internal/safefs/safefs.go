@@ -3,6 +3,7 @@ package safefs
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -52,4 +53,22 @@ func splitRelPath(rel string) ([]string, error) {
 		}
 	}
 	return parts, nil
+}
+
+// SameFile reports whether two paths inside d open one regular file, as different spellings
+// of a name do on a case-insensitive filesystem.
+func (d *Dir) SameFile(a, b string) bool {
+	var infos [2]fs.FileInfo
+	for i, rel := range []string{a, b} {
+		f, err := d.OpenFileReadOnly(rel)
+		if err != nil {
+			return false
+		}
+		infos[i], err = f.Stat()
+		_ = f.Close()
+		if err != nil {
+			return false
+		}
+	}
+	return os.SameFile(infos[0], infos[1])
 }

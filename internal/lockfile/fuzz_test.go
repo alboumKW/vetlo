@@ -1,6 +1,9 @@
 package lockfile
 
 import (
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -51,6 +54,39 @@ func FuzzParsePNPMLock(f *testing.F) {
 	})
 }
 
+func FuzzParseYarnLock(f *testing.F) {
+	sum := strings.Repeat("a", 128)
+	for _, s := range []string{
+		"# yarn lockfile v1\n\n\nchalk@^5.0.0, \"c@npm:chalk@^5.0.0\":\n  version \"5.3.0\"\n  resolved \"https://registry.yarnpkg.com/chalk/-/chalk-5.3.0.tgz#71a831146ee02732b4a61d2d3c11204564753454\"\n  integrity sha512-abc==\n  dependencies:\n    ms \"^2.1.3\"\n",
+		"\"x@git+ssh://git@github.com/o/x.git\":\n  version \"1.0.0\"\n  resolved \"git+ssh://git@github.com/o/x.git#71a831146ee02732b4a61d2d3c11204564753454\"\n\n\"y@link:./y\":\n  version \"0.0.0\"\n  uid \"\"\n",
+		"__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"chalk@npm:^5.0.0, c@npm:chalk@^5.0.0\":\n  version: 5.3.0\n  resolution: \"chalk@npm:5.3.0\"\n  checksum: 10c0/" + sum + "\n  dependenciesMeta:\n    ms:\n      optional: true\n  languageName: node\n  linkType: hard\n",
+		"__metadata:\n  version: 6\n  cacheKey: 8\n\n\"ms@patch:ms@^2.0.0#./ms.patch\":\n  version: 2.1.3\n  resolution: \"ms@patch:ms@npm%3A2.1.3#./ms.patch::version=2.1.3&hash=b5f058\"\n  checksum: " + sum + "\n\n? \"x@https://evil.example/x.tgz\"\n:\n  version: 1.0.0\n  resolution: \"x@https://evil.example/x.tgz\"\n",
+		"__metadata:\n  version: 8\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n<<<<<<< HEAD\n=======\n>>>>>>> x\n",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pkgs, err := parseYarnLock("yarn.lock", data)
+		if err != nil {
+			return
+		}
+		for _, p := range pkgs {
+			if p.Ecosystem != EcosystemNPM {
+				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
+			}
+			if p.Name == "" || p.Version == "" {
+				t.Fatalf("package without an identity: %+v", p)
+			}
+			if !p.NonStandardSource && !npmRegistryNameRE.MatchString(p.Name) {
+				t.Fatalf("standard package with an invalid name %q", p.Name)
+			}
+		}
+		if added := DiffAddedOrUpdated(pkgs, pkgs); len(added) != 0 {
+			t.Fatalf("a lockfile differs from itself: %+v", added)
+		}
+	})
+}
+
 func FuzzParseCargoLock(f *testing.F) {
 	seeds := [][]byte{
 		[]byte("version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"deadbeef\"\n"),
@@ -89,6 +125,35 @@ func FuzzParseUVLock(f *testing.F) {
 		for _, p := range pkgs {
 			if p.Ecosystem != EcosystemPyPI {
 				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
+			}
+		}
+	})
+}
+
+func FuzzParsePoetryLock(f *testing.F) {
+	seeds := [][]byte{
+		[]byte("[[package]]\nname = \"six\"\nversion = \"1.17.0\"\nfiles = [\n    {file = \"six-1.17.0.tar.gz\", hash = \"sha256:abcd\"},\n]\n\n[package.dependencies]\n\"zope.event\" = \"*\"\n\n[metadata]\nlock-version = \"2.1\"\n"),
+		[]byte("[[package]]\nname = \"numpy\"\nversion = \"1.21.1\"\n\n[[package]]\nname = \"numpy\"\nversion = \"1.24.4\"\n\n[metadata]\nlock-version = \"1.1\"\n\n[metadata.files]\nnumpy = [\n    {file = \"numpy-1.21.1.zip\", hash = \"sha256:01\"},\n    {file = \"numpy-1.24.4-cp311-cp311-win32.whl\", hash = \"sha256:02\"},\n]\n"),
+		[]byte("[[package]]\nname = \"evil\"\nversion = \"1.0.0\"\nfiles = []\n\n[package.source]\ntype = \"git\"\nurl = \"https://evil.example/repo.git\"\nresolved_reference = \"abc\"\n\n[metadata]\nlock-version = \"2.0\"\n"),
+		[]byte("[[package]]\nname = \"six\"\nversion = \"1.17.0\"\n\n[[package.files]]\nfile = \"six-1.17.0.tar.gz\"\nhash = \"sha256:abcd\"\n\n[metadata]\nlock-version = \"2.0\"\n"),
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pkgs, err := parsePoetryLock("poetry.lock", data)
+		again, errAgain := parsePoetryLock("poetry.lock", data)
+		if !reflect.DeepEqual(pkgs, again) || fmt.Sprint(err) != fmt.Sprint(errAgain) {
+			t.Fatalf("non-deterministic parsePoetryLock on %q", data)
+		}
+		for _, p := range pkgs {
+			if p.Ecosystem != EcosystemPyPI {
+				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
+			}
+			for _, a := range p.ArtifactFiles {
+				if checkPoetryFile(a) != nil {
+					t.Fatalf("unchecked file entry %+v", a)
+				}
 			}
 		}
 	})

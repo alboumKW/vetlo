@@ -281,8 +281,12 @@ func parsePyPIArtifactSHA256Map(integrity string) (map[string]string, map[string
 	return shaByURL, conflicted
 }
 
+func hasLockedArtifacts(p lockfile.Package) bool {
+	return len(p.ArtifactURLs) > 0 || len(p.ArtifactFiles) > 0
+}
+
 func pypiLockedArtifacts(p lockfile.Package) ([]pypiLockedArtifact, int) {
-	if p.Ecosystem != lockfile.EcosystemPyPI || len(p.ArtifactURLs) == 0 {
+	if p.Ecosystem != lockfile.EcosystemPyPI || !hasLockedArtifacts(p) {
 		return nil, 0
 	}
 	shaByURL, conflicted := parsePyPIArtifactSHA256Map(p.Integrity)
@@ -309,8 +313,28 @@ func pypiLockedArtifacts(p lockfile.Package) ([]pypiLockedArtifact, int) {
 			})
 		}
 	}
+	// Without a URL only the digest can match a file on PyPI, so an entry that has no sha256
+	// cannot be verified.
+	seenFiles := make(map[lockfile.ArtifactFile]bool, len(p.ArtifactFiles))
+	for _, f := range p.ArtifactFiles {
+		digest, ok := strings.CutPrefix(strings.ToLower(f.Hash), "sha256:")
+		if !ok || !isValidSHA256Hex(digest) {
+			invalidCount++
+			continue
+		}
+		if !seenFiles[f] {
+			seenFiles[f] = true
+			arts = append(arts, pypiLockedArtifact{Label: redactVersion(f.Name), SHA256: digest})
+		}
+	}
 	sort.Slice(arts, func(i, j int) bool {
-		return arts[i].NormURL < arts[j].NormURL
+		if arts[i].NormURL != arts[j].NormURL {
+			return arts[i].NormURL < arts[j].NormURL
+		}
+		if arts[i].Label != arts[j].Label {
+			return arts[i].Label < arts[j].Label
+		}
+		return arts[i].SHA256 < arts[j].SHA256
 	})
 	return arts, invalidCount
 }
@@ -318,7 +342,8 @@ func pypiLockedArtifacts(p lockfile.Package) ([]pypiLockedArtifact, int) {
 // pypiLockedArtifactMatchesItem strictly matches a locked PyPI artifact against a
 // PyPI JSON url entry by exact normalized https:// URL equality (rejecting if both
 // carry conflicting sha256 digests) or verified sha256 digest equality when p.Integrity
-// binds url=sha256:... for that locked URL. It never matches by filename alone.
+// binds url=sha256:... for that locked URL. It never matches by filename alone, so an
+// artifact locked without a URL matches by digest only.
 func pypiLockedArtifactMatchesItem(locked pypiLockedArtifact, item pypiReleaseURLItem) bool {
 	itemNormURL, _, itemURLOK := normalizePyPIArtifactURL(item.URL)
 	itemSHA := strings.ToLower(strings.TrimSpace(item.Digests.SHA256))
@@ -338,7 +363,7 @@ func pypiLockedArtifactMatchesItem(locked pypiLockedArtifact, item pypiReleaseUR
 }
 
 func (c *Client) needsPyPIArtifactVerification(p lockfile.Package) bool {
-	if p.Ecosystem != lockfile.EcosystemPyPI || len(p.ArtifactURLs) == 0 {
+	if p.Ecosystem != lockfile.EcosystemPyPI || !hasLockedArtifacts(p) {
 		return false
 	}
 	if c.registryURLUnmockedInTest(lockfile.EcosystemPyPI) {
@@ -364,11 +389,14 @@ func (c *Client) publishLookupKey(p lockfile.Package) string {
 		}
 		parts := make([]string, 0, len(arts))
 		for _, a := range arts {
-			if a.SHA256 != "" {
-				parts = append(parts, a.NormURL+"#sha256="+a.SHA256)
-			} else {
-				parts = append(parts, a.NormURL)
+			id := a.NormURL
+			if id == "" {
+				id = a.Label
 			}
+			if a.SHA256 != "" {
+				id += "#sha256=" + a.SHA256
+			}
+			parts = append(parts, id)
 		}
 		return p.Key() + "|artifacts=" + strings.Join(parts, ",")
 	}
@@ -400,9 +428,11 @@ func (c *Client) fetchPublishTimes(ctx context.Context, pkgs []lockfile.Package,
 		if c.needsPyPIArtifactVerification(p) {
 			_, invalidCount := pypiLockedArtifacts(p)
 			if invalidCount > 0 {
-				result[key] = publishTimeInfo{
-					UnverifiedCause: "locked PyPI artifact URL is invalid or has conflicting digest to verify on PyPI",
+				cause := "locked PyPI artifact URL is invalid or has conflicting digest to verify on PyPI"
+				if len(p.ArtifactFiles) > 0 {
+					cause = "locked PyPI artifact has no valid sha256 digest to verify on PyPI"
 				}
+				result[key] = publishTimeInfo{UnverifiedCause: cause}
 				continue
 			}
 			// Always query PyPI JSON on each online scan (never short-circuiting on c.Cache)
@@ -1402,7 +1432,7 @@ func (c *Client) inspectSingleRecentPackage(ctx context.Context, p lockfile.Pack
 			return recentPackageRisk{}
 		}
 		risk := recentPackageRisk{Inspected: true}
-		if len(p.ArtifactURLs) > 0 {
+		if hasLockedArtifacts(p) {
 			lockedArts, invalidCount := pypiLockedArtifacts(p)
 			if invalidCount > 0 || len(lockedArts) == 0 {
 				risk.HighRisk = true

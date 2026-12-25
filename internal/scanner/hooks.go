@@ -208,15 +208,6 @@ func nodeRuntimeFlagTakesArg(runtime, flag string) bool {
 	return false
 }
 
-func hasBunFileExt(tok string) bool {
-	switch strings.ToLower(path.Ext(strings.ReplaceAll(tok, `\`, "/"))) {
-	case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node":
-		return true
-	default:
-		return false
-	}
-}
-
 func isRelativeNodeModuleSpecifier(raw string, windowsSep bool) bool {
 	if raw == "." || raw == ".." || strings.HasPrefix(raw, "./") || strings.HasPrefix(raw, "../") {
 		return true
@@ -2309,10 +2300,6 @@ type vsCodeTaskVariant struct {
 	shellExec        string
 }
 
-func resolveVSCodeTaskVariants(topContainer, task map[string]any, wsRoot string) ([]vsCodeTaskVariant, error) {
-	return resolveVSCodeTaskVariantsWithWS(topContainer, task, wsRoot, wsRoot)
-}
-
 func resolveVSCodeTaskVariantsWithWS(topContainer, task map[string]any, baseDir, wsRoot string) ([]vsCodeTaskVariant, error) {
 	extractCWD := func(m map[string]any) string {
 		if m == nil {
@@ -2505,10 +2492,6 @@ func structuredCommandAndArgs(cmdVal, argsVal any, execForm bool) ([]string, boo
 		}
 	}
 	return out, len(out) > 0
-}
-
-func resolveEffectiveBaseDir(cwdRaw, wsRoot string, windowsSep bool) (string, error) {
-	return resolveEffectiveBaseDirWithWS(cwdRaw, wsRoot, wsRoot, windowsSep)
 }
 
 func resolveEffectiveBaseDirWithWS(cwdRaw, baseDir, wsRoot string, windowsSep bool) (string, error) {
@@ -3047,16 +3030,6 @@ func isLocalExecutablePath(tok string, windowsSep bool) bool {
 		return true
 	}
 	if windowsSep && (strings.HasPrefix(tok, `.\`) || strings.HasPrefix(tok, `..\`) || strings.Contains(tok, `\`)) {
-		return true
-	}
-	return false
-}
-
-func isExplicitRelativePath(tok string, windowsSep bool) bool {
-	if strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") {
-		return true
-	}
-	if windowsSep && (strings.HasPrefix(tok, `.\`) || strings.HasPrefix(tok, `..\`)) {
 		return true
 	}
 	return false

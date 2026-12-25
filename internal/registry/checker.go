@@ -286,6 +286,36 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			}
 		}
 
+		// Files that a lockfile lists by name only (poetry.lock). They get one finding per
+		// direction, since a relock can add a dozen wheels at once. If the source changed too,
+		// that finding below covers them.
+		if sameVer && !hasSwap {
+			added, removed := p.ArtifactFileChanges()
+			for _, change := range []struct {
+				files         []string
+				title, detail string
+			}{
+				{added, "changed", "new artifact file(s) added/swapped while version stayed %s: %s"},
+				{removed, "removed", "artifact file(s) removed while version stayed %s (may change selected wheel or sdist): %s"},
+			} {
+				if len(change.files) == 0 {
+					continue
+				}
+				findings = append(findings, finding.Finding{
+					RuleID:    "VLT004",
+					Severity:  finding.SeverityCritical,
+					Title:     fmt.Sprintf("Package artifact %s for %s@%s (version unchanged): %d file(s)", change.title, safeName, safeVer, len(change.files)),
+					Detail:    fmt.Sprintf(change.detail, safeVer, summarizeFileNames(change.files)),
+					File:      p.File,
+					Ecosystem: string(p.Ecosystem),
+					Package:   safeName,
+					Version:   safeVer,
+					Source:    newOrigin,
+					RawSource: p.SourceURL,
+				})
+			}
+		}
+
 		if hasSwap && sameVer {
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT004",
@@ -301,24 +331,64 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			})
 			continue
 		}
+
+		// poetry.lock selects an index by name, so switching to another index must always be
+		// flagged (unless sameVer && hasSwap already emitted Critical above). allow_registries
+		// does not apply because the index name itself is resolved through pyproject.toml.
+		if changed, pinned := p.IndexChange(); changed {
+			indexes := safeIndexName(p.PrevIndex) + " -> " + safeIndexName(p.Index)
+			sev := finding.SeverityHigh
+			title := fmt.Sprintf("Package index changed for %s@%s: %s", safeName, safeVer, indexes)
+			detail := fmt.Sprintf("the lockfile now takes this package from another index, although its recorded URL is still at %s", newOrigin)
+			if hasSwap && oldOrigin != newOrigin {
+				detail = fmt.Sprintf("the lockfile now takes this package from another index (%s -> %s)", oldOrigin, newOrigin)
+			}
+			if pinned {
+				sev = finding.SeverityMedium
+				title = fmt.Sprintf("Package index changed for %s@%s (version and hashes unchanged): %s", safeName, safeVer, indexes)
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        sev,
+				Title:           title,
+				Detail:          detail,
+				File:            p.File,
+				Ecosystem:       string(p.Ecosystem),
+				Package:         safeName,
+				Version:         safeVer,
+				Source:          newOrigin,
+				RawSource:       p.SourceURL,
+				NoRegistryAllow: true,
+			})
+		}
+
 		if p.NonStandardSource {
 			title := fmt.Sprintf("Non-standard package source for %s@%s", safeName, safeVer)
 			detail := fmt.Sprintf("resolved from origin %s instead of the default %s registry", newOrigin, p.Ecosystem)
+			if p.VerifyPublicIdentity && strings.HasPrefix(p.SourceURL, "https://") {
+				detail = fmt.Sprintf("an override or a direct tarball URL selects this package from the default %s registry", p.Ecosystem)
+			}
 			if hasSwap {
 				title = fmt.Sprintf("Non-standard package source for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost)
 				detail = fmt.Sprintf("source origin changed from %s (%s) to %s", oldOrigin, redactVersion(p.PrevVersion), newOrigin)
 			}
+			unconfirmed := p.HasUnconfirmedIndex()
+			if unconfirmed {
+				title = fmt.Sprintf("Unconfirmed package index for %s@%s: %s", safeName, safeVer, safeIndexName(p.Index))
+				detail = fmt.Sprintf("the lockfile takes this package from an index named %s and lists no file hashes, so nothing shows that it comes from %s", safeIndexName(p.Index), newOrigin)
+			}
 			findings = append(findings, finding.Finding{
-				RuleID:    "VLT004",
-				Severity:  finding.SeverityHigh,
-				Title:     title,
-				Detail:    detail,
-				File:      p.File,
-				Ecosystem: string(p.Ecosystem),
-				Package:   safeName,
-				Version:   safeVer,
-				Source:    newOrigin,
-				RawSource: p.SourceURL,
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           title,
+				Detail:          detail,
+				File:            p.File,
+				Ecosystem:       string(p.Ecosystem),
+				Package:         safeName,
+				Version:         safeVer,
+				Source:          newOrigin,
+				RawSource:       p.SourceURL,
+				NoRegistryAllow: unconfirmed,
 			})
 		} else if hasSwap && !sameVer && p.PrevSourceURL != "" {
 			// Compare only confirmed, explicitly recorded origins so regenerating an npm
@@ -328,16 +398,17 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			newKnown := isConfirmedRegistryURL(p.Ecosystem, p.SourceURL)
 			if oldKnown && newKnown && oldOrigin != newOrigin {
 				findings = append(findings, finding.Finding{
-					RuleID:    "VLT004",
-					Severity:  finding.SeverityHigh,
-					Title:     fmt.Sprintf("Package source changed to default registry for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost),
-					Detail:    fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersion(p.PrevVersion), newOrigin),
-					File:      p.File,
-					Ecosystem: string(p.Ecosystem),
-					Package:   safeName,
-					Version:   safeVer,
-					Source:    newOrigin,
-					RawSource: p.SourceURL,
+					RuleID:          "VLT004",
+					Severity:        finding.SeverityHigh,
+					Title:           fmt.Sprintf("Package source changed to default registry for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost),
+					Detail:          fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersion(p.PrevVersion), newOrigin),
+					File:            p.File,
+					Ecosystem:       string(p.Ecosystem),
+					Package:         safeName,
+					Version:         safeVer,
+					Source:          newOrigin,
+					RawSource:       p.SourceURL,
+					NoRegistryAllow: true,
 				})
 			}
 		}
@@ -370,12 +441,14 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 					delete(clonedArts, idx)
 					delete(integrityParts, idx)
 					delete(integritySeen, idx)
-				} else if !p.NonStandardSource && !lookupPkgs[idx].NonStandardSource && len(p.ArtifactURLs) > 0 {
+				} else if !p.NonStandardSource && !lookupPkgs[idx].NonStandardSource && hasLockedArtifacts(p) {
 					if !clonedArts[idx] {
 						lookupPkgs[idx].ArtifactURLs = append([]string(nil), lookupPkgs[idx].ArtifactURLs...)
+						lookupPkgs[idx].ArtifactFiles = append([]lockfile.ArtifactFile(nil), lookupPkgs[idx].ArtifactFiles...)
 						clonedArts[idx] = true
 					}
 					lookupPkgs[idx].ArtifactURLs = append(lookupPkgs[idx].ArtifactURLs, p.ArtifactURLs...)
+					lookupPkgs[idx].ArtifactFiles = append(lookupPkgs[idx].ArtifactFiles, p.ArtifactFiles...)
 					if p.Integrity != "" {
 						if lookupPkgs[idx].Integrity == "" && integrityParts[idx] == nil {
 							lookupPkgs[idx].Integrity = p.Integrity
@@ -878,6 +951,24 @@ func redactVersion(v string) string {
 		return lockfile.SourceOriginLabel(v)
 	}
 	return v
+}
+
+// safeIndexName quotes a name that the lockfile's author chose, unless it could hold a credential.
+func safeIndexName(name string) string {
+	return fmt.Sprintf("%q", redactVersion(name))
+}
+
+// summarizeFileNames lists at most three names and counts the others.
+func summarizeFileNames(names []string) string {
+	shown := make([]string, 0, 3)
+	for _, name := range names[:min(len(names), 3)] {
+		shown = append(shown, redactVersion(name))
+	}
+	list := strings.Join(shown, ", ")
+	if more := len(names) - len(shown); more > 0 {
+		list += fmt.Sprintf(" (+%d more)", more)
+	}
+	return list
 }
 
 // isConfirmedRegistryURL reports whether raw is an explicit registry/artifact URL rather

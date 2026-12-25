@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/bits"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -4467,5 +4469,209 @@ func TestDuplicateArtifactAndIntegrityMerge(t *testing.T) {
 	}
 	if len(got) == 0 || got[0].RuleID != "VLT015" || !strings.Contains(got[0].Detail, "dup_pkg-1.0.0.tar.gz") {
 		t.Fatalf("expected VLT015 for mismatched second duplicate artifact digest, got %+v", got)
+	}
+}
+
+func TestYarnLockLookups(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	const lock = `# yarn lockfile v1
+
+
+"app-lib@link:./lib":
+  version "0.0.0"
+
+corp@^1.0.0:
+  version "1.0.0"
+  resolved "https://npm.corp.example/corp/-/corp-1.0.0.tgz"
+
+"fresh-alias@npm:fresh-pkg@^2.0.0":
+  version "2.0.0"
+  resolved "https://registry.yarnpkg.com/fresh-pkg/-/fresh-pkg-2.0.0.tgz"
+
+from-git@owner/from-git:
+  version "1.0.0"
+  resolved "https://codeload.github.com/owner/from-git/tar.gz/d8b93b1c20d4820323477f2c60db016ab3e73192"
+
+old-pkg@^1.0.0:
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/old-pkg/-/old-pkg-1.0.0.tgz"
+
+wanted@^1.0.0, "wanted@npm:replacement@3.0.0":
+  version "3.0.0"
+  resolved "https://registry.yarnpkg.com/replacement/-/replacement-3.0.0.tgz"
+`
+	pkgs, err := lockfile.Parse("yarn.lock", []byte(lock))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	depsQueried, osvQueried := map[string]bool{}, map[string]bool{}
+	depsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Requests []struct {
+				VersionKey map[string]string `json:"versionKey"`
+			} `json:"requests"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		responses := []map[string]any{}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, q := range req.Requests {
+			depsQueried[q.VersionKey["name"]] = true
+			age := 400 * 24 * time.Hour
+			if q.VersionKey["name"] == "fresh-pkg" {
+				age = 24 * time.Hour
+			}
+			responses = append(responses, map[string]any{
+				"request": map[string]any{"versionKey": q.VersionKey},
+				"version": map[string]string{"publishedAt": now.Add(-age).Format(time.RFC3339)},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"responses": responses})
+	}))
+	defer depsServer.Close()
+	osvServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, q := range req.Queries {
+			osvQueried[q.Package.Name] = true
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": make([]struct{}, len(req.Queries))})
+	}))
+	defer osvServer.Close()
+	npmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"name":     strings.TrimPrefix(r.URL.Path, "/"),
+			"versions": map[string]any{"1.0.0": map[string]any{}, "2.0.0": map[string]any{}, "3.0.0": map[string]any{}},
+		})
+	}))
+	defer npmServer.Close()
+
+	client := NewClient(NewMemoryCache())
+	client.DepsDevURL, client.OSVURL, client.NPMURL = depsServer.URL, osvServer.URL, npmServer.URL
+	client.Now = func() time.Time { return now }
+	details := map[string]string{}
+	var got []string
+	for _, f := range client.CheckPackages(context.Background(), pkgs, CheckOptions{MinAge: 7 * 24 * time.Hour}) {
+		got = append(got, f.RuleID+" "+f.Package)
+		details[f.Package] = f.Detail
+	}
+	slices.Sort(got)
+	if want := []string{"VLT002 fresh-pkg", "VLT004 corp", "VLT004 from-git", "VLT004 replacement"}; !slices.Equal(got, want) {
+		t.Errorf("findings = %q, want %q", got, want)
+	}
+	if strings.Contains(details["replacement"], "instead of the default") || !strings.Contains(details["corp"], "https://npm.corp.example instead of the default") {
+		t.Errorf("only corp comes from another registry, got %q", details)
+	}
+	want := map[string]bool{"fresh-pkg": true, "old-pkg": true, "replacement": true}
+	if !maps.Equal(depsQueried, want) || !maps.Equal(osvQueried, want) {
+		t.Errorf("queried deps.dev=%v OSV=%v, want the real registry names %v", depsQueried, osvQueried, want)
+	}
+}
+
+func TestYarnReviewRegressionFindings(t *testing.T) {
+	const sha = "71a831146ee02732b4a61d2d3c11204564753454"
+	client := NewClient(NewMemoryCache())
+
+	// Finding 1: spoofed %2f@ userinfo triggers HIGH VLT004 in check and CRITICAL same-version swap in diff,
+	// while legitimate /@scope%2fname/ passes with 0 findings.
+	for _, host := range []string{"registry.npmjs.org", "registry.yarnpkg.com"} {
+		spoofLock := "# yarn lockfile v1\n\n\n\"@evil.example/pkg@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://" + host + "%2f@evil.example/pkg/-/pkg-1.0.0.tgz#" + sha + "\"\n  integrity sha512-abc==\n"
+		spoofPkgs, err := lockfile.Parse("yarn.lock", []byte(spoofLock))
+		if err != nil {
+			t.Fatalf("%s spoof parse: %v", host, err)
+		}
+		checkFindings := client.CheckPackages(context.Background(), spoofPkgs, CheckOptions{Offline: true})
+		if len(checkFindings) != 1 || checkFindings[0].RuleID != "VLT004" || checkFindings[0].Severity != finding.SeverityHigh {
+			t.Fatalf("%s spoof check: want 1 HIGH VLT004, got %+v", host, checkFindings)
+		}
+
+		baseLock := "# yarn lockfile v1\n\n\n\"@evil.example/pkg@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://" + host + "/@evil.example/pkg/-/pkg-1.0.0.tgz#" + sha + "\"\n  integrity sha512-abc==\n"
+		basePkgs, err := lockfile.Parse("yarn.lock", []byte(baseLock))
+		if err != nil {
+			t.Fatalf("%s base parse: %v", host, err)
+		}
+		diffPkgs := lockfile.DiffAddedOrUpdated(basePkgs, spoofPkgs)
+		diffFindings := client.CheckPackages(context.Background(), diffPkgs, CheckOptions{Offline: true})
+		if len(diffFindings) != 1 || diffFindings[0].RuleID != "VLT004" || diffFindings[0].Severity != finding.SeverityCritical || !strings.Contains(diffFindings[0].Title, "Package source changed") {
+			t.Fatalf("%s spoof diff: want 1 CRITICAL same-version source swap VLT004, got %+v", host, diffFindings)
+		}
+	}
+
+	benignEncoded := "# yarn lockfile v1\n\n\n\"@scope/name@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/@scope%2fname/-/name-1.0.0.tgz#" + sha + "\"\n"
+	benignPkgs, err := lockfile.Parse("yarn.lock", []byte(benignEncoded))
+	if err != nil {
+		t.Fatalf("benign encoded scope parse: %v", err)
+	}
+	if fs := client.CheckPackages(context.Background(), benignPkgs, CheckOptions{Offline: true}); len(fs) != 0 {
+		t.Fatalf("benign encoded scope check: want 0 findings, got %+v", fs)
+	}
+
+	// Finding 4: Yarn 4.9+ @std/assert@jsr:1.0.19 passes cleanly with 0 findings, while forged jsr: mismatch triggers CRITICAL VLT004.
+	sum := "10c0/" + strings.Repeat("a", 128)
+	validJSR := "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"@std/assert@jsr:^1.0.0\":\n  version: 1.0.19\n  resolution: \"@std/assert@jsr:1.0.19\"\n  checksum: " + sum + "\n  languageName: node\n  linkType: hard\n"
+	jsrPkgs, err := lockfile.Parse("yarn.lock", []byte(validJSR))
+	if err != nil {
+		t.Fatalf("valid JSR parse: %v", err)
+	}
+	if len(jsrPkgs) != 1 || jsrPkgs[0].Name != "@jsr/std__assert" || jsrPkgs[0].Version != "1.0.19" {
+		t.Fatalf("valid JSR parsed = %+v, want @jsr/std__assert@1.0.19", jsrPkgs)
+	}
+	if fs := client.CheckPackages(context.Background(), jsrPkgs, CheckOptions{Offline: true}); len(fs) != 0 {
+		t.Fatalf("valid JSR offline check: want 0 findings, got %+v", fs)
+	}
+
+	forgedJSR := "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"@std/assert@jsr:^1.0.0\":\n  version: 1.0.19\n  resolution: \"@evil/assert@jsr:1.0.19\"\n  checksum: " + sum + "\n  languageName: node\n  linkType: hard\n"
+	forgedPkgs, err := lockfile.Parse("yarn.lock", []byte(forgedJSR))
+	if err != nil {
+		t.Fatalf("forged JSR parse: %v", err)
+	}
+	forgedFindings := client.CheckPackages(context.Background(), forgedPkgs, CheckOptions{Offline: true})
+	if len(forgedFindings) != 1 || forgedFindings[0].RuleID != "VLT004" || forgedFindings[0].Severity != finding.SeverityCritical {
+		t.Fatalf("forged JSR check: want 1 CRITICAL VLT004, got %+v", forgedFindings)
+	}
+
+	// Finding 5: edited .patch file (hash= + checksum: change, and hash= change + checksum deletion) triggers CRITICAL VLT004 in diff.
+	sumA := "10c0/" + strings.Repeat("a", 128)
+	sumB := "10c0/" + strings.Repeat("b", 128)
+	sumC := "10c0/" + strings.Repeat("c", 128)
+	makePatched := func(hash, patchSum string) string {
+		s := "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n" +
+			"\"ms@npm:^2.0.0\":\n  version: 2.1.3\n  resolution: \"ms@npm:2.1.3\"\n  checksum: " + sumA + "\n  languageName: node\n  linkType: hard\n\n" +
+			"\"ms@patch:ms@npm%3A^2.0.0#./ms.patch\":\n  version: 2.1.3\n  resolution: \"ms@patch:ms@npm%3A2.1.3#./ms.patch::version=2.1.3&hash=" + hash + "\"\n"
+		if patchSum != "" {
+			s += "  checksum: " + patchSum + "\n"
+		}
+		return s + "  languageName: node\n  linkType: hard\n"
+	}
+	basePatchPkgs, err := lockfile.Parse("yarn.lock", []byte(makePatched("b5f058", sumB)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedPatchPkgs, err := lockfile.Parse("yarn.lock", []byte(makePatched("deadbe", sumC)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedFindings := client.CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(basePatchPkgs, editedPatchPkgs), CheckOptions{Offline: true})
+	if len(editedFindings) != 1 || editedFindings[0].RuleID != "VLT004" || editedFindings[0].Severity != finding.SeverityCritical || !strings.Contains(editedFindings[0].Title, "integrity hash changed") {
+		t.Fatalf("edited patch diff: want 1 CRITICAL integrity hash changed VLT004, got %+v", editedFindings)
+	}
+
+	deletedSumPkgs, err := lockfile.Parse("yarn.lock", []byte(makePatched("deadbe", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletedFindings := client.CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(basePatchPkgs, deletedSumPkgs), CheckOptions{Offline: true})
+	if len(deletedFindings) != 1 || deletedFindings[0].RuleID != "VLT004" || deletedFindings[0].Severity != finding.SeverityCritical || !strings.Contains(deletedFindings[0].Title, "integrity hash removed") {
+		t.Fatalf("edited patch + deleted checksum diff: want 1 CRITICAL integrity hash removed VLT004, got %+v", deletedFindings)
 	}
 }

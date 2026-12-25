@@ -459,7 +459,14 @@ func yarnClassicPackage(e yarnEntry) (Package, bool, error) {
 			source = resolved
 		}
 		pkg = Package{Name: yarnClassicWanted(splitYarnClassicPattern(e.keys[0])), Version: version, SourceURL: resolved}
-		if pkg.NonStandardSource, pkg.SourceMismatch = inspectNPMSource(pkg.Name, version, source); !pkg.NonStandardSource {
+		nonStd, mismatch := inspectNPMSource(pkg.Name, version, source)
+		if !nonStd {
+			if u, err := url.Parse(strings.TrimSpace(source)); err != nil || !strings.EqualFold(u.Hostname(), "npm.jsr.io") {
+				nonStd, mismatch = true, true
+			}
+		}
+		pkg.NonStandardSource, pkg.SourceMismatch = nonStd, mismatch
+		if !pkg.NonStandardSource {
 			pkg.SourceURL = source
 			for _, pattern := range e.keys {
 				if wanted := yarnClassicWanted(splitYarnClassicPattern(pattern)); wanted != pkg.Name {
@@ -486,7 +493,10 @@ func yarnClassicRegistryPackage(e yarnEntry, realName, realVersion string) (Pack
 	names := map[string]bool{realName: true}
 	declared := map[string]bool{} // local names with a pattern that names the resolved package
 	directURL := func(rng string) (name, version string, ok bool) {
-		rng, _, _ = strings.Cut(rng, "#")
+		rng, frag, hasFrag := strings.Cut(rng, "#")
+		if hasFrag && !yarnSHA1RE.MatchString(frag) {
+			return "", "", false
+		}
 		name, version, _, ok = parseYarnRegistryURL(rng)
 		return name, version, ok
 	}
@@ -552,17 +562,45 @@ func yarnBerryWanted(name, rng string) string {
 	return name
 }
 
-// parseYarnRegistryURL reads a canonical default-registry tarball URL without its fragment. Old
-// lockfiles hold http:// registry URLs or an encoded scope separator, and mirrors append a
-// query string that the registry ignores. None of that changes which package is downloaded.
+// parseYarnRegistryURL reads a canonical default-registry tarball URL without its fragment.
+// Old lockfiles hold http:// registry URLs or a single encoded scope separator (%2f/%2F)
+// inside the path between /@<scope> and <name>/-/.
 func parseYarnRegistryURL(raw string) (name, version string, plainHTTP, ok bool) {
-	raw, _, _ = strings.Cut(raw, "?")
-	raw = strings.NewReplacer("%2f", "/", "%2F", "/").Replace(raw)
-	if rest, isHTTP := strings.CutPrefix(raw, "http://"); isHTTP {
-		plainHTTP = true
-		raw = "https://" + rest
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, `#\`) {
+		return "", "", false, false
 	}
-	name, version, ok = parseCanonicalDefaultNPMTarballURL(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", "", false, false
+	}
+	host := strings.ToLower(u.Host)
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if host != "registry.npmjs.org" && host != "registry.npmjs.org:443" &&
+			host != "registry.yarnpkg.com" && host != "registry.yarnpkg.com:443" {
+			return "", "", false, false
+		}
+	case "http":
+		plainHTTP = true
+		if host != "registry.npmjs.org" && host != "registry.npmjs.org:80" &&
+			host != "registry.yarnpkg.com" && host != "registry.yarnpkg.com:80" {
+			return "", "", false, false
+		}
+	default:
+		return "", "", false, false
+	}
+	esc := u.EscapedPath()
+	if strings.HasPrefix(esc, "/@") {
+		if sep := strings.Index(esc, "/-/"); sep > 2 {
+			pkgPart := esc[2:sep]
+			lowerPkg := strings.ToLower(pkgPart)
+			if idx := strings.Index(lowerPkg, "%2f"); idx > 0 && idx+3 < len(pkgPart) &&
+				!strings.Contains(pkgPart, "/") && !strings.Contains(lowerPkg[idx+3:], "%2f") {
+				esc = "/@" + pkgPart[:idx] + "/" + pkgPart[idx+3:] + esc[sep:]
+			}
+		}
+	}
+	name, version, ok = parseCanonicalDefaultNPMTarballURL("https://" + u.Hostname() + esc)
 	return name, version, plainHTTP, ok
 }
 
@@ -664,15 +702,17 @@ func parseYarnBerryLock(lines []string) ([]Package, error) {
 	// covers another file, so it is kept apart from the integrity of that package.
 	index := make(map[string]int, len(pkgs))
 	for i, p := range pkgs {
-		index[p.Key()+" "+p.SourceURL] = i
+		index[yarnMergeKey(p)] = i
 	}
 	for _, p := range patched {
-		key := p.pkg.Key() + " " + p.pkg.SourceURL
+		key := yarnMergeKey(p.pkg)
 		i, ok := index[key]
 		if !ok {
 			i = len(pkgs)
 			index[key] = i
 			pkgs = append(pkgs, p.pkg)
+		} else if p.pkg.VerifyPublicIdentity {
+			pkgs[i].VerifyPublicIdentity = true
 		}
 		if pkgs[i].yarnPatched == nil {
 			pkgs[i].yarnPatched = map[string]string{}
@@ -682,28 +722,82 @@ func parseYarnBerryLock(lines []string) ([]Package, error) {
 	return pkgs, nil
 }
 
+// yarnMergeKey keys Yarn Berry's patched/unpatched merge index by all DiffKey identity and
+// source-verdict fields (excluding Integrity, which patched entries store in yarnPatched).
+func yarnMergeKey(p Package) string {
+	return encodeKeyParts(
+		p.Key(),
+		p.InstallPath,
+		strings.TrimSpace(p.DeclaredSource),
+		strings.TrimSpace(p.SourceURL),
+		fmt.Sprintf("%t", p.NonStandardSource),
+		fmt.Sprintf("%t", p.SourceMismatch),
+	)
+}
+
+// yarnJSRPackageName maps a scoped JSR package name (@scope/name) to its npm compatibility
+// identity (@jsr/scope__name). Unscoped names or names containing "__" are rejected.
+func yarnJSRPackageName(name string) (string, bool) {
+	if !strings.HasPrefix(name, "@") || !npmRegistryNameRE.MatchString(name) {
+		return "", false
+	}
+	scope, pkg, ok := strings.Cut(name[1:], "/")
+	if !ok || scope == "" || pkg == "" || strings.Contains(scope, "__") || strings.Contains(pkg, "__") {
+		return "", false
+	}
+	mapped := "@jsr/" + scope + "__" + pkg
+	if !npmRegistryNameRE.MatchString(mapped) {
+		return "", false
+	}
+	return mapped, true
+}
+
+// yarnJSRWanted returns the JSR package identity a `jsr:` range asks for, mapped to
+// `@jsr/scope__name`, along with the unmapped target name.
+func yarnJSRWanted(name, rng string) (mapped, rawTarget string, ok bool) {
+	spec, isJSR := strings.CutPrefix(rng, "jsr:")
+	if !isJSR {
+		return "", "", false
+	}
+	target := name
+	if alias, _, hasAlias := splitYarnBerryIdent(spec); hasAlias {
+		target = alias
+	}
+	mapped, ok = yarnJSRPackageName(target)
+	return mapped, target, ok
+}
+
+func yarnJSRMismatch(wanted, version string, pkg Package) Package {
+	src := pkg.SourceURL
+	if src == "" {
+		src = "https://npm.jsr.io/" + pkg.Name + "/" + pkg.Version + ".tgz"
+	}
+	return Package{Name: wanted, Version: version, SourceURL: src, NonStandardSource: true, SourceMismatch: true}
+}
+
 // yarnBerryEntryPackage maps an entry to the package its locator downloads. ok is false for
 // code that is part of the repository. Yarn does not check that the locator answers the
 // descriptors of the entry unless it runs in hardened mode, so that is done here.
 func yarnBerryEntryPackage(e yarnEntry) (pkg Package, isPatch, ok bool, err error) {
 	name, ref, valid := splitYarnBerryIdent(e.fields["resolution"])
-	protocol := yarnProtocol(ref)
+	outerProtocol := yarnProtocol(ref)
 	if !valid {
 		return pkg, false, false, fmt.Errorf("missing or malformed resolution")
 	}
 	// The bin of a workspace may be a file elsewhere in the repository.
-	if e.badBin && protocol != "workspace" {
+	if e.badBin && outerProtocol != "workspace" {
 		return pkg, false, false, fmt.Errorf("malformed bin path")
 	}
-	isPatch = protocol == "patch"
+	isPatch = outerProtocol == "patch"
 	if name, ref, err = unwrapYarnPatch(name, ref); err != nil {
 		return pkg, false, false, err
 	}
+	innerProtocol := yarnProtocol(ref)
 	pkg, isLocal, err := yarnBerryLocatorPackage(name, ref, e.fields["version"])
 	if err != nil {
 		return pkg, false, false, err
 	}
-	isRegistry := yarnProtocol(ref) == "npm"
+	isRegistry := innerProtocol == "npm" || innerProtocol == "jsr"
 
 	for _, descriptor := range e.keys {
 		local, rng, valid := splitYarnBerryIdent(descriptor)
@@ -714,27 +808,71 @@ func yarnBerryEntryPackage(e yarnEntry) (pkg Package, isPatch, ok bool, err erro
 			// A plugin protocol may hold a comma of its own (Babel's condition: ranges).
 			continue
 		}
-		if (isPatch || isLocal && protocol != "workspace") && yarnProtocol(rng) != protocol {
-			return pkg, false, false, fmt.Errorf("%s: resolution for a range of another protocol", protocol)
-		}
 		if isPatch {
+			if yarnProtocol(rng) != "patch" {
+				return pkg, false, false, fmt.Errorf("patch: resolution for a range of another protocol")
+			}
 			if local, rng, err = unwrapYarnPatch(local, rng); err != nil {
 				return pkg, false, false, err
 			}
+		} else if yarnProtocol(rng) == "patch" {
+			return pkg, false, false, fmt.Errorf("non-patch resolution for a patch: range")
+		}
+		rngProtocol := yarnProtocol(rng)
+		switch rngProtocol {
+		case "file", "portal", "link":
+			if _, params, hasParams := strings.Cut(rng, "::"); hasParams {
+				if err := validateYarnLocatorParams(params); err != nil {
+					return pkg, false, false, err
+				}
+			}
+		case "workspace":
+			if strings.Contains(rng, "::") {
+				return pkg, false, false, fmt.Errorf("unsupported workspace: range parameters")
+			}
+		}
+		if isLocal && innerProtocol != "workspace" && rngProtocol != innerProtocol {
+			return pkg, false, false, fmt.Errorf("%s: resolution for a range of another protocol", innerProtocol)
 		}
 		wanted := yarnBerryWanted(local, rng)
-		rangeOnRegistry := yarnProtocol(rng) == "npm" || !strings.ContainsAny(rng, ":/")
+		rangeOnRegistry := rngProtocol == "npm" || !strings.ContainsAny(rng, ":/")
 		switch {
 		case isLocal:
 			// `lodash@npm:^4` may be served by the workspace called lodash, not by another one.
-			if protocol == "workspace" && yarnProtocol(rng) != "workspace" && (!rangeOnRegistry || wanted != name) {
+			if innerProtocol == "workspace" && rngProtocol != "workspace" && (!rangeOnRegistry || wanted != name) {
 				return pkg, false, false, fmt.Errorf("workspace resolution for a range of another package")
 			}
-		case isRegistry:
+		case innerProtocol == "jsr":
+			if jsrWanted, rawTarget, ok := yarnJSRWanted(local, rng); !ok || jsrWanted != pkg.Name {
+				mismatchName := wanted
+				if rngProtocol == "jsr" {
+					if jsrWanted != "" {
+						mismatchName = jsrWanted
+					} else {
+						mismatchName = rawTarget
+					}
+				}
+				return yarnJSRMismatch(mismatchName, pkg.Version, pkg), isPatch, true, nil
+			}
+		case innerProtocol == "npm":
+			if rngProtocol == "jsr" {
+				jsrWanted, rawTarget, _ := yarnJSRWanted(local, rng)
+				if jsrWanted == "" {
+					jsrWanted = rawTarget
+				}
+				return yarnMismatch(jsrWanted, pkg.Version, name, pkg.Version), isPatch, true, nil
+			}
 			if wanted != name {
 				return yarnMismatch(wanted, pkg.Version, name, pkg.Version), isPatch, true, nil
 			}
 		case pkg.VerifyPublicIdentity || !pkg.NonStandardSource: // a tarball URL on the default registry
+			if rngProtocol == "jsr" {
+				jsrWanted, rawTarget, _ := yarnJSRWanted(local, rng)
+				if jsrWanted == "" {
+					jsrWanted = rawTarget
+				}
+				return yarnMismatch(jsrWanted, pkg.Version, pkg.Name, pkg.Version), isPatch, true, nil
+			}
 			if rng != ref && wanted != pkg.Name {
 				return yarnMismatch(wanted, pkg.Version, pkg.Name, pkg.Version), isPatch, true, nil
 			}
@@ -762,11 +900,52 @@ func yarnBerryLocatorPackage(name, ref, version string) (pkg Package, isLocal bo
 			pkg.NonStandardSource, pkg.SourceMismatch = inspectNPMSource(name, selector, archive)
 		}
 		return pkg, false, nil
-	case "workspace", "link", "portal":
+	case "jsr":
+		// Yarn 4.9+ resolves `@scope/name@jsr:<semver>` from JSR's npm compatibility registry
+		// as `@jsr/scope__name@<semver>`.
+		selector, params, hasParams := strings.Cut(strings.TrimPrefix(ref, "jsr:"), "::")
+		mappedName, ok := yarnJSRPackageName(name)
+		if !ok || !yarnSemverRE.MatchString(selector) {
+			return pkg, false, fmt.Errorf("malformed jsr: resolution")
+		}
+		pkg = Package{Name: mappedName, Version: selector}
+		if hasParams {
+			archive, ok := strings.CutPrefix(params, "__archiveUrl=")
+			if archive, err = url.QueryUnescape(archive); err != nil || !ok || archive == "" || strings.Contains(params, "&") {
+				return pkg, false, fmt.Errorf("unsupported jsr: resolution parameters")
+			}
+			pkg.SourceURL = archive
+			u, uerr := url.Parse(strings.TrimSpace(archive))
+			if uerr == nil && strings.EqualFold(u.Scheme, "https") && u.User == nil && u.Opaque == "" && !u.ForceQuery &&
+				(strings.EqualFold(u.Host, "npm.jsr.io") || strings.EqualFold(u.Host, "npm.jsr.io:443")) {
+				if !matchesJSRTarballPath(u, mappedName, selector) {
+					pkg.NonStandardSource, pkg.SourceMismatch = true, true
+				}
+			} else {
+				pkg.NonStandardSource = true
+			}
+		}
+		return pkg, false, nil
+	case "workspace":
+		if strings.Contains(ref, "::") {
+			return pkg, false, fmt.Errorf("unsupported workspace: resolution parameters")
+		}
+		return pkg, true, nil
+	case "link", "portal":
+		if _, params, hasParams := strings.Cut(ref, "::"); hasParams {
+			if err := validateYarnLocatorParams(params); err != nil {
+				return pkg, false, err
+			}
+		}
 		return pkg, true, nil
 	case "file":
-		ref, _, _ = strings.Cut(ref, "::")
-		file, inner, _ := strings.Cut(ref, "#")
+		base, params, hasParams := strings.Cut(ref, "::")
+		if hasParams {
+			if err := validateYarnLocatorParams(params); err != nil {
+				return pkg, false, err
+			}
+		}
+		file, inner, _ := strings.Cut(base, "#")
 		if !isYarnTarballPath(file) && !isYarnTarballPath(inner) {
 			return pkg, true, nil
 		}
@@ -815,13 +994,94 @@ func yarnProtocol(ref string) string {
 	return protocol
 }
 
+// validateYarnLocatorParams parses `::` query parameters on file:, portal:, link:, and patch:
+// ranges and resolutions. A `locator=` parameter is allowed only when it is a workspace:
+// locator inside the repository; any non-workspace locator fails closed.
+func validateYarnLocatorParams(params string) error {
+	if params == "" || strings.Contains(params, "::") {
+		return fmt.Errorf("malformed resolution parameters")
+	}
+	for _, part := range strings.Split(params, "&") {
+		if part == "" {
+			return fmt.Errorf("malformed resolution parameters")
+		}
+	}
+	vals, err := url.ParseQuery(params)
+	if err != nil {
+		return fmt.Errorf("malformed resolution parameters")
+	}
+	for k, list := range vals {
+		if !strings.EqualFold(k, "locator") {
+			continue
+		}
+		if k != "locator" || len(list) != 1 {
+			return fmt.Errorf("malformed locator parameter")
+		}
+		locName, locRef, ok := splitYarnBerryIdent(list[0])
+		if !ok || locName == "" || yarnProtocol(locRef) != "workspace" {
+			return fmt.Errorf("non-workspace locator parameter is not supported")
+		}
+		locPath := strings.TrimPrefix(locRef, "workspace:")
+		if locPath == "" || strings.Contains(locPath, "::") || strings.ContainsAny(locPath, "#?") || yarnBadBinPathRE.MatchString(locPath) {
+			return fmt.Errorf("malformed workspace locator path")
+		}
+	}
+	return nil
+}
+
+// validateYarnPatchPaths validates the `#<patchPaths>` portion of a patch: range or resolution,
+// refusing empty, absolute, URL, or repo-escaping (../) patch paths.
+func validateYarnPatchPaths(paths string) error {
+	if paths == "" {
+		return fmt.Errorf("malformed patch: path")
+	}
+	for _, rawSeg := range strings.Split(paths, "&") {
+		if rawSeg == "" {
+			return fmt.Errorf("malformed patch: path")
+		}
+		seg, err := url.PathUnescape(rawSeg)
+		if err != nil || strings.ContainsAny(seg, "&#") {
+			return fmt.Errorf("malformed patch: path")
+		}
+		seg = strings.TrimPrefix(seg, "optional!")
+		if seg == "" || strings.HasPrefix(seg, "optional!") {
+			return fmt.Errorf("malformed patch: path")
+		}
+		if inner, ok := strings.CutPrefix(seg, "builtin<"); ok {
+			inner, ok = strings.CutSuffix(inner, ">")
+			if !ok || inner == "" || strings.ContainsAny(inner, "<>") || yarnBadBinPathRE.MatchString(inner) {
+				return fmt.Errorf("malformed patch: path")
+			}
+			continue
+		}
+		// In Yarn Berry patch:, ~/ is relative to the project root.
+		p := strings.TrimPrefix(seg, "~/")
+		rawTrimmed := strings.TrimPrefix(strings.TrimPrefix(rawSeg, "optional!"), "~/")
+		if p == "" || strings.HasPrefix(p, "~") || IsURIReference(p) ||
+			yarnBadBinPathRE.MatchString(p) || yarnBadBinPathRE.MatchString(rawTrimmed) {
+			return fmt.Errorf("unsafe patch: path")
+		}
+	}
+	return nil
+}
+
 // unwrapYarnPatch returns the package that a `patch:<source>#<files>` range or reference is
-// applied to. Any other range or reference is returned as it is.
+// applied to, validating every nested layer's patch paths and `::` query parameters. Any other
+// range or reference is returned as it is.
 func unwrapYarnPatch(name, ref string) (string, string, error) {
 	for depth := 0; strings.HasPrefix(ref, "patch:"); depth++ {
-		source, _, ok := strings.Cut(strings.TrimPrefix(ref, "patch:"), "#")
+		source, tail, ok := strings.Cut(strings.TrimPrefix(ref, "patch:"), "#")
 		if !ok || depth == maxYarnPatchDepth || strings.Contains(source, "::") {
 			return "", "", fmt.Errorf("malformed patch: source")
+		}
+		patchPaths, params, hasParams := strings.Cut(tail, "::")
+		if err := validateYarnPatchPaths(patchPaths); err != nil {
+			return "", "", err
+		}
+		if hasParams {
+			if err := validateYarnLocatorParams(params); err != nil {
+				return "", "", err
+			}
 		}
 		decoded, err := url.PathUnescape(source)
 		if err != nil {
@@ -855,23 +1115,57 @@ func yarnFormats(base, head []Package) (from, to string) {
 // the cache key, and Yarn accepts any archive when only the key of the checksum differs.
 func YarnChecksumFormatChange(base, head []Package) (detail string, changed bool) {
 	from, to := yarnFormats(base, head)
-	if from == "" || to == "" || from == to || !slices.ContainsFunc(base, func(p Package) bool { return p.Integrity != "" }) {
+	if from == "" || to == "" || from == to || !slices.ContainsFunc(base, func(p Package) bool { return p.Integrity != "" || len(p.yarnPatched) > 0 }) {
 		return "", false
 	}
-	before := make(map[string]string, len(base))
-	for _, p := range base {
-		before[p.Key()] = p.Integrity
-	}
 	crossed := from == yarnClassicFormat || to == yarnClassicFormat
+	before := make(map[string]string, len(base))
+	beforePatched := map[string]string{}
+	for _, p := range base {
+		if p.Integrity != "" {
+			before[p.Key()] = p.Integrity
+		} else if crossed {
+			for _, loc := range slices.Sorted(maps.Keys(p.yarnPatched)) {
+				if c := p.yarnPatched[loc]; c != "" {
+					before[p.Key()] = c
+					break
+				}
+			}
+		}
+		for locator, checksum := range p.yarnPatched {
+			if checksum != "" {
+				beforePatched[locator] = checksum
+			}
+		}
+	}
 	total, differ := 0, 0
 	for _, p := range head {
-		prev := before[p.Key()]
-		if prev == "" || p.Integrity == "" || !crossed && yarnCacheKeyOf(prev) == yarnCacheKeyOf(p.Integrity) {
-			continue
+		if prev := before[p.Key()]; prev != "" {
+			headSum := p.Integrity
+			if headSum == "" && crossed {
+				for _, loc := range slices.Sorted(maps.Keys(p.yarnPatched)) {
+					if c := p.yarnPatched[loc]; c != "" {
+						headSum = c
+						break
+					}
+				}
+			}
+			if headSum != "" && (crossed || yarnCacheKeyOf(prev) != yarnCacheKeyOf(headSum)) {
+				total++
+				if strings.TrimPrefix(prev, yarnCacheKeyOf(prev)+"/") != strings.TrimPrefix(headSum, yarnCacheKeyOf(headSum)+"/") {
+					differ++
+				}
+			}
 		}
-		total++
-		if strings.TrimPrefix(prev, yarnCacheKeyOf(prev)+"/") != strings.TrimPrefix(p.Integrity, yarnCacheKeyOf(p.Integrity)+"/") {
-			differ++
+		for locator, checksum := range p.yarnPatched {
+			prev := beforePatched[locator]
+			if prev == "" || checksum == "" || !crossed && yarnCacheKeyOf(prev) == yarnCacheKeyOf(checksum) {
+				continue
+			}
+			total++
+			if strings.TrimPrefix(prev, yarnCacheKeyOf(prev)+"/") != strings.TrimPrefix(checksum, yarnCacheKeyOf(checksum)+"/") {
+				differ++
+			}
 		}
 	}
 	if crossed {
@@ -950,27 +1244,113 @@ func yarnClassicPinRetained(prevs []Package, p Package) bool {
 }
 
 // yarnPatchedChecksumChanges returns the packages with a patched archive whose checksum changed
-// or disappeared under the same locator. The locator holds a hash of the patch, so a new patch
-// is a new locator.
+// or disappeared under the same locator, or whose patch: locator was modified, replaced, or
+// newly applied to an existing same-version package.
 func yarnPatchedChecksumChanges(base, head []Package) []Package {
 	from, to := yarnFormats(base, head)
 	before := map[string]string{}
+	beforeHas := map[string]bool{}
+	headHas := map[string]bool{}
+	baseByKey := map[string][]Package{}
 	for _, p := range base {
+		baseByKey[p.Key()] = append(baseByKey[p.Key()], p)
 		for locator, checksum := range p.yarnPatched {
 			before[locator] = checksum
+			beforeHas[locator] = true
+		}
+	}
+	for _, p := range head {
+		for locator := range p.yarnPatched {
+			headHas[locator] = true
 		}
 	}
 	var out []Package
 	for _, p := range head {
 		for _, locator := range slices.Sorted(maps.Keys(p.yarnPatched)) {
-			checksum, prev := p.yarnPatched[locator], before[locator]
-			if prev == "" || prev == checksum || from != to && checksum != "" && yarnCacheKeyOf(prev) != yarnCacheKeyOf(checksum) {
+			checksum := p.yarnPatched[locator]
+			if beforeHas[locator] {
+				prev := before[locator]
+				if prev == "" || prev == checksum || from != to && checksum != "" && yarnCacheKeyOf(prev) != yarnCacheKeyOf(checksum) {
+					continue
+				}
+				cp := p
+				cp.Integrity, cp.PrevIntegrity = checksum, prev
+				cp.MatchedBaseSameVersion = true
+				cp.PrevVersion = cp.Version
+				out = append(out, cp)
 				continue
 			}
-			p.Integrity, p.PrevIntegrity = checksum, prev
-			p.MatchedBaseSameVersion = true
-			p.PrevVersion = p.Version
-			out = append(out, p)
+
+			// New or modified patch: locator for a package that already existed at the same version.
+			basePkgs := baseByKey[p.Key()]
+			if len(basePkgs) == 0 {
+				continue
+			}
+			var displaced []string
+			baseInt := ""
+			for _, b := range basePkgs {
+				if baseInt == "" && b.Integrity != "" {
+					baseInt = b.Integrity
+				}
+				for prevLoc := range b.yarnPatched {
+					if !headHas[prevLoc] {
+						displaced = append(displaced, prevLoc)
+					}
+				}
+			}
+			slices.Sort(displaced)
+			displaced = slices.Compact(displaced)
+			if len(displaced) > 0 {
+				locBase, _, _ := strings.Cut(locator, "::")
+				prevLoc := ""
+				for _, cand := range displaced {
+					candBase, _, _ := strings.Cut(cand, "::")
+					if candBase == locBase {
+						prevLoc = cand
+						break
+					}
+				}
+				if prevLoc == "" {
+					for _, cand := range displaced {
+						if before[cand] != "" {
+							prevLoc = cand
+							break
+						}
+					}
+				}
+				if prevLoc == "" {
+					prevLoc = displaced[0]
+				}
+				prevSum := before[prevLoc]
+				cp := p
+				cp.MatchedBaseSameVersion = true
+				cp.PrevVersion = cp.Version
+				switch {
+				case prevSum != "" && checksum == "":
+					cp.Integrity, cp.PrevIntegrity = "", prevSum
+				case prevSum != "" && checksum != "" && prevSum != checksum:
+					cp.Integrity, cp.PrevIntegrity = checksum, prevSum
+				default:
+					cp.Integrity, cp.PrevIntegrity = locator, prevLoc
+				}
+				out = append(out, cp)
+				continue
+			}
+			if from == yarnClassicFormat {
+				continue
+			}
+			cp := p
+			cp.MatchedBaseSameVersion = true
+			cp.PrevVersion = cp.Version
+			switch {
+			case baseInt != "" && checksum == "":
+				cp.Integrity, cp.PrevIntegrity = "", baseInt
+			case baseInt != "" && checksum != "" && baseInt != checksum:
+				cp.Integrity, cp.PrevIntegrity = checksum, baseInt
+			default:
+				cp.Integrity, cp.PrevIntegrity = locator, p.Key()
+			}
+			out = append(out, cp)
 		}
 	}
 	return out

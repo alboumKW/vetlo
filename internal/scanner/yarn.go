@@ -1650,12 +1650,6 @@ func (e yarnRCV1Entry) effectiveVal() string {
 	return e.val
 }
 
-// HasAmbiguousWindowsPathSegment reports whether rawPath contains any segment that can
-// alias another file or directory on Windows (8.3 short names, NTFS streams, trailing dots/spaces).
-func HasAmbiguousWindowsPathSegment(rawPath string) bool {
-	return hasAmbiguousWindowsFolderSegment(rawPath)
-}
-
 func hasNonASCIIByte(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {

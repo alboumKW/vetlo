@@ -398,14 +398,6 @@ func Analyze(dir string, rng ParsedRange) (DiffResult, error) {
 	return res, nil
 }
 
-// AnalyzeDir inspects changed files strictly bound to the retained repository directory
-// handle workTreeRoot with a default overall deadline. The caller owns workTreeRoot's lifetime.
-func AnalyzeDir(workTreeRoot *safefs.Dir, rng ParsedRange) (DiffResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultDiffTimeout)
-	defer cancel()
-	return AnalyzeDirContext(ctx, workTreeRoot, rng)
-}
-
 // AnalyzeDirContext inspects changed files strictly bound to workTreeRoot within ctx's deadline.
 func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng ParsedRange) (DiffResult, error) {
 	var res DiffResult
@@ -456,8 +448,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	}
 
 	// Batch symlink and submodule lookup (one ls-tree or ls-files -s call instead of one per file).
-	symlinkSet := map[string]bool{}
-	submoduleSet := map[string]bool{}
+	var symlinkSet, submoduleSet map[string]bool
 	var treeManifests []manifestQueueItem
 	var baseSymlinkSet map[string]bool
 	if rng.Head != "" {
@@ -2770,38 +2761,6 @@ func normalizeWindowsSymlinkTarget(target string) (string, error) {
 		return "", fmt.Errorf("Windows symlink contains unsupported colon syntax")
 	}
 	return strings.ReplaceAll(target, `\`, "/"), nil
-}
-
-func listTrackedPathsAtRef(rx repoExec, headRef string) ([]string, error) {
-	var paths []string
-	if headRef != "" {
-		out, err := rx.runGit("ls-tree", "-r", "-z", "--name-only", headRef)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range bytes.Split(out, []byte{0}) {
-			if p := string(entry); p != "" {
-				paths = append(paths, p)
-			}
-		}
-		return paths, nil
-	}
-	tracked, err := rx.runGit("ls-files", "-z")
-	if err != nil {
-		return nil, err
-	}
-	untracked, err := rx.runGit("ls-files", "--others", "--exclude-standard", "-z")
-	if err != nil {
-		return nil, fmt.Errorf("list untracked files: %w", err)
-	}
-	for _, buf := range [][]byte{tracked, untracked} {
-		for _, entry := range bytes.Split(buf, []byte{0}) {
-			if p := string(entry); p != "" {
-				paths = append(paths, p)
-			}
-		}
-	}
-	return paths, nil
 }
 
 func readSymlinkTargetNoFollow(rx repoExec, headRef, relLink string) (string, error) {

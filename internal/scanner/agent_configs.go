@@ -927,11 +927,11 @@ func (c *agentConfig) zedSettings(root map[string]any) {
 	}
 	for _, e := range c.entries("lsp", root["lsp"]) {
 		binary := c.table(e.setting+".binary", e.table["binary"])
-		c.zedProgram(e.setting+".binary", fmt.Sprintf("Zed language server %q runs local command", e.label),
+		c.zedProgram(e.setting+".binary", fmt.Sprintf("Zed language server %q", e.label),
 			binary, "path", "arguments", "ignore_system_version")
 	}
 	for _, e := range c.entries("dap", root["dap"]) {
-		c.zedProgram(e.setting+".binary", fmt.Sprintf("Zed debug adapter %q runs local command", e.label),
+		c.zedProgram(e.setting+".binary", fmt.Sprintf("Zed debug adapter %q", e.label),
 			e.table, "binary", "args")
 	}
 	c.zedLanguage("", root)
@@ -943,15 +943,36 @@ func (c *agentConfig) zedSettings(root map[string]any) {
 	c.addRiskyEnv("terminal.env", c.table("terminal.env", terminal["env"]))
 }
 
-// zedProgram reports a table that names a program, its arguments and its environment.
-func (c *agentConfig) zedProgram(hook, title string, table map[string]any, commandKey, argsKey string, inert ...string) {
+// zedProgram reports a table that names a program, its arguments and its environment. Without a
+// program, the arguments replace those of the program that Zed or the user chose. Zed starts
+// many language servers with Node, so they can name the code that runs.
+func (c *agentConfig) zedProgram(hook, name string, table map[string]any, commandKey, argsKey string, inert ...string) {
 	env := c.table(hook+".env", table["env"])
-	argv, ok := c.program(hook, table[commandKey], table[argsKey])
-	if !ok {
-		c.addRiskyEnv(hook+".env", env)
+	inert = append(inert, commandKey, argsKey)
+	if argv, ok := c.program(hook, table[commandKey], table[argsKey]); ok {
+		c.addProgram(hook, name+" runs local command", argv, table, inert...).env = env
 		return
 	}
-	c.addProgram(hook, title, argv, table, append(inert, commandKey, argsKey)...).env = env
+	if args, _ := table[argsKey].([]any); table[commandKey] == nil && len(args) > 0 {
+		if list, ok := strictStringSlice(args); ok {
+			item := agentConfigItem{
+				hook:     hook,
+				severity: finding.SeverityHigh,
+				title:    name + " gets its arguments from the repository",
+				detail:   fmt.Sprintf("arguments: %q", truncateText(redactArgvForDisplay(list), 140)),
+				raw:      table,
+				// Zed picks the program, so follow both what Node would run and plain paths.
+				argv:  append([]string{"node"}, list...),
+				paths: list,
+			}
+			if hasOnlyKeys(table, inert...) {
+				pinned, _ := json.Marshal(list)
+				item.approval = "args:" + string(pinned)
+			}
+			c.items = append(c.items, item)
+		}
+	}
+	c.addRiskyEnv(hook+".env", env)
 }
 
 func (c *agentConfig) zedLanguage(prefix string, settings map[string]any) {
@@ -973,7 +994,7 @@ func (c *agentConfig) zedLanguage(prefix string, settings map[string]any) {
 					c.problem(prefix+key+".external command", "set")
 					continue
 				}
-				c.zedProgram(prefix+key, "Zed formatter runs local command", external, "command", "arguments")
+				c.zedProgram(prefix+key, "Zed formatter", external, "command", "arguments")
 			default:
 				c.problem(prefix+key, "a formatter name or table")
 			}
@@ -1009,7 +1030,8 @@ func (c *agentConfig) zedShell(hook, title string, v any) []string {
 		}
 		return nil
 	}
-	if title != "" && (len(argv) > 1 || !isStandardShell(argv[0])) {
+	custom := func(arg string) bool { return arg != "-l" && arg != "--login" && arg != "-i" }
+	if title != "" && (!isStandardShell(argv[0]) || slices.ContainsFunc(argv[1:], custom)) {
 		c.addProgram(hook, title, argv, argv)
 	}
 	return argv
@@ -1091,7 +1113,7 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 				sink.addCmd("VLT007", c.tool, it.hook, it.shell, dir, c.varDir, windows, !windows)
 			}
 			addPath := func(raw, base string, module bool) {
-				p, ok, err := resolveLocalRepoPathChecked(raw, base, windows)
+				p, ok, err := resolveLocalRepoPathChecked(raw, base, windows, module)
 				if err != nil {
 					sink.setCoverageErr(err)
 				}
@@ -1107,6 +1129,9 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 				addPath(p, c.codeDir, false)
 			}
 			for _, p := range it.paths {
+				if flag, value, ok := strings.Cut(p, "="); ok && strings.HasPrefix(flag, "-") {
+					p = value
+				}
 				addPath(p, dir, false)
 			}
 			if it.module != "" {

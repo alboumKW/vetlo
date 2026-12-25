@@ -34,7 +34,7 @@ type HookRef struct {
 	CaseInsensitive             bool
 	NodeModule                  bool
 	NodeDirOnly                 bool
-	NodeRuntime                 string // "", "node", "ts-node", "tsx", "bun", "bun-preload"
+	NodeRuntime                 string // "", "node", "ts-node", "tsx", "bun", "bun-preload", "opencode"
 	NodeBaseDir                 string // physical working directory resolved before Node lexical spec normalization
 	NodeSpec                    string // raw Node module specifier relative to NodeBaseDir
 	NodeFallback                bool
@@ -895,8 +895,9 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
 			},
 			addNodeModuleTarget: func(ruleID, trigger, hookName, targetPath string, dirOnly, caseInsensitive bool) {
-				// OpenCode, the only tool here that loads modules by path, runs on Bun.
-				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath, nodeModule: true, nodeDirOnly: dirOnly, nodeRuntime: "bun"}}, nil, caseInsensitive)
+				// OpenCode is the only tool here that loads modules by path. It runs on Bun and
+				// has its own rules for the entry file of a plugin directory.
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath, nodeModule: true, nodeDirOnly: dirOnly, nodeRuntime: "opencode"}}, nil, caseInsensitive)
 			},
 			setCoverageErr: func(err error) {
 				if err != nil && coverageErr == nil {

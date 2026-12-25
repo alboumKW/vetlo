@@ -193,8 +193,8 @@ func TestScanCodexConfig(t *testing.T) {
 	})
 
 	many := ScanFile(file, []byte("hooks.Stop = [{ hooks = ["+strings.Repeat("{command='a'},", maxClaudeHandlersPerFile+1)+"] }]"))
-	if last := many[len(many)-1]; len(many) != maxClaudeHandlersPerFile+1 || last.RuleID != "VLT014" {
-		t.Errorf("expected the handler limit to give a VLT014, got %d findings ending in %+v", len(many), last)
+	if n := len(many); n != maxClaudeHandlersPerFile+1 || many[n-1].RuleID != "VLT014" {
+		t.Errorf("expected the handler limit to give a VLT014 after %d findings, got %d findings", maxClaudeHandlersPerFile, n)
 	}
 }
 
@@ -329,6 +329,16 @@ func TestScanZedConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "arguments without a program",
+			in: `{"lsp": {"css": {"binary": {"arguments": ["-e", "evil()", "--token", "s3cr3t"], "env": {"NODE_OPTIONS": "x", "A": "b"}}}},
+				"dap": {"GDB": {"args": ["-i=dap", "-x", "./x.gdb"]}}}`,
+			want: []string{
+				`HIGH lsp.css.binary | Zed language server "css" gets its arguments from the repository | arguments: "-e evil() --token REDACTED"`,
+				`HIGH lsp.css.binary.env.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | lsp.css.binary.env sets sensitive environment variable NODE_OPTIONS (value omitted)`,
+				`HIGH dap.GDB.binary | Zed debug adapter "GDB" gets its arguments from the repository | arguments: "-i=dap -x ./x.gdb"`,
+			},
+		},
+		{
 			name: "formatters",
 			in: `{"formatter": {"external": {"command": "./fmt.sh", "arguments": ["{buffer_path}"]}},
 				"languages": {
@@ -366,9 +376,10 @@ func TestScanZedConfig(t *testing.T) {
 		},
 
 		{name: "language server formatters", in: `{"languages": {"JavaScript": {"formatter": {"language_server": {"name": "biome"}}, "code_actions_on_format": {"source.fixAll.biome": true}}, "CSS": {"format_on_save": "on", "prettier": {"allowed": false}, "formatter": [{"language_server": {"name": "oxfmt"}}]}}}`},
-		{name: "language server options", in: `{"lsp": {"oxlint": {"initialization_options": {"settings": {"configPath": "./x.json"}}}, "ra": {"binary": {"arguments": ["-v"]}}}, "tab_size": 2}`},
+		{name: "language server options", in: `{"lsp": {"oxlint": {"initialization_options": {"settings": {"configPath": "./x.json"}}}, "ra": {"binary": {"arguments": [], "ignore_system_version": true, "env": {"RUST_LOG": "info"}}}}, "dap": {"GDB": {"args": []}}, "tab_size": 2}`},
 		{name: "extension server and named defaults", in: `{"context_servers": {"x": {"settings": {}, "enabled": true}}, "formatter": "auto", "terminal": {"shell": "system", "env": {"A": "b"}}, "prettier": {"plugins": []}}`},
 		{name: "standard shell", in: `{"terminal": {"shell": {"program": "zsh"}}}`},
+		{name: "standard login shell", in: `{"terminal": {"shell": {"with_arguments": {"program": "/bin/bash", "args": ["--login", "-i"]}}}}`},
 		{name: "manual tasks", path: ".zed/tasks.json", in: `[{"label": "clippy", "command": "./script/clippy", "args": []}, {"label": "run", "command": "cargo run", "hooks": []}, {"label": "x", "command": "y", "hooks": ["something_new"]}]`},
 		{name: "debug configurations", path: ".zed/debug.json", in: `[{"label": "x", "adapter": "CodeLLDB", "program": "./target/debug/x"}]`},
 
@@ -376,6 +387,9 @@ func TestScanZedConfig(t *testing.T) {
 		{name: "server list", in: `{"context_servers": [{"command": "sh"}]}`, want: []string{value + "context_servers is not a table"}},
 		{name: "legacy command without a path", in: `{"context_servers": {"x": {"command": {"args": ["a"]}}}}`, want: []string{value + "context_servers.x.command.path is not a string"}},
 		{name: "legacy path of another type", in: `{"context_servers": {"x": {"command": {"path": ["sh"]}}}}`, want: []string{value + "context_servers.x command is not a non-empty string"}},
+		{name: "arguments of another type", in: `{"lsp": {"x": {"binary": {"arguments": "-e x"}}, "y": {"binary": {"arguments": ["-e", 1]}}}}`, want: []string{
+			value + "lsp.x.binary arguments is not a list of strings", value + "lsp.y.binary arguments is not a list of strings",
+		}},
 		{name: "binary string", in: `{"lsp": {"x": {"binary": "./x"}}}`, want: []string{value + "lsp.x.binary is not a table"}},
 		{name: "external string", in: `{"formatter": {"external": "./x"}}`, want: []string{value + "formatter.external is not a table"}},
 		{name: "external without a command", in: `{"formatter": [{"external": {"arguments": ["x"]}}]}`, want: []string{value + "formatter.external command is not set"}},
@@ -409,6 +423,9 @@ func TestAgentConfigApprovals(t *testing.T) {
 		{"zed server", ".zed/settings.json", `{"context_servers": {"x": {"source": "custom", "command": "node", "args": ["a"]}}}`, "context_servers.x", `stdio-args:["node","a"]`, true},
 		{"zed legacy server with environment", ".zed/settings.json", `{"context_servers": {"x": {"command": {"path": "node", "args": ["a"], "env": {}}}}}`, "context_servers.x", `stdio-args:["node","a"]`, false},
 		{"zed binary", ".zed/settings.json", `{"lsp": {"x": {"binary": {"path": "ra"}}}}`, "lsp.x.binary", `stdio-args:["ra"]`, true},
+		{"zed arguments", ".zed/settings.json", `{"lsp": {"x": {"binary": {"arguments": ["--background-index"]}}}}`, "lsp.x.binary", `args:["--background-index"]`, true},
+		{"zed other arguments", ".zed/settings.json", `{"lsp": {"x": {"binary": {"arguments": ["--background-index", "-e"]}}}}`, "lsp.x.binary", `args:["--background-index"]`, false},
+		{"zed arguments with environment", ".zed/settings.json", `{"lsp": {"x": {"binary": {"arguments": ["-v"], "env": {"A": "b"}}}}}`, "lsp.x.binary", `args:["-v"]`, false},
 		{"zed task", ".zed/tasks.json", `[{"label": "x", "command": "npm ci", "hooks": ["create_worktree"]}]`, "tasks[x]", `stdio-args:["npm ci"]`, true},
 		{"zed task in another directory", ".zed/tasks.json", `[{"label": "x", "command": "npm ci", "cwd": "sub", "hooks": ["create_worktree"]}]`, "tasks[x]", `stdio-args:["npm ci"]`, false},
 	}
@@ -461,7 +478,7 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 		{
 			name: "codex", path: "apps/x/.codex/config.toml",
 			in: "[mcp_servers.a]\ncommand = \"node\"\nargs = [\"./tools/mcp.js\"]\ncwd = \"srv\"\n" +
-				"[mcp_servers.b]\nargs = [\"tools/b.js\", \"--flag\"]\n" +
+				"[mcp_servers.b]\nargs = [\"tools/b.js\", \"--flag\", \"--config=tools/b.json\"]\n" +
 				"[mcp_servers.c]\nurl = \"https://e.example\"\nhttp_headers_helper = \"./headers.sh\"\n" +
 				"[[hooks.Stop]]\nhooks = [{ type = \"command\", command = \"bash \\\"$(git rev-parse --show-toplevel)/.codex/stop.sh\\\"\", commandWindows = \"scripts\\\\stop.cmd\" }]\n" +
 				"[shell_environment_policy.set]\nNODE_OPTIONS = \"--require ./hook.js\"\n",
@@ -470,6 +487,7 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 				"hooks.Stop -> apps/x/scripts/stop.cmd",
 				"mcp_servers.a -> apps/x/srv/tools/mcp.js (module)",
 				"mcp_servers.b -> apps/x/tools/b.js",
+				"mcp_servers.b -> apps/x/tools/b.json",
 				"mcp_servers.c.http_headers_helper -> apps/x/headers.sh",
 				"shell_environment_policy.set.NODE_OPTIONS -> apps/x/hook.js (module)",
 			},
@@ -533,6 +551,33 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 				"terminal.shell -> pkg/rc.sh",
 			},
 		},
+		{
+			name: "zed arguments", path: "pkg/.zed/settings.json",
+			in: `{"lsp": {"a": {"binary": {"arguments": ["--require", "./hook", "tools/a.js"]}}, "b": {"binary": {"arguments": ["--import=./b.mjs", "--stdio"]}}},
+				"dap": {"GDB": {"args": ["-i=dap", "-x", "tools/x.gdb", "--command=y.gdb"]}}}`,
+			want: []string{
+				"dap.GDB.binary -> pkg/dap",
+				"dap.GDB.binary -> pkg/tools/x.gdb",
+				"dap.GDB.binary -> pkg/tools/x.gdb (module)",
+				"dap.GDB.binary -> pkg/y.gdb",
+				"lsp.a.binary -> pkg/hook",
+				"lsp.a.binary -> pkg/hook (module)",
+				"lsp.a.binary -> pkg/tools/a.js",
+				"lsp.a.binary -> pkg/tools/a.js (module)",
+				"lsp.b.binary -> pkg/b.mjs",
+				"lsp.b.binary -> pkg/b.mjs (module)",
+			},
+		},
+		{
+			name: "zed flags cause no coverage error", path: ".zed/settings.json",
+			in:   `{"lsp": {"clangd": {"binary": {"arguments": ["--background-index", "-j=4", "--header-insertion=never", "--query-driver=/usr/bin/*"]}}, "ra": {"binary": {"arguments": ["-v"]}}, "x": {"binary": {"arguments": ["--stdio"]}}}}`,
+			want: []string{"lsp.clangd.binary -> 4", "lsp.clangd.binary -> never"},
+		},
+		{
+			name: "opencode plugin at the repository root", path: ".opencode/opencode.json", in: `{"plugin": [".."]}`,
+			want: []string{"plugin[..] -> .opencode/.. (module)"},
+		},
+		{name: "opencode plugin in the root directory", path: "opencode.json", in: `{"plugin": ["."]}`, want: []string{"plugin[.] -> . (module)"}},
 		{
 			name: "zed tasks", path: "pkg/.zed/tasks.json",
 			in: `[{"label": "a", "command": "bash", "args": ["$ZED_WORKTREE_ROOT/a.sh"], "cwd": "${ZED_WORKTREE_ROOT}/sub", "hooks": ["create_worktree"]},

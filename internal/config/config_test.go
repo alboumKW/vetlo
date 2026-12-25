@@ -501,3 +501,35 @@ func TestIsRegistryAllowedPrefixesUserinfoWildcardPortAndIPv6(t *testing.T) {
 		}
 	}
 }
+
+func TestShouldFailThreshold(t *testing.T) {
+	low := finding.Finding{RuleID: "VLT010", Severity: finding.SeverityLow}
+	medium := finding.Finding{RuleID: "VLT006", Severity: finding.SeverityMedium}
+	high := finding.Finding{RuleID: "VLT008", Severity: finding.SeverityHigh}
+	critical := finding.Finding{RuleID: "VLT001", Severity: finding.SeverityCritical}
+
+	cases := []struct {
+		name     string
+		failOn   finding.Severity
+		findings []finding.Finding
+		want     bool
+	}{
+		{"high blocks high", finding.SeverityHigh, []finding.Finding{low, high}, true},
+		{"high blocks critical", finding.SeverityHigh, []finding.Finding{critical}, true},
+		{"high passes lower severities", finding.SeverityHigh, []finding.Finding{low, medium}, false},
+		{"medium blocks medium", finding.SeverityMedium, []finding.Finding{medium}, true},
+		{"medium passes low", finding.SeverityMedium, []finding.Finding{low}, false},
+		{"low blocks low", finding.SeverityLow, []finding.Finding{low}, true},
+		{"none passes every severity", "", []finding.Finding{low, medium, high, critical}, false},
+		{"no findings pass", finding.SeverityLow, nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.FailOn = tc.failOn
+			if got := cfg.ShouldFail(tc.findings); got != tc.want {
+				t.Errorf("ShouldFail with fail_on=%q = %v, want %v", tc.failOn, got, tc.want)
+			}
+		})
+	}
+}

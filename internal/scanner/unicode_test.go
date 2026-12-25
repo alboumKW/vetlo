@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"fmt"
+	"html"
 	"strings"
 	"testing"
 
@@ -245,5 +246,63 @@ func TestBidiLongBracketLine(t *testing.T) {
 	got := ScanHiddenUnicode("labels.txt", full)
 	if len(got) != 1 || got[0].Line != 1 || !strings.Contains(got[0].Detail, "found 2 bidi") {
 		t.Fatalf("expected both controls on the 2 MiB line, got %+v", got)
+	}
+}
+
+// Every HTML entity whose value holds a variation selector, as in the entity tables that
+// HTML parsers and Markdown renderers ship.
+var entitiesWithSelector = []string{
+	"caps", "cups", "gesl", "gvertneqq", "gvnE", "lates", "lesg", "lvertneqq", "lvnE", "smtes",
+	"sqcaps", "sqcups", "varsubsetneq", "varsubsetneqq", "varsupsetneq", "varsupsetneqq",
+	"vsubnE", "vsubne", "vsupnE", "vsupne",
+}
+
+func TestStandardVariationSequences(t *testing.T) {
+	var table strings.Builder
+	for _, name := range entitiesWithSelector {
+		value := html.UnescapeString("&" + name + ";")
+		if !strings.HasSuffix(value, "\ufe00") {
+			t.Fatalf("&%s; = %+q, expected a value that ends in U+FE00", name, value)
+		}
+		fmt.Fprintf(&table, "  %q: \"%s\",\n", name, value)
+	}
+	for _, tc := range []struct{ name, path, text string }{
+		{"HTML entity table", "maps/entities.json", "{\n" + table.String() + "  \"amp\": \"&\"\n}\n"},
+		{"HTML entity table on one line", "entities.js", strings.ReplaceAll(table.String(), "\n", "")},
+		{"text style check marks", "watch.test.js", strings.Repeat("  \u2716\ufe0e failed \u2714\ufe0e passed\n", 25)},
+		{"text style beside emoji style", "README.md", strings.Repeat("\u2600\ufe0e \u2600\ufe0f\n", 40)},
+	} {
+		if got := ScanFile(tc.path, []byte(tc.text)); len(got) != 0 {
+			t.Errorf("%s: expected no findings, got %+v", tc.name, got)
+		}
+	}
+
+	// Only the selector that directly follows its own base is part of a standard sequence.
+	for _, tc := range []struct{ name, text, detail string }{
+		{"U+FE00 after ASCII", strings.Repeat("a\ufe00", 16), "found 16 total"},
+		{"U+FE0E after ASCII", strings.Repeat("a\ufe0e", 16), "found 16 total"},
+		{"U+FE00 after an emoji", strings.Repeat("\u2716\ufe00", 16), "found 16 total"},
+		{"U+FE0E after a math symbol", strings.Repeat("\u2269\ufe0e", 16), "found 16 total"},
+		{"U+FE00 after a math symbol with no such entity", strings.Repeat("\u2264\ufe00", 16), "found 16 total"},
+		{"other selectors after a math symbol", strings.Repeat("\u2269\ufe01", 16), "found 16 total"},
+		{"supplementary selectors after a math symbol", strings.Repeat("\u2269\U000e0100", 16), "found 16 total"},
+		{"second selector after a math symbol", strings.Repeat("\u2269\ufe00\ufe00", 16), "found 16 total"},
+		{"second selector after an emoji", strings.Repeat("\u2716\ufe0e\ufe0f", 16), "found 16 total"},
+		{"run after a math symbol", "\u2269\ufe00\ufe00\ufe00\ufe00\ufe00", "found 4 total variation selectors (max run 4)"},
+		{"run after an emoji", "\u2716\ufe0e\ufe0e\ufe0f\ufe0e\ufe0f", "found 4 total variation selectors (max run 4)"},
+		{"selector at the start of a line", strings.Repeat("\u2269\n\ufe00", 16), "found 16 total"},
+	} {
+		got := ScanFile("AGENTS.md", []byte(tc.text+"\n"))
+		if len(got) != 1 || got[0].RuleID != "VLT005" || got[0].Severity != finding.SeverityCritical || !strings.Contains(got[0].Detail, tc.detail) {
+			t.Errorf("%s: expected one CRITICAL VLT005 with %q, got %+v", tc.name, tc.detail, got)
+		}
+	}
+	// 15 other selectors stay below the limit, and standard sequences do not add to them.
+	mixed := strings.Repeat("a\ufe00", 15) + "\n" + table.String()
+	if got := ScanFile("notes.md", []byte(mixed)); len(got) != 0 {
+		t.Errorf("15 other selectors: expected no findings, got %+v", got)
+	}
+	if got := ScanFile("notes.md", []byte(mixed+"a\ufe00\n")); len(got) != 1 || !strings.Contains(got[0].Detail, "found 16 total") {
+		t.Errorf("16 other selectors beside an entity table: expected one finding, got %+v", got)
 	}
 }

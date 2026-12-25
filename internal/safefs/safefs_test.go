@@ -118,3 +118,23 @@ func TestNilDirSafeMethods(t *testing.T) {
 		t.Fatalf("expected nil Dir.Readlink to return error")
 	}
 }
+
+func TestSameFile(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("same content"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := OpenDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if !d.SameFile("a", "./a") {
+		t.Error("two spellings of one path must be the same file")
+	}
+	if d.SameFile("a", "b") || d.SameFile("a", "missing") {
+		t.Error("different or missing files must not be the same file")
+	}
+}

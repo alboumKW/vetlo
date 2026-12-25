@@ -1011,7 +1011,7 @@ VLT005  critical       Hidden bidirectional or invisible Unicode characters (Tro
 VLT006  high/med       VS Code folderOpen task, workspace executable override (.vscode, *.code-workspace), or devcontainer lifecycle command
 VLT007  med/high       Repository MCP server command/URL (.mcp.json, .vscode, *.code-workspace, .gemini/settings.json), automatic agent hook (.claude/settings.json, .gemini/settings.json), or .gemini/.env override
 VLT008  med/high       npm/pnpm/yarn install lifecycle script, binding.gyp, .pnpmfile.cjs/.pnpmfile.mjs, .npmrc hook, .yarnrc.yml/.yarnrc yarnPath/plugins, .env.yarn, .pnp.cjs loader, or Python setup.py/pyproject.toml build hook
-VLT009  high           Suspicious Rust build.rs pattern or .cargo/config.toml wrapper/runner/linker override
+VLT009  high           Suspicious pattern in a Rust build script (build.rs or a Cargo.toml build path), or .cargo/config.toml wrapper/runner/linker override
 VLT010  low/med        Unpinned GitHub Action (mutable version tag or floating @main/@master)
 VLT011  med/high       Active git hook in .git/hooks or custom hooks in .githooks/ or .husky/
 VLT012  high           GitHub Actions pull_request_target combined with PR head checkout

@@ -200,7 +200,9 @@ func TestScanRepoCargoBuildDeepScriptPaths(t *testing.T) {
 				}
 			})
 			t.Logf("%.0f allocations", allocs)
-			if allocs > 150_000 {
+			// Opening a directory allocates more on Windows, which needs about 180,000 here and
+			// Linux 26,000. Without the limits it is 460,000 or more on Linux.
+			if allocs > 300_000 {
 				t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
 			}
 		})

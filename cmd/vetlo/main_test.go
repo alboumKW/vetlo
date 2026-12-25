@@ -506,14 +506,14 @@ func TestReportWriteRefusesSymlinkRedirect(t *testing.T) {
 }
 
 func TestCLICoveragePoliciesScopedApprovalsAndHookTargetOverride(t *testing.T) {
-	// 1. fail_on_unsupported_lockfile: false (default) passes on yarn.lock; true fails with VLT014 category="coverage".
-	yarnDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(yarnDir, "yarn.lock"), []byte("# yarn lockfile v1\n"), 0o644); err != nil {
+	// 1. fail_on_unsupported_lockfile: false (default) passes on bun.lock; true fails with VLT014 category="coverage".
+	bunDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bunDir, "bun.lock"), []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	if code := run([]string{"check", yarnDir, "--offline", "--no-color"}, &out, &errOut); code != 0 {
-		t.Fatalf("default check on yarn.lock exited %d, want 0\n%s\n%s", code, out.String(), errOut.String())
+	if code := run([]string{"check", bunDir, "--offline", "--no-color"}, &out, &errOut); code != 0 {
+		t.Fatalf("default check on bun.lock exited %d, want 0\n%s\n%s", code, out.String(), errOut.String())
 	}
 	cfgPath := filepath.Join(t.TempDir(), "policy.json")
 	if err := os.WriteFile(cfgPath, []byte(`{"fail_on_unsupported_lockfile": true}`), 0o644); err != nil {
@@ -521,7 +521,7 @@ func TestCLICoveragePoliciesScopedApprovalsAndHookTargetOverride(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	if code := run([]string{"check", yarnDir, "--offline", "--config", cfgPath, "--format", "json"}, &out, &errOut); code != 1 {
+	if code := run([]string{"check", bunDir, "--offline", "--config", cfgPath, "--format", "json"}, &out, &errOut); code != 1 {
 		t.Fatalf("fail_on_unsupported_lockfile check exited %d, want 1\n%s\n%s", code, out.String(), errOut.String())
 	}
 	if !strings.Contains(out.String(), `"category": "coverage"`) {

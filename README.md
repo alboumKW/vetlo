@@ -196,11 +196,13 @@ An untrusted repository cannot suppress its own findings:
 
 ## Lockfiles, Reporting & Scope
 
-- **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9/v10, JSON lockfiles, and branch lockfiles `pnpm-lock.*.yaml`), `Cargo.lock` (v1-v4), `uv.lock`, `go.mod`, `go.work`.
+- **Supported lockfiles:** `package-lock.json` (v1-v3), `npm-shrinkwrap.json`, `pnpm-lock.yaml` (v6/v9/v10, JSON lockfiles, and branch lockfiles `pnpm-lock.*.yaml`), `Cargo.lock` (v1-v4), `uv.lock`, `go.mod`, `go.work`, `yarn.lock` (Yarn Classic v1, and Yarn Berry with `__metadata` versions 4 to 10).
 - **Go replacements** — For a requirement in the same file, an exact-version `replace` takes precedence over an unversioned replacement. Vetlo records the selected remote target and skips local directories. It flags cross-path replacements as non-standard sources and excludes them from public lookups. Standalone remote replacements remain visible because a workspace member or transitive dependency may select them.
 - **uv artifacts** — A same-version diff reports files added or removed separately from digest changes. For a URL present on both sides, Vetlo still flags a changed or missing digest even if other wheels were added or removed.
+- **Yarn sources** — Vetlo treats `registry.yarnpkg.com` and `registry.npmjs.org` as the same registry and flags `http://` registry URLs. It checks a `patch:` entry under the package it wraps, and skips workspaces, links, and local directories. A Yarn Classic `resolutions` override is HIGH when the lockfile records the `npm:` alias or registry tarball that replaced the package, and a CRITICAL URL mismatch when it does not. Yarn Berry does not record a custom registry, so list internal names in `private_packages`.
+- **Yarn checksums** — A Yarn Berry checksum covers Yarn's own cache archive, not the npm tarball, and vetlo compares it only while its cache key stays the same. A changed cache key or compression level, or a move from Yarn Classic to Berry, gives one `VLT014` for the lockfile; run `yarn install --check-cache` to verify the archives. Merge conflict markers and syntax that Yarn does not generate also fail closed with `VLT014`.
 - **Online coverage** — If no packages qualify for public lookup, cooldown and OSV report `skipped` with a reason. This includes empty dependency diffs and scans containing only private packages.
-- **Detected as unsupported:** `yarn.lock`, `bun.lock`, `bun.lockb`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`.
+- **Detected as unsupported:** `bun.lock`, `bun.lockb`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`.
 - **Output formats & check coverage:** `--format text` (default), `json`, `markdown`, `sarif` (2.1.0), plus `--markdown-out` and `--sarif-out`. Every report surfaces per-check coverage (`static`, `lockfiles`, `cooldown`, `osv` as `ran`, `skipped`, `partial`, or `failed`): `checks` in JSON, `Coverage:` in Markdown, header notes in Text, and `runs[0].properties.checks` plus `invocations[0].toolExecutionNotifications` in SARIF.
 - **Exit codes:** `0` pass, `1` blocking finding at or above `--fail-on`, `2` CLI or runtime error.
 

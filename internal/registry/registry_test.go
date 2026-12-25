@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/bits"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -4467,5 +4469,111 @@ func TestDuplicateArtifactAndIntegrityMerge(t *testing.T) {
 	}
 	if len(got) == 0 || got[0].RuleID != "VLT015" || !strings.Contains(got[0].Detail, "dup_pkg-1.0.0.tar.gz") {
 		t.Fatalf("expected VLT015 for mismatched second duplicate artifact digest, got %+v", got)
+	}
+}
+
+func TestYarnLockLookups(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	const lock = `# yarn lockfile v1
+
+
+"app-lib@link:./lib":
+  version "0.0.0"
+
+corp@^1.0.0:
+  version "1.0.0"
+  resolved "https://npm.corp.example/corp/-/corp-1.0.0.tgz"
+
+"fresh-alias@npm:fresh-pkg@^2.0.0":
+  version "2.0.0"
+  resolved "https://registry.yarnpkg.com/fresh-pkg/-/fresh-pkg-2.0.0.tgz"
+
+from-git@owner/from-git:
+  version "1.0.0"
+  resolved "https://codeload.github.com/owner/from-git/tar.gz/d8b93b1c20d4820323477f2c60db016ab3e73192"
+
+old-pkg@^1.0.0:
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/old-pkg/-/old-pkg-1.0.0.tgz"
+
+wanted@^1.0.0, "wanted@npm:replacement@3.0.0":
+  version "3.0.0"
+  resolved "https://registry.yarnpkg.com/replacement/-/replacement-3.0.0.tgz"
+`
+	pkgs, err := lockfile.Parse("yarn.lock", []byte(lock))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	depsQueried, osvQueried := map[string]bool{}, map[string]bool{}
+	depsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Requests []struct {
+				VersionKey map[string]string `json:"versionKey"`
+			} `json:"requests"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		responses := []map[string]any{}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, q := range req.Requests {
+			depsQueried[q.VersionKey["name"]] = true
+			age := 400 * 24 * time.Hour
+			if q.VersionKey["name"] == "fresh-pkg" {
+				age = 24 * time.Hour
+			}
+			responses = append(responses, map[string]any{
+				"request": map[string]any{"versionKey": q.VersionKey},
+				"version": map[string]string{"publishedAt": now.Add(-age).Format(time.RFC3339)},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"responses": responses})
+	}))
+	defer depsServer.Close()
+	osvServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, q := range req.Queries {
+			osvQueried[q.Package.Name] = true
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": make([]struct{}, len(req.Queries))})
+	}))
+	defer osvServer.Close()
+	npmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"name":     strings.TrimPrefix(r.URL.Path, "/"),
+			"versions": map[string]any{"1.0.0": map[string]any{}, "2.0.0": map[string]any{}, "3.0.0": map[string]any{}},
+		})
+	}))
+	defer npmServer.Close()
+
+	client := NewClient(NewMemoryCache())
+	client.DepsDevURL, client.OSVURL, client.NPMURL = depsServer.URL, osvServer.URL, npmServer.URL
+	client.Now = func() time.Time { return now }
+	details := map[string]string{}
+	var got []string
+	for _, f := range client.CheckPackages(context.Background(), pkgs, CheckOptions{MinAge: 7 * 24 * time.Hour}) {
+		got = append(got, f.RuleID+" "+f.Package)
+		details[f.Package] = f.Detail
+	}
+	slices.Sort(got)
+	if want := []string{"VLT002 fresh-pkg", "VLT004 corp", "VLT004 from-git", "VLT004 replacement"}; !slices.Equal(got, want) {
+		t.Errorf("findings = %q, want %q", got, want)
+	}
+	if strings.Contains(details["replacement"], "instead of the default") || !strings.Contains(details["corp"], "https://npm.corp.example instead of the default") {
+		t.Errorf("only corp comes from another registry, got %q", details)
+	}
+	want := map[string]bool{"fresh-pkg": true, "old-pkg": true, "replacement": true}
+	if !maps.Equal(depsQueried, want) || !maps.Equal(osvQueried, want) {
+		t.Errorf("queried deps.dev=%v OSV=%v, want the real registry names %v", depsQueried, osvQueried, want)
 	}
 }

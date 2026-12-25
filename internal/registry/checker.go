@@ -304,6 +304,9 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 		if p.NonStandardSource {
 			title := fmt.Sprintf("Non-standard package source for %s@%s", safeName, safeVer)
 			detail := fmt.Sprintf("resolved from origin %s instead of the default %s registry", newOrigin, p.Ecosystem)
+			if p.VerifyPublicIdentity && strings.HasPrefix(p.SourceURL, "https://") {
+				detail = fmt.Sprintf("an override or a direct tarball URL selects this package from the default %s registry", p.Ecosystem)
+			}
 			if hasSwap {
 				title = fmt.Sprintf("Non-standard package source for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost)
 				detail = fmt.Sprintf("source origin changed from %s (%s) to %s", oldOrigin, redactVersion(p.PrevVersion), newOrigin)

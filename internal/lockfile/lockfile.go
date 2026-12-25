@@ -36,6 +36,9 @@ type Package struct {
 	PrevArtifactURLs       []string
 	uvHashes               map[string][]string
 	prevUVHashes           map[string][]string
+	yarnFormat             string            // checksum format shared by the entries of one yarn.lock
+	yarnTarballSHA1        string            // sha1 fragment of a Yarn Classic URL
+	yarnPatched            map[string]string // Yarn Berry patch: locator to the checksum of its archive
 	File                   string
 	NonStandardSource      bool
 	SourceMismatch         bool
@@ -219,7 +222,7 @@ func IsSupportedLockfile(path string) bool {
 		return true
 	}
 	switch base {
-	case "package-lock.json", "npm-shrinkwrap.json", "cargo.lock", "uv.lock", "go.mod", "go.work":
+	case "package-lock.json", "npm-shrinkwrap.json", "cargo.lock", "uv.lock", "go.mod", "go.work", "yarn.lock":
 		return true
 	default:
 		return false
@@ -228,7 +231,7 @@ func IsSupportedLockfile(path string) bool {
 
 func IsUnsupportedLockfile(path string) bool {
 	switch strings.ToLower(filepath.Base(path)) {
-	case "yarn.lock", "bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock", "pdm.lock":
+	case "bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock", "pdm.lock":
 		return true
 	default:
 		return false
@@ -267,6 +270,8 @@ func Parse(relPath string, data []byte) ([]Package, error) {
 			pkgs, err = parseUVLock(norm, data)
 		case "go.mod", "go.work":
 			pkgs, err = parseGoMod(norm, data)
+		case "yarn.lock":
+			pkgs, err = parseYarnLock(norm, data)
 		default:
 			return nil, fmt.Errorf("unsupported lockfile %s", relPath)
 		}
@@ -404,6 +409,7 @@ func stringSlicesEqual(a, b []string) bool {
 // resolved URL swaps (including implicit-registry transitions and duplicate installations),
 // and individual wheel/sdist URL swaps.
 func DiffAddedOrUpdated(base, head []Package) []Package {
+	base, head = comparableYarnChecksums(base, head)
 	baseSet := make(map[string]bool, len(base))
 	headSet := make(map[string]bool, len(head))
 	baseByInstall := make(map[string]Package, len(base))
@@ -425,6 +431,9 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			continue
 		}
 		nk := pkgNameKey(p)
+		if yarnClassicPinRetained(baseByName[nk], p) {
+			continue
+		}
 		headEff := effectiveComparableSource(p)
 		headDecl := strings.TrimSpace(p.DeclaredSource)
 		headInt := strings.TrimSpace(p.Integrity)
@@ -562,7 +571,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			seenAddedInt[k] = i
 		}
 	}
-	return Deduplicate(added)
+	return Deduplicate(append(added, yarnPatchedChecksumChanges(base, head)...))
 }
 
 // IntegrityChanges compares existing digests independently of artifact additions

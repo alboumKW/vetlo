@@ -1,6 +1,7 @@
 package lockfile
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -47,6 +48,39 @@ func FuzzParsePNPMLock(f *testing.F) {
 			if p.Ecosystem != EcosystemNPM {
 				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
 			}
+		}
+	})
+}
+
+func FuzzParseYarnLock(f *testing.F) {
+	sum := strings.Repeat("a", 128)
+	for _, s := range []string{
+		"# yarn lockfile v1\n\n\nchalk@^5.0.0, \"c@npm:chalk@^5.0.0\":\n  version \"5.3.0\"\n  resolved \"https://registry.yarnpkg.com/chalk/-/chalk-5.3.0.tgz#71a831146ee02732b4a61d2d3c11204564753454\"\n  integrity sha512-abc==\n  dependencies:\n    ms \"^2.1.3\"\n",
+		"\"x@git+ssh://git@github.com/o/x.git\":\n  version \"1.0.0\"\n  resolved \"git+ssh://git@github.com/o/x.git#71a831146ee02732b4a61d2d3c11204564753454\"\n\n\"y@link:./y\":\n  version \"0.0.0\"\n  uid \"\"\n",
+		"__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"chalk@npm:^5.0.0, c@npm:chalk@^5.0.0\":\n  version: 5.3.0\n  resolution: \"chalk@npm:5.3.0\"\n  checksum: 10c0/" + sum + "\n  dependenciesMeta:\n    ms:\n      optional: true\n  languageName: node\n  linkType: hard\n",
+		"__metadata:\n  version: 6\n  cacheKey: 8\n\n\"ms@patch:ms@^2.0.0#./ms.patch\":\n  version: 2.1.3\n  resolution: \"ms@patch:ms@npm%3A2.1.3#./ms.patch::version=2.1.3&hash=b5f058\"\n  checksum: " + sum + "\n\n? \"x@https://evil.example/x.tgz\"\n:\n  version: 1.0.0\n  resolution: \"x@https://evil.example/x.tgz\"\n",
+		"__metadata:\n  version: 8\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n<<<<<<< HEAD\n=======\n>>>>>>> x\n",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pkgs, err := parseYarnLock("yarn.lock", data)
+		if err != nil {
+			return
+		}
+		for _, p := range pkgs {
+			if p.Ecosystem != EcosystemNPM {
+				t.Fatalf("unexpected ecosystem %q", p.Ecosystem)
+			}
+			if p.Name == "" || p.Version == "" {
+				t.Fatalf("package without an identity: %+v", p)
+			}
+			if !p.NonStandardSource && !npmRegistryNameRE.MatchString(p.Name) {
+				t.Fatalf("standard package with an invalid name %q", p.Name)
+			}
+		}
+		if added := DiffAddedOrUpdated(pkgs, pkgs); len(added) != 0 {
+			t.Fatalf("a lockfile differs from itself: %+v", added)
 		}
 	})
 }

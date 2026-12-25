@@ -210,6 +210,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	var jobs []scanJob
 	filesByLower := map[string][]string{}
 	symlinksByLower := map[string][]string{}
+	dirsByLower := map[string][]string{}
 	var walk func(cur *safefs.Dir, prefix string) error
 	walk = func(cur *safefs.Dir, prefix string) error {
 		entries, err := cur.ReadEntries()
@@ -255,9 +256,13 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 
 			if ent.Kind == safefs.EntryDir {
 				if name == ".git" {
+					low := strings.ToLower(norm)
+					dirsByLower[low] = append(dirsByLower[low], norm)
 					continue
 				}
 				if opts.SkipInstalledDeps && reportedSkipDirs[name] {
+					low := strings.ToLower(norm)
+					dirsByLower[low] = append(dirsByLower[low], norm)
 					res.SkippedDirs = append(res.SkippedDirs, norm)
 					continue
 				}
@@ -288,6 +293,8 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				if subErr != nil {
 					return fmt.Errorf("traverse %s: %w", norm, subErr)
 				}
+				low := strings.ToLower(norm)
+				dirsByLower[low] = append(dirsByLower[low], norm)
 				walkErr := walk(sub, norm)
 				_ = sub.Close()
 				if walkErr != nil {
@@ -641,7 +648,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	}
 
 	if len(cargoTargets) > 0 {
-		res.Findings = append(res.Findings, scanCargoBuildTargets(safeDir, cargoTargets, jobs, res.Findings, filesByLower, symlinksByLower)...)
+		res.Findings = append(res.Findings, scanCargoBuildTargets(safeDir, cargoTargets, jobs, res.Findings, filesByLower, symlinksByLower, dirsByLower)...)
 	}
 
 	sort.Strings(res.Lockfiles)

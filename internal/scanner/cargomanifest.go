@@ -486,8 +486,11 @@ func resolveCargoBuildPath(dir, raw string) (string, error) {
 		return "", errors.New("the path has no file name")
 	}
 	p := path.Join(dir, raw)
-	if strings.HasPrefix(p, "../") {
+	if p == ".." || strings.HasPrefix(p, "../") {
 		return "", errors.New("the path leaves the scanned directory")
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) || len(p) >= 2 && p[1] == ':' {
+		return "", errors.New("the path is absolute")
 	}
 	return p, nil
 }
@@ -547,17 +550,30 @@ func cargoBuildScripts(relPath string, data []byte) ([]CargoBuildScript, *cargoB
 		if strings.Contains(raw, `\`) {
 			spellings = append(spellings, strings.ReplaceAll(raw, `\`, "/"))
 		}
+		var resolved []string
+		valid := true
 		for _, s := range spellings {
 			p, perr := resolveCargoBuildPath(dir, s)
 			if perr != nil {
 				fail("build script %q: %v", truncateText(raw, 120), perr)
-				continue
+				valid = false
+				break
 			}
-			add(p)
 			// Cargo removes ".." from a single path but leaves it in an array for the
-			// filesystem. The two differ after a symlink, so return both readings.
+			// filesystem. Return both readings for a single string and only the raw path
+			// for an array so the cleaned path does not mask symlink changes in diffs.
 			if containsDotDotSegment(s) {
-				add(strings.TrimPrefix(dir+"/"+s, "./"))
+				if v.kind != tomlArray {
+					resolved = append(resolved, p)
+				}
+				resolved = append(resolved, strings.TrimPrefix(dir+"/"+s, "./"))
+			} else {
+				resolved = append(resolved, p)
+			}
+		}
+		if valid {
+			for _, p := range resolved {
+				add(p)
 			}
 		}
 	}
@@ -602,7 +618,7 @@ func cargoBuildTargets(manifest string, data []byte) []cargoBuildTarget {
 
 // scanCargoBuildTargets scans the scripts that manifests name. walked holds the files the
 // walk has already read and reported its findings.
-func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walked []scanJob, reported []finding.Finding, filesByLower, symlinksByLower map[string][]string) []finding.Finding {
+func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walked []scanJob, reported []finding.Finding, filesByLower, symlinksByLower, dirsByLower map[string][]string) []finding.Finding {
 	sort.Slice(targets, func(i, j int) bool {
 		if targets[i].path != targets[j].path {
 			return targets[i].path < targets[j].path
@@ -643,7 +659,7 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 		if i > 0 && t.path == targets[i-1].path {
 			continue
 		}
-		files, err := resolveCargoScriptPath(safeDir, links, t.path, filesByLower, symlinksByLower)
+		files, err := resolveCargoScriptPath(safeDir, links, t.path, filesByLower, symlinksByLower, dirsByLower)
 		if err != nil {
 			fail(t, path.Clean(t.path), "Cargo build script path could not be resolved safely", err)
 		}
@@ -679,12 +695,12 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 // resolveCargoScriptPath returns the regular files a script path can mean: with exact names,
 // as on Linux, and with letter case ignored, as on Windows and macOS. Both are needed, because
 // a harmless case variant could otherwise hide the file that Cargo runs.
-func resolveCargoScriptPath(safeDir *safefs.Dir, finder *safefs.LinkFinder, p string, filesByLower, symlinksByLower map[string][]string) ([]string, error) {
-	if os.PathSeparator == '\\' {
-		p = strings.ReplaceAll(p, `\`, "/")
+func resolveCargoScriptPath(safeDir *safefs.Dir, finder *safefs.LinkFinder, p string, filesByLower, symlinksByLower, dirsByLower map[string][]string) ([]string, error) {
+	if os.PathSeparator == '\\' && strings.Contains(p, `\`) {
+		return nil, nil // the manifest reader also returns this path with slashes
 	}
-	exact, err := followCargoScriptLinks(safeDir, finder, p, nil)
-	folded, foldErr := followCargoScriptLinks(safeDir, finder, p, symlinksByLower)
+	exact, err := followCargoScriptLinks(safeDir, finder, p, nil, nil, nil)
+	folded, foldErr := followCargoScriptLinks(safeDir, finder, p, symlinksByLower, filesByLower, dirsByLower)
 	if err == nil {
 		err = foldErr
 	}
@@ -710,7 +726,7 @@ func resolveCargoScriptPath(safeDir *safefs.Dir, finder *safefs.LinkFinder, p st
 
 // followCargoScriptLinks replaces the symlinks in a path with their targets. It reads only the
 // links themselves, so the file opened afterwards is a regular file inside the repository.
-func followCargoScriptLinks(safeDir *safefs.Dir, finder *safefs.LinkFinder, p string, symlinksByLower map[string][]string) (string, error) {
+func followCargoScriptLinks(safeDir *safefs.Dir, finder *safefs.LinkFinder, p string, symlinksByLower, filesByLower, dirsByLower map[string][]string) (string, error) {
 	const maxHops = 8
 	rest := strings.Split(p, "/")
 	var done []string
@@ -729,9 +745,13 @@ func followCargoScriptLinks(safeDir *safefs.Dir, finder *safefs.LinkFinder, p st
 		}
 		done = append(done, part)
 		link := strings.Join(done, "/")
-		if links := symlinksByLower[strings.ToLower(link)]; len(links) > 1 {
+		low := strings.ToLower(link)
+		if links := symlinksByLower[low]; len(links) > 1 {
 			return "", errors.New("symlinks differ only in letter case")
 		} else if len(links) == 1 {
+			if len(filesByLower[low]) > 0 || len(dirsByLower[low]) > 0 {
+				return "", errors.New("a symlink collides in letter case with another path")
+			}
 			link = links[0]
 		} else if !finder.IsSymlink(filepath.FromSlash(link)) {
 			continue

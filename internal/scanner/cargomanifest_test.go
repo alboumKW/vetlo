@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/alboumKW/vetlo/internal/finding"
+	"github.com/alboumKW/vetlo/internal/safefs"
 )
 
 const (
@@ -79,6 +80,11 @@ func TestScanRepoCargoBuildScripts(t *testing.T) {
 		{name: "two manifests, one script", files: tree{"p/Cargo.toml": cargoPackage(`build = "../gen.rs"`), "q/Cargo.toml": cargoPackage(`build = "../gen.rs"`), "gen.rs": evilBuildScript}, want: "VLT009 gen.rs"},
 		{name: "other letter case", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/Gen.rs"`), "p/tools/gen.rs": evilBuildScript}, want: "VLT009 p/tools/gen.rs"},
 		{name: "backslash separator", files: tree{"p/Cargo.toml": cargoPackage(`build = 'tools\gen.rs'`), "p/tools/gen.rs": evilBuildScript}, want: "VLT009 p/tools/gen.rs"},
+		{name: "backslash dot-dot inside the repository", files: tree{"p/Cargo.toml": cargoPackage(`build = '..\shared\gen.rs'`), "shared/gen.rs": evilBuildScript}, want: "VLT009 shared/gen.rs"},
+		{name: "backslash dot-dot inside the repository, benign", files: tree{"p/Cargo.toml": cargoPackage(`build = '..\shared\gen.rs'`), "shared/gen.rs": okBuildScript}},
+		{name: "backslash outside the repository", files: tree{"p/Cargo.toml": cargoPackage(`build = '..\..\gen.rs'`)}, want: "VLT014 p/Cargo.toml"},
+		{name: "backslash dot-dot no file name", files: tree{"p/Cargo.toml": cargoPackage(`build = 'a\..'`)}, want: "VLT014 p/Cargo.toml"},
+		{name: "backslash symlink error reported once", files: tree{"p/Cargo.toml": cargoPackage(`build = 'tools\gen.rs'`), "p/tools": "->/nonexistent"}, want: "VLT014 p/tools/gen.rs"},
 		{name: "skipped directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "target/build.rs"`), "p/target/build.rs": evilBuildScript}, skipDeps: true, want: "VLT009 p/target/build.rs"},
 		{name: "missing script", files: tree{"p/Cargo.toml": custom}},
 		{name: "directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "tools"`), "p/tools/x": "1"}, want: "VLT014 p/tools"},
@@ -94,9 +100,14 @@ func TestScanRepoCargoBuildScripts(t *testing.T) {
 		{name: "symlink loop", files: tree{"p/Cargo.toml": custom, "p/tools": "->loop", "p/loop": "->tools"}, want: "VLT014 p/tools/gen.rs"},
 		{name: "symlinked build.rs named explicitly", files: tree{"p/Cargo.toml": cargoPackage(`build = "build.rs"`), "p/build.rs": "->/nonexistent"}, want: "VLT014 p/build.rs"},
 		{name: "dot-dot after a symlink", files: tree{"p/Cargo.toml": cargoPackage(`build = ["ln/../gen.rs"]`), "p/ln": "->../shared", "shared/x": "1", "gen.rs": evilBuildScript}, want: "VLT009 gen.rs"},
-		// A harmless case variant must not hide the file that a case-sensitive Cargo runs.
-		{name: "case variant is a symlinked directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": evilBuildScript, "p/tools": "->../shared", "shared/gen.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/Tools/gen.rs"},
-		{name: "case variant is a symlinked file", files: tree{"p/Cargo.toml": cargoPackage(`build = "gen.rs"`), "p/gen.rs": evilBuildScript, "p/GEN.rs": "->../shared/ok.rs", "shared/ok.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/gen.rs"},
+		// A harmless case variant must not hide the file that a case-sensitive Cargo runs,
+		// and a symlink colliding in letter case with a regular directory or file fails closed.
+		{name: "case variant is a symlinked directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/gen.rs"`), "p/Tools/gen.rs": evilBuildScript, "p/tools": "->../shared", "shared/gen.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/Tools/gen.rs; VLT014 p/Tools/gen.rs"},
+		{name: "case variant is a symlinked file", files: tree{"p/Cargo.toml": cargoPackage(`build = "gen.rs"`), "p/gen.rs": evilBuildScript, "p/GEN.rs": "->../shared/ok.rs", "shared/ok.rs": okBuildScript}, caseSensitive: true, want: "VLT009 p/gen.rs; VLT014 p/gen.rs"},
+		{name: "symlinked directory collides with uppercase directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "tools/gen.rs"`), "p/tools": "->../shared", "shared/gen.rs": okBuildScript, "p/TOOLS/gen.rs": evilBuildScript}, caseSensitive: true, want: "VLT014 p/tools/gen.rs"},
+		{name: "symlinked file collides with uppercase file", files: tree{"p/Cargo.toml": cargoPackage(`build = "gen.rs"`), "p/gen.rs": "->../shared/ok.rs", "shared/ok.rs": okBuildScript, "p/GEN.rs": evilBuildScript}, caseSensitive: true, want: "VLT014 p/gen.rs"},
+		{name: "case-different symlink without collision, benign", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/gen.rs"`), "p/tools": "->../shared", "shared/gen.rs": okBuildScript}, caseSensitive: true},
+		{name: "case-different symlink without collision, evil", files: tree{"p/Cargo.toml": cargoPackage(`build = "Tools/gen.rs"`), "p/tools": "->../shared", "shared/gen.rs": evilBuildScript}, caseSensitive: true, want: "VLT009 shared/gen.rs"},
 		{name: "case variant outside a skipped directory", files: tree{"p/Cargo.toml": cargoPackage(`build = "target/gen.rs"`), "p/target/gen.rs": evilBuildScript, "p/Target/gen.rs": okBuildScript}, skipDeps: true, caseSensitive: true, want: "VLT009 p/target/gen.rs"},
 		{name: "many case variants", files: manyVariants(MaxCargoCaseVariants), caseSensitive: true, want: "VLT009 p/Abcdefgh.rs"},
 		{name: "too many case variants", files: manyVariants(MaxCargoCaseVariants + 1), caseSensitive: true, want: "VLT014 p/abcdefgh.rs"},
@@ -238,6 +249,7 @@ func TestExtractCargoBuildScripts(t *testing.T) {
 		{"empty array", head + "build = []", ""},
 		{"outside the package", head + "build = \"../shared/a.rs\"", "shared/a.rs p/../shared/a.rs"},
 		{"dot-dot", head + "build = \"ln/../a.rs\"", "p/a.rs p/ln/../a.rs"},
+		{"array dot-dot", head + "build = [\"ln/../a.rs\"]", "p/ln/../a.rs"},
 		{"backslash", head + "build = \"tools\\\\a.rs\"", "p/tools\\a.rs p/tools/a.rs"},
 		{"quoted header and key", "[ \"package\" ] # c\n'build' = \"a.rs\"", "p/a.rs"},
 		{"escaped header and key", "[\"pack\\u0061ge\"]\n\"b\\x75ild\" = \"t\\u006Fols/\\U00000061.rs\"", "p/tools/a.rs"},
@@ -291,6 +303,9 @@ func TestScanCargoManifestFailsClosed(t *testing.T) {
 		"drive letter":              head + "build = 'C:\\a.rs'",
 		"UNC path":                  head + "build = '\\\\host\\a.rs'",
 		"backslash dot-dot":         head + "build = '..\\..\\a.rs'",
+		"backslash no file name":    head + "build = 'a\\..'",
+		"dot-dot to backslash root": head + "build = '../\\a.rs'",
+		"dot-dot to drive letter":   head + "build = '../C:a.rs'",
 		"NTFS stream":               head + "build = \"a.rs:x\"",
 		"non-ASCII name":            head + "build = \"b\u00fcild.rs\"",
 		"overlong path":             head + "build = \"" + strings.Repeat("a", maxHookTargetBytes+1) + "\"",
@@ -347,6 +362,87 @@ func TestScanCargoManifestFailsClosed(t *testing.T) {
 	if got := ExtractCargoBuildScripts("Cargo.toml", []byte(head+"build = \"b\u00fcild.rs\"")); len(got) != 1 {
 		t.Errorf("expected the non-ASCII script, got %+v", got)
 	}
+	for _, doc := range []string{
+		head + "build = '..\\..\\gen.rs'",
+		head + "build = 'a\\..'",
+	} {
+		if got := ExtractCargoBuildScripts("p/Cargo.toml", []byte(doc)); len(got) != 0 {
+			t.Errorf("expected no extracted scripts for %q, got %+v", doc, got)
+		}
+	}
+}
+
+// Verify symlink vs directory/file case-collision detection directly so it runs even on
+// case-insensitive filesystems such as Windows and macOS.
+func TestFollowCargoScriptLinksCaseCollision(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"p", "shared"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "shared", "gen.rs"), []byte(okBuildScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.FromSlash("../shared"), filepath.Join(dir, "p", "tools")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.FromSlash("../shared/gen.rs"), filepath.Join(dir, "p", "gen.rs")); err != nil {
+		t.Fatal(err)
+	}
+
+	safeDir, err := safefs.OpenDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer safeDir.Close()
+	links := safefs.NewLinkFinder(safeDir)
+	defer links.Close()
+
+	// Symlink p/tools colliding with regular directory p/TOOLS must fail closed.
+	if _, err := followCargoScriptLinks(
+		safeDir, links, "p/tools/gen.rs",
+		map[string][]string{"p/tools": {"p/tools"}},
+		map[string][]string{"p/tools/gen.rs": {"p/TOOLS/gen.rs"}},
+		map[string][]string{"p/tools": {"p/TOOLS"}},
+	); err == nil {
+		t.Fatalf("expected error when symlink p/tools collides with directory p/TOOLS")
+	}
+
+	// Symlink p/gen.rs colliding with regular file p/GEN.rs must fail closed.
+	if _, err := followCargoScriptLinks(
+		safeDir, links, "p/gen.rs",
+		map[string][]string{"p/gen.rs": {"p/gen.rs"}},
+		map[string][]string{"p/gen.rs": {"p/GEN.rs"}},
+		nil,
+	); err == nil {
+		t.Fatalf("expected error when symlink p/gen.rs collides with file p/GEN.rs")
+	}
+
+	// Two symlinks differing only in letter case must fail closed.
+	if _, err := followCargoScriptLinks(
+		safeDir, links, "p/tools/gen.rs",
+		map[string][]string{"p/tools": {"p/TOOLS", "p/tools"}},
+		nil,
+		nil,
+	); err == nil {
+		t.Fatalf("expected error when two symlinks differ only in letter case")
+	}
+
+	// Benign control: single symlink with case-only spelling difference and no colliding
+	// directory or file resolves cleanly.
+	got, err := followCargoScriptLinks(
+		safeDir, links, "p/TOOLS/gen.rs",
+		map[string][]string{"p/tools": {"p/tools"}},
+		map[string][]string{"shared/gen.rs": {"shared/gen.rs"}},
+		map[string][]string{"p": {"p"}, "shared": {"shared"}},
+	)
+	if err != nil || got != "shared/gen.rs" {
+		t.Fatalf("benign control: got (%q, %v), want (%q, nil)", got, err, "shared/gen.rs")
+	}
 }
 
 func FuzzParseCargoBuild(f *testing.F) {
@@ -357,12 +453,15 @@ func FuzzParseCargoBuild(f *testing.F) {
 		"[[package.metadata.x]]\nbuild = '''\n'''''\n[package.build]\n",
 		"[project]\nbuild = \"\\",
 		"build = \"\"\"\"",
+		"[package]\nbuild = '..\\\\..\\\\gen.rs'\n",
+		"[package]\nbuild = 'a\\\\..'\n",
 	} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, s := range ExtractCargoBuildScripts("p/Cargo.toml", data) {
-			if s.Path == "" || strings.HasPrefix(s.Path, "/") || strings.HasPrefix(filepath.ToSlash(filepath.Clean(s.Path)), "../") {
+			clean := filepath.ToSlash(filepath.Clean(s.Path))
+			if s.Path == "" || strings.HasPrefix(s.Path, "/") || strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") {
 				t.Fatalf("build script %q is outside the repository: %q", s.Path, data)
 			}
 		}

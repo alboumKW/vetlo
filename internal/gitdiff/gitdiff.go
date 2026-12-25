@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2574,11 +2575,16 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 			lowerPrefix := strings.ToLower(prefix)
 			cands := symlinkByLower[lowerPrefix]
 			if len(cands) > 1 {
-				return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink paths for %s (%s)", prefix, joinSome(cands))
+				return "", append(traversed, cands...), fmt.Sprintf("ambiguous case-colliding symlink paths for %s (%s)", prefix, joinSome(cands))
 			}
 			if len(cands) == 1 {
 				if trackedPrefixesByLower != nil && len(trackedPrefixesByLower[lowerPrefix]) > 1 {
-					return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink and directory paths for %s (%s)", prefix, joinSome(trackedPrefixesByLower[lowerPrefix]))
+					colliding := trackedPrefixesByLower[lowerPrefix]
+					traversed = append(traversed, colliding...)
+					if !slices.Contains(colliding, cands[0]) {
+						traversed = append(traversed, cands[0])
+					}
+					return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink and directory paths for %s (%s)", prefix, joinSome(colliding))
 				}
 				linkPath = cands[0]
 			}

@@ -28,12 +28,16 @@ type cargoBuildDiff struct {
 	loadIndex              func() *repoFileIndex
 	reported               []finding.Finding
 
-	index        *repoFileIndex
-	touchedLinks map[string]bool // changed symlinks, in lower case
-	selected     []cargoSelection
-	inBase       map[string]bool // files that were already a build script in the base
-	covered      map[string]bool // files that have a VLT014 finding
-	out          []finding.Finding
+	index            *repoFileIndex
+	allLinksLower    map[string]bool // head and base symlinks, in lower case
+	touchedLinks     map[string]bool // changed head or base symlinks, in lower case
+	touchedLower     map[string]bool // changed paths, in lower case
+	submodulesLower  map[string]bool // submodule paths, in lower case
+	baseSymlinkLower map[string][]string
+	selected         []cargoSelection
+	inBase           map[string]bool // files that were already a build script in the base
+	covered          map[string]bool // files that have a VLT014 finding
+	out              []finding.Finding
 }
 
 type cargoSelection struct {
@@ -59,17 +63,35 @@ func isFileMissing(err error) bool {
 
 func (d *cargoBuildDiff) run(manifests []manifestQueueItem) []finding.Finding {
 	var links []string
+	d.allLinksLower = make(map[string]bool, len(d.symlinks)+len(d.baseSymlinks))
 	d.touchedLinks = map[string]bool{}
 	for p := range d.symlinks {
+		low := strings.ToLower(p)
+		d.allLinksLower[low] = true
 		if d.touched[p] {
-			d.touchedLinks[strings.ToLower(p)] = true
+			d.touchedLinks[low] = true
 		} else if scanner.IsCargoManifest(p) { // the per-file pass reports a changed link
 			links = append(links, p)
+		}
+	}
+	for p := range d.baseSymlinks {
+		low := strings.ToLower(p)
+		d.allLinksLower[low] = true
+		if d.touched[p] {
+			d.touchedLinks[low] = true
 		}
 	}
 	sort.Strings(links)
 	if len(links)+len(manifests) == 0 {
 		return nil
+	}
+	d.touchedLower = make(map[string]bool, len(d.touched))
+	for p := range d.touched {
+		d.touchedLower[strings.ToLower(p)] = true
+	}
+	d.submodulesLower = make(map[string]bool, len(d.submodules))
+	for p := range d.submodules {
+		d.submodulesLower[strings.ToLower(p)] = true
 	}
 	if d.head == "" {
 		d.rx.links = safefs.NewLinkFinder(d.rx.repoDir)
@@ -148,13 +170,38 @@ func (d *cargoBuildDiff) cover(manifest, file, reason string) {
 	})
 }
 
+// hasPathPrefixLower reports whether any prefix of p (walking components before collapsing
+// "..") matches a lowercased entry in set.
+func hasPathPrefixLower(p string, set map[string]bool) bool {
+	if len(set) == 0 {
+		return false
+	}
+	var parts []string
+	for _, comp := range strings.Split(p, "/") {
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+			continue
+		}
+		parts = append(parts, comp)
+		if set[strings.ToLower(strings.Join(parts, "/"))] {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *cargoBuildDiff) selectScripts(manifest string, data, old []byte, changed bool) {
 	var before []scanner.CargoBuildScript
 	if changed {
 		before = scanner.ExtractCargoBuildScripts(manifest, old)
 	}
 	for _, s := range scanner.ExtractCargoBuildScripts(manifest, data) {
-		if s.Implicit && !changed {
+		if s.Implicit && !changed && !hasPathPrefixLower(s.Path, d.allLinksLower) {
 			d.inBase[s.Path] = true // the per-file pass scans it when it changes
 			continue
 		}
@@ -169,7 +216,7 @@ func (d *cargoBuildDiff) linkedManifest(link string) {
 	if d.rx.ctx.Err() != nil || !d.requireIndex(link) {
 		return
 	}
-	targets, relinked, unsafe := d.resolve(link)
+	targets, relinked, unsafe, _ := d.resolve(link)
 	if unsafe != "" {
 		d.cover(link, link, unsafe)
 	}
@@ -199,11 +246,9 @@ func (d *cargoBuildDiff) linkedManifest(link string) {
 
 // resolve returns the regular files a path can mean: with exact names, as on Linux, and with
 // letter case ignored, as on Windows and macOS. relinked says that the diff changed a symlink
-// on the way, or that too many files match to compare the path with the base.
-func (d *cargoBuildDiff) resolve(p string) (files []string, relinked bool, unsafe string) {
-	for dir := path.Clean(p); dir != "."; dir = path.Dir(dir) {
-		relinked = relinked || d.touchedLinks[strings.ToLower(dir)]
-	}
+// on the way. forceCover says that a case-variant limit overflow matches a touched path.
+func (d *cargoBuildDiff) resolve(p string) (files []string, relinked bool, unsafe string, forceCover bool) {
+	relinked = hasPathPrefixLower(p, d.touchedLinks)
 	for _, fold := range []bool{false, true} {
 		if fold && strings.Contains(p, `\`) {
 			continue // the manifest reader also returns this path with slashes
@@ -218,9 +263,25 @@ func (d *cargoBuildDiff) resolve(p string) (files []string, relinked bool, unsaf
 		if resolved == "" {
 			continue
 		}
-		variants := d.index.filesByLower[strings.ToLower(resolved)]
+		if !relinked && hasPathPrefixLower(resolved, d.touchedLinks) {
+			relinked = true
+		}
+		if !relinked && d.base != "" && len(links) > 0 && len(d.touchedLinks) > 0 {
+			if d.baseSymlinkLower == nil && len(d.baseSymlinks) > 0 {
+				d.baseSymlinkLower = buildLowerIndex(d.rx.ctx, d.baseSymlinks)
+			}
+			_, baseLinks, _ := resolveHookTargetInRepo(d.rx, d.base, d.baseSymlinks, d.baseSymlinkLower, nil, p, fold)
+			for _, l := range baseLinks {
+				relinked = relinked || d.touched[l]
+			}
+		}
+		lowResolved := strings.ToLower(resolved)
+		variants := d.index.filesByLower[lowResolved]
 		if len(variants) > scanner.MaxCargoCaseVariants {
-			variants, relinked, unsafe = nil, true, scanner.ErrCargoCaseVariants.Error()
+			variants, unsafe = nil, scanner.ErrCargoCaseVariants.Error()
+			if d.touchedLower[lowResolved] {
+				forceCover = true
+			}
 		}
 		files = append(files, variants...)
 		// A working tree on a case-insensitive filesystem opens any spelling of a name, but it
@@ -231,7 +292,7 @@ func (d *cargoBuildDiff) resolve(p string) (files []string, relinked bool, unsaf
 		}
 	}
 	sort.Strings(files)
-	return slices.Compact(files), relinked, unsafe
+	return slices.Compact(files), relinked, unsafe, forceCover
 }
 
 func (d *cargoBuildDiff) scanSelected() {
@@ -240,14 +301,14 @@ func (d *cargoBuildDiff) scanSelected() {
 		if d.rx.ctx.Err() != nil {
 			return
 		}
-		files, relinked, unsafe := d.resolve(s.script)
+		files, relinked, unsafe, forceCover := d.resolve(s.script)
 		s.isNew = s.isNew || relinked
-		if unsafe != "" && s.isNew {
+		if unsafe != "" && (s.isNew || forceCover) {
 			d.cover(s.manifest, path.Clean(s.script), unsafe)
 		}
 		for _, file := range files {
 			for dir := file; dir != "." && s.isNew; dir = path.Dir(dir) {
-				if d.submodules[dir] {
+				if d.submodulesLower[strings.ToLower(dir)] {
 					d.cover(s.manifest, path.Clean(s.script), "the script is inside a git submodule")
 				}
 			}

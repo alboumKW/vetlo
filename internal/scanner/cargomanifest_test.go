@@ -66,6 +66,7 @@ func TestScanRepoCargoBuildScripts(t *testing.T) {
 		{name: "symlinked directory, benign script", files: tree{"p/Cargo.toml": custom, "p/tools": "->../shared", "shared/gen.rs": okBuildScript}},
 		{name: "symlink out of the repository", files: tree{"p/Cargo.toml": custom, "p/tools": "->../../shared"}, want: "VLT014 p/tools/gen.rs"},
 		{name: "absolute symlink", files: tree{"p/Cargo.toml": custom, "p/tools": "->/nonexistent"}, want: "VLT014 p/tools/gen.rs"},
+		{name: "absolute symlink outside the package, reported once", files: tree{"p/Cargo.toml": cargoPackage(`build = "../x/gen.rs"`), "x": "->/nonexistent"}, want: "VLT014 x/gen.rs"},
 		{name: "symlink loop", files: tree{"p/Cargo.toml": custom, "p/tools": "->loop", "p/loop": "->tools"}, want: "VLT014 p/tools/gen.rs"},
 		{name: "symlinked build.rs named explicitly", files: tree{"p/Cargo.toml": cargoPackage(`build = "build.rs"`), "p/build.rs": "->/nonexistent"}, want: "VLT014 p/build.rs"},
 		{name: "dot-dot after a symlink", files: tree{"p/Cargo.toml": cargoPackage(`build = ["ln/../gen.rs"]`), "p/ln": "->../shared", "shared/x": "1", "gen.rs": evilBuildScript}, want: "VLT009 gen.rs"},
@@ -236,6 +237,9 @@ func TestScanCargoManifestFailsClosed(t *testing.T) {
 		"unterminated array":        head + "build = [\"a.rs\"",
 		"unterminated table":        "package = {build = \"a.rs\"",
 		"text after the value":      head + "build = \"a.rs\" x",
+		"key before an error":       head + "build = \"a.rs\"\nx = ",
+		"quoted key after an error": head + "x = \n'build' = \"a.rs\"",
+		"dotted key after an error": "x = \npackage . \"build\"\t= \"a.rs\"",
 		"escaped key, broken later": head + "\"b\\u0075ild\" = \"a.rs\"\nx = ",
 		"bare CR":                   head + "# x\rbuild = \"a.rs\"",
 		"NUL byte":                  head + "build = \"a.rs\"\x00",
@@ -254,6 +258,8 @@ func TestScanCargoManifestFailsClosed(t *testing.T) {
 	for name, doc := range map[string]string{
 		"no build key":       head + "key = invalid value = 1",
 		"build-dependencies": head + "x = \n[build-dependencies]\ncc = \"1\"",
+		// As in cargo-generate templates, for example aya-rs/aya-template.
+		"template": "[workspace.dependencies]\n# `std` is needed to build `clap`; see build.rs.\nclap = { version = \"4\" }\n{% if x %}\nd = \"to \\\"build\\\" it\"\n{% endif %}\n{{project-name}} = { path = \"build\" }\n",
 	} {
 		if fs := ScanFile("p/Cargo.toml", []byte(doc)); len(fs) != 0 {
 			t.Errorf("%s: expected no findings, got %+v", name, fs)

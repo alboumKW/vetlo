@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -450,12 +451,14 @@ func parseCargoBuild(data []byte) (*cargoBuildValue, *cargoBuildError) {
 	return t.build, nil
 }
 
-var cargoBuildWord = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])build(?:$|[^A-Za-z0-9_-])`)
+// cargoBuildKey matches a build key that has a value, also in a comment or a string, and the
+// escapes that can spell a letter of a quoted key. It leaves out build as a table, which
+// cannot name a script.
+var cargoBuildKey = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])build["']?[ \t]*=|\\[xuU]`)
 
-// cargoManifestMayDefineBuild over-approximates "the document has a key equal to build".
-// Escapes, and text that is not plain UTF-8, could spell it in another way.
+// cargoManifestMayDefineBuild over-approximates "the document has a value for a build key".
 func cargoManifestMayDefineBuild(data []byte) bool {
-	return cargoBuildWord.Match(data) || strings.ContainsAny(string(data), "\\\x00") || !utf8.Valid(data)
+	return cargoBuildKey.Match(data) || bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)
 }
 
 // CargoBuildScript is a file that Cargo compiles and runs before it builds a package.
@@ -477,7 +480,7 @@ func resolveCargoBuildPath(dir, raw string) (string, error) {
 	}
 	p := path.Join(dir, raw)
 	if strings.HasPrefix(p, "../") {
-		return "", errors.New("the path leaves the repository")
+		return "", errors.New("the path leaves the scanned directory")
 	}
 	return p, nil
 }
@@ -635,7 +638,7 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 		}
 		files, err := resolveCargoScriptPath(safeDir, links, t.path, filesByLower, symlinksByLower)
 		if err != nil {
-			fail(t, t.path, "Cargo build script is behind a symlink that cannot be followed safely", err)
+			fail(t, path.Clean(t.path), "Cargo build script is behind a symlink that cannot be followed safely", err)
 		}
 		for _, file := range files {
 			if scanned[file] {
@@ -710,7 +713,7 @@ func followCargoScriptLinks(safeDir *safefs.Dir, finder *safefs.LinkFinder, p st
 		}
 		if part == ".." {
 			if len(done) == 0 {
-				return "", errors.New("a symlink leaves the repository")
+				return "", errors.New("a symlink leaves the scanned directory")
 			}
 			done = done[:len(done)-1]
 			continue

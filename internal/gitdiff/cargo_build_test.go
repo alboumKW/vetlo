@@ -157,6 +157,30 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 	}
 }
 
+// A build key can name any local file, so a report must not quote what is in it.
+func TestDiffCargoBuildScriptOmitsSource(t *testing.T) {
+	dir, git, write := initTestRepo(t)
+	write(".gitignore", ".env\n")
+	write(".env", "# local\nOPENAI_API_KEY=sk-canary\n")
+	write("p/Cargo.toml", "[package]\nname = \"p\"\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "base")
+	write("p/Cargo.toml", "[package]\nname = \"p\"\nbuild = \"../.env\"\n")
+	rng, err := ParseRange("HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Analyze(dir, rng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	const want = "reads OPENAI_API_KEY inside the build script (line 2; source text omitted); build script of p/Cargo.toml"
+	if fs := res.NewFindings; len(fs) != 1 || fs[0].File != ".env" || fs[0].Detail != want {
+		t.Fatalf("want one finding with %q, got %+v", want, fs)
+	}
+}
+
 // Resolving a path must not open every directory from the root again for each of its prefixes.
 func TestDiffCargoBuildDeepScriptPaths(t *testing.T) {
 	dir, git, write := initTestRepo(t)

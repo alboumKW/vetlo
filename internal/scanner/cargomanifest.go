@@ -575,7 +575,7 @@ func scanCargoManifest(relPath string, data []byte) []finding.Finding {
 
 // ScanCargoBuildScript applies the build.rs rules to a file that a Cargo.toml selects.
 func ScanCargoBuildScript(relPath string, data []byte) []finding.Finding {
-	return append(scanBuildRS(relPath, data), scanHiddenUnicode(relPath, data)...)
+	return append(scanBuildScript(relPath, data, false), scanHiddenUnicode(relPath, data)...)
 }
 
 type cargoBuildTarget struct {
@@ -653,7 +653,7 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 				fail(t, file, "Cargo build script could not be read safely", err)
 				continue
 			}
-			found := scanBuildRS(file, data)
+			found := scanBuildScript(file, data, false)
 			if !unicodeScanned[file] {
 				found = append(found, scanHiddenUnicode(file, data)...)
 			}

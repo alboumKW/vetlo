@@ -43,7 +43,14 @@ var buildRSRules = []buildRule{
 	{needle: "openai_api_key", reason: "reads OPENAI_API_KEY inside the build script"},
 }
 
+// scanBuildRS scans a file that is called build.rs.
 func scanBuildRS(relPath string, data []byte) []finding.Finding {
+	return scanBuildScript(relPath, data, true)
+}
+
+// scanBuildScript quotes the matching source line only if showSource is set. A build key can
+// name any file, such as an untracked .env, and its secrets must not get into a report.
+func scanBuildScript(relPath string, data []byte, showSource bool) []finding.Finding {
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), maxScanFileBytes)
 
@@ -83,11 +90,15 @@ func scanBuildRS(relPath string, data []byte) []finding.Finding {
 					continue
 				}
 				idxByRule[rule.needle] = len(out)
+				where := fmt.Sprintf("line %d; source text omitted", lineNum)
+				if showSource {
+					where = fmt.Sprintf("line %d: %s", lineNum, truncateText(line, 110))
+				}
 				out = append(out, finding.Finding{
 					RuleID:      "VLT009",
 					Severity:    finding.SeverityHigh,
 					Title:       "Suspicious behavior in Rust build script",
-					Detail:      fmt.Sprintf("%s (line %d: %s)", rule.reason, lineNum, truncateText(line, 110)),
+					Detail:      fmt.Sprintf("%s (%s)", rule.reason, where),
 					File:        relPath,
 					Line:        lineNum,
 					Fingerprint: rule.needle + ":" + line,

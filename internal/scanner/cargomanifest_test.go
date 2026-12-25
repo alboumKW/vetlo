@@ -108,6 +108,38 @@ func TestScanRepoCargoBuildScripts(t *testing.T) {
 	}
 }
 
+// A build key can name any local file, so a report must not quote what is in it.
+func TestScanRepoCargoBuildScriptOmitsSource(t *testing.T) {
+	dir := t.TempDir()
+	for rel, content := range map[string]string{
+		"p/Cargo.toml": cargoPackage(`build = "../.env"`),
+		".env":         "# local\nOPENAI_API_KEY=sk-canary\n",
+		"q/build.rs":   evilBuildScript,
+	} {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := ScanRepoWithOptions(dir, ScanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	details := map[string]string{}
+	for _, f := range res.Findings {
+		details[f.File] = f.Detail
+	}
+	if want := "reads OPENAI_API_KEY inside the build script (line 2; source text omitted); build script of p/Cargo.toml"; details[".env"] != want || len(res.Findings) != 2 {
+		t.Errorf("got %q, want %q\n%+v", details[".env"], want, res.Findings)
+	}
+	if got := details["q/build.rs"]; !strings.Contains(got, `(line 2: let _ = std::process::Command::new("sh")`) {
+		t.Errorf("expected the source line of build.rs, got %q", got)
+	}
+}
+
 // Resolving a path must not open every directory from the root again for each of its prefixes.
 func TestScanRepoCargoBuildDeepScriptPaths(t *testing.T) {
 	dir := t.TempDir()

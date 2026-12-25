@@ -21,7 +21,8 @@ type tomlScalar string
 type tomlTable struct {
 	values map[string]any
 	// How the table came to exist decides what may extend it: [a.b] leaves "a" implicit, and
-	// a header may define it once later. Tables made by dotted keys are never reopened.
+	// a header or dotted key may define it once later. Tables made by dotted keys are never
+	// reopened by a header.
 	origin tomlOrigin
 }
 
@@ -252,9 +253,10 @@ func (p *tomlParser) keyValue(table *tomlTable, depth int) error {
 				return err
 			}
 		case *tomlTable:
-			if x.origin != tomlDotted {
+			if x.origin != tomlDotted && x.origin != tomlImplicit {
 				return errors.New("dotted key extends a table defined elsewhere")
 			}
+			x.origin = tomlDotted
 			table = x
 		default:
 			return errors.New("dotted key extends a value that is not a table")

@@ -108,6 +108,7 @@ var unicodeTextExts = map[string]bool{
 	".yml":            true,
 	".yaml":           true,
 	".json":           true,
+	".jsonc":          true,
 	".code-workspace": true,
 	".toml":           true,
 	".mdc":            true,
@@ -747,6 +748,9 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	if isAgentConfigPath(lower, base) {
 		out = append(out, scanAgentConfig(norm, data)...)
 	}
+	if isOpenCodeAutoLoadPath(lower) {
+		out = append(out, scanOpenCodeAutoLoadFile(norm, data)...)
+	}
 	if base == "build.rs" {
 		out = append(out, scanBuildRS(norm, data)...)
 	}
@@ -785,8 +789,9 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 // .githooks, .husky, workflows, rules, hooks, or any security-relevant file).
 func IsSecurityRelevantSymlink(norm string) bool {
 	clean := filepath.ToSlash(strings.TrimPrefix(norm, "./"))
-	base := strings.ToLower(filepath.Base(clean))
-	if securitySensitiveDirNames[base] {
+	lower := strings.ToLower(strings.TrimSuffix(clean, "/"))
+	base := path.Base(lower)
+	if securitySensitiveDirNames[base] || isOpenCodeAutoLoadDir(lower) {
 		return true
 	}
 	return IsSecurityRelevant(clean)
@@ -804,7 +809,7 @@ func IsSecurityRelevant(norm string) bool {
 		isPythonBuildScriptPath(base) || isPyProjectTOMLPath(base) ||
 		isCargoConfigPath(lower) || isDevcontainerPath(lower, base) ||
 		isMCPConfigPath(lower, base) || isClaudeSettingsPath(lower) || isGeminiSettingsPath(lower) || isGeminiEnvPath(lower) ||
-		isAgentConfigPath(lower, base) ||
+		isAgentConfigPath(lower, base) || isOpenCodeAutoLoadPath(lower) ||
 		isGitHubWorkflowPath(lower) ||
 		lower == ".vscode/tasks.json" || strings.HasSuffix(lower, "/.vscode/tasks.json") ||
 		lower == ".vscode/settings.json" || strings.HasSuffix(lower, "/.vscode/settings.json") ||

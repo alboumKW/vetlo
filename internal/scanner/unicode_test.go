@@ -37,6 +37,10 @@ func TestHiddenUnicodeRightToLeftAndNoSpaceScripts(t *testing.T) {
 		{"Khmer before a quote", "locales/km.json", khmer.String()},
 		{"Lao", "locales/lo.md", strings.Repeat("ພາສາ"+zwsp+"ລາວ"+zwsp+" ", 40) + "\n"},
 		{"Myanmar", "locales/my.txt", strings.Repeat("မြန်မာ"+zwsp+"ဘာသာ ", 40) + "\n"},
+		{"clean opencode.jsonc", "opencode.jsonc", "{\n  // Arabic comment: أهلا " + fsi + "{{name}}" + pdi + "\n  \"model\": \"a/b\"\n}\n"},
+	}
+	if !IsUnicodeTextPath("opencode.jsonc") || !IsUnicodeTextPath(".opencode/tui.jsonc") {
+		t.Fatalf("expected .jsonc files to be scanned by VLT005")
 	}
 	for _, c := range benign {
 		if got := ScanFile(c.path, []byte(c.text)); len(got) != 0 {
@@ -48,6 +52,8 @@ func TestHiddenUnicodeRightToLeftAndNoSpaceScripts(t *testing.T) {
 	// sequence: it must stay CRITICAL.
 	bidi := []struct{ name, path, text string }{
 		{"Trojan Source commenting-out", "auth.js", "/*" + rlo + " } " + lri + "if (isAdmin)" + pdi + " " + lri + " begin admins only */\n"},
+		{"Trojan Source in opencode.jsonc", "opencode.jsonc", "{\n  /*" + rlo + " } " + lri + "if (isAdmin)" + pdi + " */\n  \"model\": \"a/b\"\n}\n"},
+		{"Trojan Source in tui.jsonc", ".opencode/tui.jsonc", "{\n  // " + rlo + " hidden\n  \"theme\": \"dark\"\n}\n"},
 		{"isolates hide code in a comment", "main.go", "/*ب" + lri + "*/" + pdi + "ب" + lri + "=1;evil();_=" + pdi + "ب" + lri + "/*" + pdi + "ب*/\n"},
 		{"isolates swap two arguments", "main.go", "check(\"ب" + lri + "admin" + pdi + "\", \"" + lri + "user" + pdi + "ب\")\n"},
 		{"isolate holds a quote", "main.go", "x := \"ب" + lri + "\" + evil + \"" + pdi + "\"\n"},

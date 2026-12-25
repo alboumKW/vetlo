@@ -2437,6 +2437,8 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
 			} else if scanner.IsHookManifest(p) {
 				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+			} else if scanner.IsOpenCodeAutoLoadPath(p) {
+				addCov(p, "Existing symlinked OpenCode auto-loaded file could not be inspected")
 			}
 		}
 
@@ -2448,6 +2450,9 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 	// a symlinked config directory is untracked or gitignored (nested directories are
 	// covered through Git tracked and non-ignored untracked enumeration below).
 	for _, dirName := range scanner.HookConfigDirNames() {
+		if parent := path.Dir(dirName); parent != "." && seenCov[parent] {
+			continue
+		}
 		if workTreeRoot.IsSymlink(dirName) || symlinkSet[dirName] {
 			addCov(dirName, "Existing symlinked hook configuration directory could not be inspected for script edits")
 		}
@@ -2477,6 +2482,10 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 			seen[p] = true
 			if scanner.IsHookConfigDir(p) && (workTreeRoot.IsSymlink(p) || symlinkSet[p]) {
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
+				continue
+			}
+			if scanner.IsOpenCodeAutoLoadPath(p) && (workTreeRoot.IsSymlink(p) || symlinkSet[p]) {
+				addCov(p, "Existing symlinked OpenCode auto-loaded file could not be inspected")
 				continue
 			}
 			if !scanner.IsHookManifest(p) {

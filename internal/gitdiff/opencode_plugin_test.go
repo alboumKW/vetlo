@@ -177,6 +177,8 @@ func TestOpenCodePackageEntries(t *testing.T) {
 		{name: "subpaths", in: `{"exports": {".": "./a.js", "./rpc": "./b.js", "./server.ts": "./c.js", "./util": "./d.js", "./package.json": "./package.json"}}`, want: "p/a.js p/b.js p/c.js"},
 		{name: "beside a plugin file", role: beside, in: `{"main": "a.js", "module": "./m.js", "exports": {".": "./b.js", "./*": "./c/*.js"}}`, want: "p/a.js"},
 		{name: "server beside a plugin file", role: beside, in: `{"exports": {".": "./b.js", "./server": "./c.js"}}`, want: "p/c.js"},
+		{name: "tui beside a plugin file", role: beside, in: `{"exports": {".": "./b.js", "./tui": "./d.tsx"}}`, want: "p/d.tsx"},
+		{name: "server and tui beside a plugin file", role: beside, in: `{"exports": {"./server": "./s.ts", "./tui": {"import": "./t.tsx"}, "./util": "./u.ts"}}`, want: "p/s.ts p/t.tsx"},
 		{name: "imported directory", role: imported, in: `{"main": "a.js", "module": "./m.js", "exports": "./b.js"}`, want: "p/a.js p/m.js"},
 		{name: "directory mapping", in: `{"exports": {"./": "./lib/", "./tui": null, "./rpc": null}}`, want: "p/lib/server p/lib/tui p/lib/rpc p/lib/gui-experimental"},
 		{name: "pattern with a suffix", in: `{"exports": {"./s*r": "./lib/*.js", "./*.css": "./css/*"}}`, want: "p/lib/erve.js"},

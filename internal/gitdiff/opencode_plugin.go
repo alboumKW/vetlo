@@ -26,8 +26,8 @@ var (
 // openCodePluginResolver selects the files that OpenCode loads for a local plugin. Releases
 // choose the entry file in different ways, so it selects every file that one of them could load:
 //
-//   - OpenCode 1 takes exports["./server"], then `main`, and does so even for the package.json
-//     beside a plugin that is a single file. Otherwise it imports the path itself.
+//   - OpenCode 1 takes exports["./server"] / exports["./tui"], then `main`, and does so even for
+//     the package.json beside a plugin that is a single file. Otherwise it imports the path itself.
 //   - OpenCode 2 reads the exports or, without them, files with fixed names.
 //   - Any of these paths can be a directory with a package.json of its own.
 type openCodePluginResolver struct {
@@ -204,7 +204,7 @@ func openCodePackageEntries(meta nodeDirPkgMeta, dir string, role openCodePackag
 		}
 		switch {
 		case role == openCodeBesidePackage:
-			subpaths = map[string]any{"./server": subpaths["./server"]}
+			subpaths = map[string]any{"./server": subpaths["./server"], "./tui": subpaths["./tui"]}
 		case !hasSubpaths:
 			subpaths = map[string]any{".": exports}
 		}

@@ -2747,4 +2747,129 @@ func TestAnalyzeAgentConfigSymlinkedDirs(t *testing.T) {
 			t.Errorf("symlinked %s gave no VLT014: %+v", d, res.NewFindings)
 		}
 	}
+	// When .opencode itself is a symlink, do not emit redundant findings for nonexistent children.
+	for _, sub := range []string{".opencode/plugin", ".opencode/plugins", ".opencode/tool", ".opencode/tools"} {
+		if slices.ContainsFunc(res.NewFindings, func(f finding.Finding) bool { return f.File == sub }) {
+			t.Errorf("unexpected redundant finding for %s when .opencode is symlinked: %+v", sub, res.NewFindings)
+		}
+	}
+
+	// When .opencode is a real directory and .opencode/plugins is an untracked symlink, flag .opencode/plugins.
+	if err := os.Remove(filepath.Join(dir, ".opencode")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".opencode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, ".opencode", "plugins")); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := Analyze(dir, ParsedRange{Base: "HEAD", Head: ""})
+	if err != nil {
+		t.Fatalf("Analyze with nested .opencode/plugins symlink: %v", err)
+	}
+	defer res2.Close()
+	if !slices.ContainsFunc(res2.NewFindings, func(f finding.Finding) bool {
+		return f.RuleID == "VLT014" && f.File == ".opencode/plugins"
+	}) {
+		t.Errorf("symlinked .opencode/plugins gave no VLT014: %+v", res2.NewFindings)
+	}
+}
+
+func TestAnalyzeOpenCodeAutoLoadTuiAndCodexHooksDiff(t *testing.T) {
+	dir, mustGit, writeFile := initTestRepo(t)
+	writeFile("tui.json", `{"plugin": ["./p/file/a.ts", "{env:PWD}"]}`)
+	writeFile(".opencode/tui.jsonc", "{\n  \"plugin\": [\"../p/tui-only\"]\n}\n")
+	writeFile("p/file/a.ts", "base\n")
+	writeFile("p/file/package.json", `{"exports": {"./tui": "./tui-entry.tsx", "./util": "./util.ts"}}`)
+	writeFile("p/file/tui-entry.tsx", "base\n")
+	writeFile("p/file/util.ts", "base\n")
+	writeFile("p/tui-only/tui.ts", "base\n")
+	writeFile("package.json", `{"name": "root", "exports": {"./tui": "./root-tui.ts"}}`)
+	writeFile("root-tui.ts", "base\n")
+	writeFile(".codex/hooks.json", `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash \"$(git rev-parse --show-toplevel)/tools/codex-hook.sh\""}]}]}}`)
+	writeFile("tools/codex-hook.sh", "base\n")
+	writeFile(".opencode/plugins/existing.ts", "base\n")
+	writeFile(".opencode/plugins/README.md", "base\n")
+	writeFile(".opencode/plugins/sub/helper.ts", "base\n")
+	writeFile("README.md", "base\n")
+	mustGit("add", "-A")
+	mustGit("commit", "-m", "base")
+
+	analyze := func(change string) []finding.Finding {
+		t.Helper()
+		mustGit("add", "-A")
+		mustGit("commit", "-m", change)
+		res, err := Analyze(dir, ParsedRange{Base: "HEAD~1", Head: "HEAD"})
+		if err != nil {
+			t.Fatalf("Analyze %s: %v", change, err)
+		}
+		defer res.Close()
+		return res.NewFindings
+	}
+
+	// Unrelated edits (including non-JS/TS and subdirectory files under .opencode/plugins) must not flag.
+	for _, p := range []string{"README.md", "p/file/util.ts", ".opencode/plugins/README.md", ".opencode/plugins/sub/helper.ts"} {
+		writeFile(p, "changed\n")
+	}
+	if got := analyze("benign edits"); len(got) != 0 {
+		t.Fatalf("benign edits must not be flagged: %+v", got)
+	}
+
+	// Edits to targets tracked by tui.json (including beside exports["./tui"] and bare {env:PWD}),
+	// .opencode/tui.jsonc, .codex/hooks.json, and auto-loaded .opencode/{plugins,tools} files must flag HIGH VLT007.
+	targets := []string{
+		"p/file/tui-entry.tsx",
+		"p/tui-only/tui.ts",
+		"root-tui.ts",
+		"tools/codex-hook.sh",
+		".opencode/plugins/existing.ts",
+		".opencode/tools/added.js",
+	}
+	for _, p := range targets {
+		writeFile(p, "changed\n")
+	}
+	got := analyze("tracked targets and auto-load files")
+	flagged := map[string]bool{}
+	for _, f := range got {
+		if f.RuleID != "VLT007" || f.Severity != finding.SeverityHigh {
+			t.Errorf("unexpected finding %+v", f)
+		}
+		flagged[f.File] = true
+	}
+	for _, p := range targets {
+		if !flagged[p] {
+			t.Errorf("expected HIGH VLT007 for %s, got %+v", p, got)
+		}
+	}
+
+	// Editing .codex/hooks.json to add a new hook flags HIGH VLT007 on .codex/hooks.json.
+	writeFile(".codex/hooks.json", `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./other.sh"}]}]}}`)
+	got = analyze("edit codex hooks.json")
+	if len(got) != 1 || got[0].RuleID != "VLT007" || got[0].Severity != finding.SeverityHigh || got[0].File != ".codex/hooks.json" {
+		t.Fatalf("expected one HIGH VLT007 for .codex/hooks.json, got %+v", got)
+	}
+
+	// Symlinked .opencode/tool dir and symlinked .opencode/plugins/link.ts fail closed with VLT014 in diff.
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, ".opencode", "tool")); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+	if err := os.Symlink("../README.md", filepath.Join(dir, ".opencode", "plugins", "link.ts")); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+	got = analyze("add opencode symlinks")
+	for _, wantFile := range []string{".opencode/tool", ".opencode/plugins/link.ts"} {
+		if !slices.ContainsFunc(got, func(f finding.Finding) bool { return f.RuleID == "VLT014" && f.File == wantFile }) {
+			t.Errorf("adding symlink %s gave no VLT014: %+v", wantFile, got)
+		}
+	}
+
+	// Subsequent unrelated commit still flags existing symlinked .opencode/tool and .opencode/plugins/link.ts.
+	writeFile("README.md", "changed again\n")
+	got = analyze("unrelated edit with existing opencode symlinks")
+	for _, wantFile := range []string{".opencode/tool", ".opencode/plugins/link.ts"} {
+		if !slices.ContainsFunc(got, func(f finding.Finding) bool { return f.RuleID == "VLT014" && f.File == wantFile }) {
+			t.Errorf("existing symlink %s gave no VLT014: %+v", wantFile, got)
+		}
+	}
 }

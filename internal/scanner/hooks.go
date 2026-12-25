@@ -256,6 +256,10 @@ var hookConfigDirNames = []string{
 	".yarn",
 	".codex",
 	".opencode",
+	".opencode/plugin",
+	".opencode/plugins",
+	".opencode/tool",
+	".opencode/tools",
 	".zed",
 }
 
@@ -285,8 +289,9 @@ func HookConfigDirNames() []string {
 // .devcontainer, .cargo, .gemini, .yarn, .codex, .opencode, .zed).
 func IsHookConfigDir(relPath string) bool {
 	norm := filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
-	base := strings.ToLower(filepath.Base(norm))
-	return hookConfigDirNameSet[base]
+	lower := strings.ToLower(strings.TrimSuffix(norm, "/"))
+	base := path.Base(lower)
+	return hookConfigDirNameSet[base] || isOpenCodeAutoLoadDir(lower)
 }
 
 // IsHookManifest reports whether relPath is a manifest that can declare automatic
@@ -2872,6 +2877,7 @@ func extractLocalScriptTargetsFromArgs(args []string, baseDir, wsRoot string, ex
 		nodeRuntime := nodeRuntimeKind(baseCmd)
 		consumedBunRun := false
 		isShell := baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+		isPosixShell := baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
 		expectScript := true
 		effBaseDir := baseDir
 		if effBaseDir == "." {
@@ -2997,7 +3003,7 @@ func extractLocalScriptTargetsFromArgs(args []string, baseDir, wsRoot string, ex
 						continue
 					}
 				}
-				if lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command" {
+				if !isPosixShell && (lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command") {
 					expectScript = false
 					j++
 				} else if (baseCmd == "pwsh" || baseCmd == "powershell") && (lowerFlag == "-executionpolicy" || lowerFlag == "-ep") {
@@ -3301,6 +3307,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 	cdEndFlags := false
 	expectInlineShell := false
 	inShellCmd := false
+	inPosixShell := false
 	skipNextArg := false
 	atCmdStart := true
 	expectRedirTarget := false
@@ -3463,6 +3470,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 			cdEndFlags = false
 			expectInlineShell = false
 			inShellCmd = false
+			inPosixShell = false
 			skipNextArg = false
 			expectRedirTarget = false
 			expectStdinRedirTarget = false
@@ -3636,6 +3644,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 						nodeRuntime = nodeRuntimeKind(baseCmd)
 						consumedBunRun = false
 						inShellCmd = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+						inPosixShell = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
 					}
 				} else {
 					expectScript = false
@@ -3688,6 +3697,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 				nodeRuntime = nodeRuntimeKind(baseCmd)
 				consumedBunRun = false
 				inShellCmd = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+				inPosixShell = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
 				if inShellCmd {
 					for _, st := range pendingStdinTargets {
 						recordShellStdinTarget(st)
@@ -3745,7 +3755,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 						continue
 					}
 				}
-				if lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command" {
+				if !inPosixShell && (lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command") {
 					expectScript = false
 					nodeRuntime = ""
 					skipNextArg = true

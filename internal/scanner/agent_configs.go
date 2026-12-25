@@ -27,16 +27,17 @@ type agentConfigItem struct {
 	raw      any    // configured value, hashed to tell one version from the next
 
 	// What the setting runs, for following edits to repository files in a diff.
-	argv        []string // started without a shell
-	shell       string   // passed to a shell
-	windowsOnly bool
-	cwd         string
-	env         map[string]any
-	envHook     string   // display name of env, up to the variable name
-	module      string   // code loaded from this path, relative to codeDir
-	configFiles []string // files whose text becomes part of the value, relative to codeDir
-	paths       []string // other arguments that may name a repository file
-	untracked   string   // why the file that runs cannot be named
+	argv          []string // started without a shell
+	shell         string   // passed to a shell
+	windowsOnly   bool
+	cwd           string
+	env           map[string]any
+	envHook       string   // display name of env, up to the variable name
+	module        string   // code loaded from this path, relative to codeDir
+	moduleFileURL bool     // module was given as a file:// URL
+	configFiles   []string // files whose text becomes part of the value, relative to codeDir
+	paths         []string // other arguments that may name a repository file
+	untracked     string   // why the file that runs cannot be named
 }
 
 type agentConfig struct {
@@ -63,8 +64,73 @@ func isOpenCodeConfigPath(base string) bool {
 	return base == "opencode.json" || base == "opencode.jsonc"
 }
 
+// isOpenCodeTuiConfigPath matches tui.json at any depth: OpenCode reads it from the
+// directory it is opened in and from .opencode/.
+func isOpenCodeTuiConfigPath(base string) bool {
+	return base == "tui.json" || base == "tui.jsonc"
+}
+
+func isOpenCodeAutoLoadDir(lower string) bool {
+	switch lower {
+	case ".opencode/plugin", ".opencode/plugins", ".opencode/tool", ".opencode/tools":
+		return true
+	}
+	return strings.HasSuffix(lower, "/.opencode/plugin") ||
+		strings.HasSuffix(lower, "/.opencode/plugins") ||
+		strings.HasSuffix(lower, "/.opencode/tool") ||
+		strings.HasSuffix(lower, "/.opencode/tools")
+}
+
+func openCodeAutoLoadKind(lower string) string {
+	base := path.Base(lower)
+	if !strings.HasSuffix(base, ".js") && !strings.HasSuffix(base, ".ts") {
+		return ""
+	}
+	dir := path.Dir(lower)
+	switch {
+	case dir == ".opencode/plugin" || dir == ".opencode/plugins" ||
+		strings.HasSuffix(dir, "/.opencode/plugin") || strings.HasSuffix(dir, "/.opencode/plugins"):
+		return "plugin"
+	case dir == ".opencode/tool" || dir == ".opencode/tools" ||
+		strings.HasSuffix(dir, "/.opencode/tool") || strings.HasSuffix(dir, "/.opencode/tools"):
+		return "tool"
+	default:
+		return ""
+	}
+}
+
+func isOpenCodeAutoLoadPath(lower string) bool {
+	return openCodeAutoLoadKind(lower) != ""
+}
+
+// IsOpenCodeAutoLoadPath reports whether relPath is an auto-loaded OpenCode plugin or tool file
+// under .opencode/{plugin,plugins}/*.{js,ts} or .opencode/{tool,tools}/*.{js,ts}.
+func IsOpenCodeAutoLoadPath(relPath string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(relPath, `\`, "/"), "./"))
+	return isOpenCodeAutoLoadPath(lower)
+}
+
+func scanOpenCodeAutoLoadFile(relPath string, data []byte) []finding.Finding {
+	kind := openCodeAutoLoadKind(strings.ToLower(relPath))
+	if kind == "" {
+		return nil
+	}
+	return []finding.Finding{{
+		RuleID:      "VLT007",
+		Severity:    finding.SeverityHigh,
+		Title:       fmt.Sprintf("OpenCode auto-loads local %s file", kind),
+		Detail:      fmt.Sprintf("auto-loaded from %s; review code before opening repository in OpenCode", path.Dir(relPath)),
+		File:        relPath,
+		Fingerprint: "opencode-" + kind + ":" + relPath + "=" + sha256Hex(string(data)),
+	}}
+}
+
 func isCodexConfigPath(lower string) bool {
 	return lower == ".codex/config.toml" || strings.HasSuffix(lower, "/.codex/config.toml")
+}
+
+func isCodexHooksPath(lower string) bool {
+	return lower == ".codex/hooks.json" || strings.HasSuffix(lower, "/.codex/hooks.json")
 }
 
 func isZedSettingsPath(lower string) bool {
@@ -76,7 +142,9 @@ func isZedTasksPath(lower string) bool {
 }
 
 func isAgentConfigPath(lower, base string) bool {
-	return isOpenCodeConfigPath(base) || isCodexConfigPath(lower) || isZedSettingsPath(lower) || isZedTasksPath(lower)
+	return isOpenCodeConfigPath(base) || isOpenCodeTuiConfigPath(base) ||
+		isCodexConfigPath(lower) || isCodexHooksPath(lower) ||
+		isZedSettingsPath(lower) || isZedTasksPath(lower)
 }
 
 func scanAgentConfig(relPath string, data []byte) []finding.Finding {
@@ -139,6 +207,18 @@ func parseAgentConfig(norm string, data []byte) (*agentConfig, error) {
 		if err == nil {
 			c.openCode(root)
 		}
+	case isOpenCodeTuiConfigPath(base):
+		c.tool, c.file = "OpenCode", base
+		if !strings.EqualFold(path.Base(c.codeDir), ".opencode") {
+			c.runDir = c.codeDir
+		}
+		var root map[string]any
+		if err = decodeJSONC(data, &root); err == nil {
+			err = checkOpenCodePlaceholders(string(data), root)
+		}
+		if err == nil {
+			c.openCodePlugins("plugin", root["plugin"], false)
+		}
 	case isCodexConfigPath(lower):
 		c.tool, c.file = "Codex", ".codex/config.toml"
 		// Codex hooks name files from the repository root, see codexHook.
@@ -146,6 +226,16 @@ func parseAgentConfig(norm string, data []byte) (*agentConfig, error) {
 		var root map[string]any
 		if root, err = decodeTOMLTree(data); err == nil {
 			c.codex(root)
+		}
+	case isCodexHooksPath(lower):
+		c.tool, c.file = "Codex", ".codex/hooks.json"
+		// Codex hooks name files from the repository root, see codexHook.
+		c.varDir = "."
+		var root map[string]any
+		if err = decodeJSONC(data, &root); err == nil {
+			if hooks := c.table("hooks", root["hooks"]); hooks != nil {
+				c.codexHooks(hooks)
+			}
 		}
 	case isZedSettingsPath(lower):
 		c.tool, c.file = "Zed", ".zed/settings.json"
@@ -331,7 +421,7 @@ var (
 	openCodeFilePlaceholder = regexp.MustCompile(`\{file:[^}]+\}`)
 
 	// openCodeLocalModule matches a plugin or provider given as a path instead of a package.
-	openCodeLocalModule = regexp.MustCompile(`^(?:file://|[./\\~]|[A-Za-z]:)`)
+	openCodeLocalModule = regexp.MustCompile(`^(?:(?i:file://)|[./\\~]|[A-Za-z]:)`)
 )
 
 // checkOpenCodePlaceholders rejects a file whose meaning depends on its placeholders.
@@ -484,10 +574,10 @@ func (it *agentConfigItem) resolvePlaceholders() {
 	const root = "${workspaceFolder}"
 	it.approval = ""
 	it.configFiles = files
-	if openCodeFilePlaceholder.MatchString(it.cwd) {
+	it.cwd = withoutPlaceholders(it.cwd, root)
+	if strings.Contains(it.cwd, openCodeFileText) {
 		it.untracked = "starts in a directory that another file names"
 	}
-	it.cwd = withoutPlaceholders(it.cwd, root)
 	it.argv = slices.Clone(it.argv)
 	for i, arg := range it.argv {
 		it.argv[i] = withoutPlaceholders(arg, root)
@@ -526,9 +616,7 @@ func (c *agentConfig) openCode(root map[string]any) {
 		for _, e := range c.entries(section.name, root[section.name]) {
 			env := c.table(e.setting+"."+section.env, e.table[section.env])
 			title := fmt.Sprintf("OpenCode %s %q runs local command", section.title, e.label)
-			if item := c.openCodeCommand(e, title, "disabled", "extensions"); item != nil {
-				item.env = env
-			} else {
+			if item := c.openCodeCommand(e, title, env, e.setting+"."+section.env+".", "disabled", "extensions"); item == nil {
 				first := len(c.items)
 				c.addRiskyEnv(e.setting+"."+section.env, env)
 				for i := first; i < len(c.items); i++ {
@@ -538,7 +626,7 @@ func (c *agentConfig) openCode(root map[string]any) {
 		}
 	}
 	for _, e := range c.entries("identities", root["identities"]) {
-		c.openCodeCommand(e, fmt.Sprintf("OpenCode identity %q gets its token from a local command", e.label), "type", "name")
+		c.openCodeCommand(e, fmt.Sprintf("OpenCode identity %q gets its token from a local command", e.label), nil, "", "type", "name")
 	}
 	switch shell := root["shell"].(type) {
 	case nil:
@@ -559,12 +647,16 @@ func (c *agentConfig) openCode(root map[string]any) {
 }
 
 // openCodeCommand reports the command list of an entry and returns nil when it has none.
-func (c *agentConfig) openCodeCommand(e agentConfigEntry, title string, inert ...string) *agentConfigItem {
+func (c *agentConfig) openCodeCommand(e agentConfigEntry, title string, env map[string]any, envHook string, inert ...string) *agentConfigItem {
 	argv, ok := c.openCodeArgv(e)
 	if !ok || argv == nil {
 		return nil
 	}
 	item := c.addProgram(e.setting, title, argv, e.table, append(inert, "command")...)
+	item.env = env
+	if envHook != "" {
+		item.envHook = envHook
+	}
 	item.resolvePlaceholders()
 	return item
 }
@@ -589,7 +681,7 @@ func (c *agentConfig) openCodeServers(setting string, v any, topLevel bool) {
 		servers = maps.Clone(servers)
 		for _, name := range []string{"servers", "timeout"} {
 			entry, isTable := servers[name].(map[string]any)
-			if isTable && (isScalarSetting(entry["type"]) || isScalarSetting(entry["enabled"])) {
+			if isTable && isLegacyOpenCodeServer(entry) {
 				continue
 			}
 			if name == "servers" {
@@ -616,6 +708,9 @@ func (c *agentConfig) openCodeServers(setting string, v any, topLevel bool) {
 		} else if srv["type"] == "local" {
 			c.problem(e.setting+".command", "a list of strings")
 			continue
+		} else if srv["type"] == "remote" && srv["url"] == nil {
+			c.problem(e.setting+".url", "a non-empty string")
+			continue
 		}
 		if env, has := srv["environment"]; has {
 			srv["env"] = env
@@ -631,9 +726,25 @@ func (c *agentConfig) openCodeServers(setting string, v any, topLevel bool) {
 	}
 }
 
-func isScalarSetting(v any) bool {
-	_, isTable := v.(map[string]any)
-	return v != nil && !isTable
+// isLegacyOpenCodeServer matches OpenCode v2's legacy MCP server discriminator: type is
+// "local" or "remote", or type is omitted with a boolean enabled flag and no nested tables.
+func isLegacyOpenCodeServer(entry map[string]any) bool {
+	switch t := entry["type"].(type) {
+	case string:
+		return t == "local" || t == "remote"
+	case nil:
+		if _, ok := entry["enabled"].(bool); !ok {
+			return false
+		}
+		for _, v := range entry {
+			if _, isTable := v.(map[string]any); isTable {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // openCodePlugins reports plugin packages and files. removable is set for the OpenCode 2 list,
@@ -686,13 +797,25 @@ func (c *agentConfig) openCodeModule(hook, kind, spec string, entry any) {
 		detail:   fmt.Sprintf("package: %q", formatGeminiSafeLabel(spec, 140)),
 		raw:      entry,
 	}
+	resolved := withoutPlaceholders(spec, "${workspaceFolder}")
 	local := openCodeEnvPlaceholder.ReplaceAllString(spec, "")
-	if openCodeLocalModule.MatchString(local) {
-		item.title = fmt.Sprintf("OpenCode loads local %s code", kind)
-		item.detail = fmt.Sprintf("path: %q", formatGeminiSafeLabel(strings.TrimPrefix(spec, "file://"), 140))
+	isFileURL := len(resolved) >= len("file://") && strings.EqualFold(resolved[:len("file://")], "file://")
+	trimmed := resolved
+	if isFileURL {
+		trimmed = resolved[len("file://"):]
 	}
-	if openCodeLocalModule.MatchString(local) || strings.HasPrefix(local, "{file:") {
-		item.module = strings.TrimPrefix(withoutPlaceholders(spec, "${workspaceFolder}"), "file://")
+	isPWD := trimmed == "${workspaceFolder}" || strings.HasPrefix(trimmed, "${workspaceFolder}/") || strings.HasPrefix(trimmed, "${workspaceFolder}\\")
+	if openCodeLocalModule.MatchString(local) || isPWD {
+		displayPath := spec
+		if len(spec) >= len("file://") && strings.EqualFold(spec[:len("file://")], "file://") {
+			displayPath = spec[len("file://"):]
+		}
+		item.title = fmt.Sprintf("OpenCode loads local %s code", kind)
+		item.detail = fmt.Sprintf("path: %q", formatGeminiSafeLabel(displayPath, 140))
+	}
+	if openCodeLocalModule.MatchString(local) || strings.HasPrefix(local, "{file:") || isPWD {
+		item.module = trimmed
+		item.moduleFileURL = isFileURL
 	}
 	// Only the name decides which code is loaded; options are data for the plugin.
 	item.configFiles, _ = openCodePlaceholders(spec)
@@ -779,12 +902,18 @@ func (c *agentConfig) codexServer(e agentConfigEntry) {
 		args, _ := c.strings(e.setting+" arguments", srv["args"])
 		env, _ := srv["env"].(map[string]any)
 		cwd, _ := srv["cwd"].(string)
+		var argv []string
+		if len(args) > 0 {
+			// The user's config picks the program, so follow both what Node would run and plain paths.
+			argv = append([]string{"node"}, slices.DeleteFunc(slices.Clone(args), isForeignRFlag)...)
+		}
 		c.items = append(c.items, agentConfigItem{
 			hook:     e.setting,
 			severity: finding.SeverityHigh,
 			title:    fmt.Sprintf("Repository changes launch settings of MCP server %q", e.label),
 			detail:   fmt.Sprintf("sets %s without a command (values omitted)", strings.Join(changed, ", ")),
 			raw:      srv,
+			argv:     argv,
 			paths:    args,
 			cwd:      cwd,
 			env:      env,
@@ -905,31 +1034,167 @@ func (it *agentConfigItem) setShell(command string, root *regexp.Regexp) {
 	}
 }
 
+func hasComputedPathExpr(s string) bool {
+	return strings.Contains(s, "$(") || strings.Contains(s, "`") ||
+		strings.Contains(s, "$ZED_") || strings.Contains(s, "${ZED_")
+}
+
+func isShellVarName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if (i == 0 && !isAlpha) || (i > 0 && !isAlpha && !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
 // runsComputedPath reports whether a shell command takes the program or script it runs from a
 // command substitution or an unresolved Zed variable, so that no file can be named for it.
 func runsComputedPath(command string) bool {
+	return runsComputedPathDepth(command, 0)
+}
+
+func runsComputedPathDepth(command string, depth int) bool {
+	if !hasComputedPathExpr(command) {
+		return false
+	}
+	if depth >= 8 {
+		return true
+	}
+	atCmdStart := true
 	expectPath := true
-	for _, tok := range splitShellTypedTokens(command, false) {
-		if expectPath && (strings.Contains(tok.text, "$(") || strings.Contains(tok.text, "`") ||
-			strings.Contains(tok.text, "$ZED_") || strings.Contains(tok.text, "${ZED_")) {
-			return true
-		}
+	expectInline := false
+	skipNextArg := false
+	curExec := ""
+	tokens := splitShellTypedTokens(command, false)
+	for i, tok := range tokens {
 		if tok.isOp {
-			expectPath = isShellCommandSeparator(tok.text)
+			if isShellCommandSeparator(tok.text) {
+				if expectPath && (tok.text == "$(" || tok.text == "`") {
+					return true
+				}
+				atCmdStart = true
+				expectPath = true
+				expectInline = false
+				skipNextArg = false
+				curExec = ""
+			}
 			continue
+		}
+		if expectInline {
+			expectInline = false
+			if runsComputedPathDepth(tok.text, depth+1) {
+				return true
+			}
+			continue
+		}
+		if skipNextArg {
+			skipNextArg = false
+			continue
+		}
+		if atCmdStart {
+			if !tok.quoted && isShellControlWord(tok.text) {
+				continue
+			}
+			if name, val, hasEq := strings.Cut(tok.text, "="); hasEq && isShellVarName(name) {
+				followedBySub := val == "" && !tok.quoted && i+1 < len(tokens) &&
+					tokens[i+1].isOp && (tokens[i+1].text == "$(" || tokens[i+1].text == "`")
+				if isRiskyAgentEnvKey(name) && (followedBySub || hasComputedPathExpr(val)) {
+					return true
+				}
+				// Leading NAME=value before a command; NAME=$(...) stores output rather than
+				// naming the command itself.
+				if followedBySub {
+					expectPath = false
+				}
+				continue
+			}
+		}
+		if expectPath && hasComputedPathExpr(tok.text) {
+			return true
 		}
 		if !expectPath {
 			continue
 		}
-		name := strings.TrimSuffix(strings.ToLower(path.Base(tok.text)), ".exe")
-		switch {
-		case scriptInterpreters[name], name == "env", name == "exec", name == "cd", name == "pushd":
-		case strings.HasPrefix(tok.text, "-"):
-			expectPath = !isInlineShellFlag(tok.text) && !isNodeEvalFlag(tok.text) && !isPythonEvalFlag(tok.text)
-		default:
-			// NAME=value before a command; NAME=$(...) only stores the output.
-			expectPath = strings.Contains(tok.text, "=") && !strings.HasSuffix(tok.text, "=")
+		if atCmdStart {
+			name := strings.TrimSuffix(strings.ToLower(path.Base(strings.ReplaceAll(tok.text, `\`, "/"))), ".exe")
+			switch {
+			case name == "env", name == "exec", name == "command", name == "nohup", name == "nice", name == "time", name == "builtin", name == "sudo", name == "eval":
+				if name == "env" || name == "exec" || name == "nice" {
+					curExec = name
+				}
+				continue
+			case strings.HasPrefix(tok.text, "-"):
+				if curExec == "env" && tok.text == "-S" {
+					expectInline = true
+					expectPath = false
+				} else if (curExec == "env" && (tok.text == "-u" || tok.text == "-C" || tok.text == "--unset" || tok.text == "--chdir")) ||
+					(curExec == "exec" && tok.text == "-a") || (curExec == "nice" && tok.text == "-n") {
+					skipNextArg = true
+				}
+				continue
+			}
+			atCmdStart = false
+			curExec = name
+			if scriptInterpreters[name] || name == "cd" || name == "pushd" {
+				continue
+			}
+			expectPath = false
+			continue
 		}
+		if strings.HasPrefix(tok.text, "-") || (curExec == "cmd" && strings.HasPrefix(tok.text, "/")) {
+			lf := strings.ToLower(tok.text)
+			switch {
+			case isShellCommandToken(curExec):
+				if isInlineShellFlag(tok.text) || (curExec == "cmd" && lf == "/k") {
+					expectInline = true
+					expectPath = false
+				} else if tok.text == "-o" || (len(tok.text) >= 2 && tok.text[0] == '-' && tok.text[1] != '-' && strings.HasSuffix(tok.text, "o")) ||
+					((curExec == "pwsh" || curExec == "powershell") && (lf == "-executionpolicy" || lf == "-ep")) {
+					skipNextArg = true
+				}
+			case curExec == "node" || curExec == "nodejs" || curExec == "ts-node" || curExec == "tsx" || curExec == "bun" || curExec == "deno":
+				if isNodeEvalFlag(tok.text) {
+					expectPath = false
+					if !strings.Contains(tok.text, "=") {
+						expectInline = true
+					} else if eq := strings.IndexByte(tok.text, '='); eq >= 0 && runsComputedPathDepth(tok.text[eq+1:], depth+1) {
+						return true
+					}
+				} else if nodeRuntimeFlagTakesArg(nodeRuntimeKind(curExec), tok.text) {
+					skipNextArg = true
+				}
+			case isPythonInterpreterBase(curExec):
+				if isPythonEvalFlag(tok.text) {
+					expectPath = false
+					if tok.text == "-c" || (len(tok.text) >= 2 && tok.text[0] == '-' && tok.text[len(tok.text)-1] == 'c') {
+						expectInline = true
+					} else if idx := strings.IndexByte(tok.text, 'c'); idx >= 0 && runsComputedPathDepth(tok.text[idx+1:], depth+1) {
+						return true
+					}
+				} else if tok.text == "-W" || tok.text == "-X" {
+					skipNextArg = true
+				}
+			case curExec == "perl" || curExec == "ruby" || curExec == "php":
+				if isPerlOrRubyEvalFlag(tok.text) || (curExec == "php" && (lf == "-r" || lf == "-e")) {
+					expectPath = false
+					if !strings.Contains(tok.text, "=") {
+						expectInline = true
+					}
+				}
+			}
+			continue
+		}
+		if curExec == "bun" && tok.text == "run" {
+			continue
+		}
+		expectPath = false
 	}
 	return false
 }
@@ -1131,6 +1396,7 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 		if it.untracked != "" {
 			sink.setCoverageErr(fmt.Errorf("%s: %s %s", c.file, it.hook, it.untracked))
 		}
+		dirPOSIX, dirWin := c.runDir, c.runDir
 		for _, windows := range []bool{false, true} {
 			if it.windowsOnly && !windows {
 				continue
@@ -1144,6 +1410,11 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 				}
 				dir = resolved
 			}
+			if windows {
+				dirWin = dir
+			} else {
+				dirPOSIX = dir
+			}
 			if len(it.argv) > 0 {
 				sink.addArgs("VLT007", c.tool, it.hook, it.argv, dir, c.runDir, true, windows, !windows)
 			}
@@ -1151,7 +1422,12 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 				sink.addCmd("VLT007", c.tool, it.hook, it.shell, dir, c.varDir, windows, !windows)
 			}
 			resolve := func(raw, base string, module bool) (string, bool) {
-				if inRepo, ok := expandWorkspaceVar(raw); ok {
+				if raw == "${workspaceFolder}" {
+					raw, base = ".", c.runDir
+				} else if inRepo, ok := expandWorkspaceVar(raw); ok {
+					if inRepo == "" {
+						inRepo = "."
+					}
 					raw, base = inRepo, c.runDir
 				}
 				p, ok, err := resolveLocalRepoPathChecked(raw, base, windows, module)
@@ -1183,7 +1459,9 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 				}
 			}
 			if it.module != "" {
-				if p, ok := resolve(it.module, c.codeDir, true); ok {
+				if it.moduleFileURL && strings.ContainsAny(it.module, "%#") {
+					sink.setCoverageErr(fmt.Errorf("%s: %s names a path that could not be resolved", c.file, it.hook))
+				} else if p, ok := resolve(it.module, c.codeDir, true); ok {
 					sink.addNodeModuleTarget("VLT007", c.tool, it.hook, p, false, windows)
 				} else {
 					unresolved(it.module)
@@ -1195,7 +1473,15 @@ func extractAgentConfigHookRefs(sink *vsCodeHookSink, c *agentConfig) {
 			for k, v := range it.env {
 				env[formatGeminiSafeLabel(k, 60)] = v
 			}
-			sink.extractRiskyEnv("VLT007", c.tool, it.envHook, env, c.runDir, c.runDir, false, false)
+			switch {
+			case it.windowsOnly:
+				sink.extractRiskyEnv("VLT007", c.tool, it.envHook, env, dirWin, c.runDir, true, false)
+			case dirPOSIX == dirWin:
+				sink.extractRiskyEnv("VLT007", c.tool, it.envHook, env, dirPOSIX, c.runDir, false, false)
+			default:
+				sink.extractRiskyEnv("VLT007", c.tool, it.envHook, env, dirPOSIX, c.runDir, false, true)
+				sink.extractRiskyEnv("VLT007", c.tool, it.envHook, env, dirWin, c.runDir, true, false)
+			}
 		}
 	}
 }

@@ -29,6 +29,12 @@ func TestDecodeTOMLTreeValid(t *testing.T) {
 		{"subtable of dotted table", "[fruit]\napple.color = 'red'\n[fruit.apple.texture]\nsmooth = true", m{
 			"fruit": m{"apple": m{"color": "red", "texture": m{"smooth": true}}},
 		}},
+		{"dotted key extends implicit super-table", "[a.b.c]\nz = 9\n[a]\nb.d = 1\nb.e = 2", m{
+			"a": m{"b": m{"c": m{"z": tomlScalar("9")}, "d": tomlScalar("1"), "e": tomlScalar("2")}},
+		}},
+		{"subtable after dotted key extends implicit super-table", "[a.b.c]\nz = 9\n[a]\nb.d = 1\n[a.b.e]\nw = 2", m{
+			"a": m{"b": m{"c": m{"z": tomlScalar("9")}, "d": tomlScalar("1"), "e": m{"w": tomlScalar("2")}}},
+		}},
 		{"array of tables", "[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"a\"\n[[hooks.PreToolUse.hooks]]\ncommand = \"b\"\n[[hooks.PreToolUse]]\nhooks = []", m{
 			"hooks": m{"PreToolUse": []any{
 				m{"matcher": "^Bash$", "hooks": []any{m{"type": "command", "command": "a"}, m{"command": "b"}}},
@@ -102,6 +108,8 @@ func TestDecodeTOMLTreeRejects(t *testing.T) {
 		{"key over table", "[a.b]\n[a]\nb = 1", "line 3:"},
 		{"header reopens dotted table", "[a]\nb.c = 1\n[a.b]", "line 3:"},
 		{"dotted key extends header table", "[a.b.c]\nz = 9\n[a]\nb.c.t = 1", "line 4:"},
+		{"dotted key extends direct header table", "[a.b]\nx = 1\n[a]\nb.y = 2", "line 4:"},
+		{"header reopens implicit table extended by dotted key", "[a.b.c]\nz = 9\n[a]\nb.d = 1\n[a.b]\nx = 2", "line 5:"},
 		{"extend inline table by header", "a = {}\n[a.b]", "line 2:"},
 		{"extend inline table by dotted key", "a = {b = 1}\na.c = 2", "line 2:"},
 		{"extend static array", "a = []\n[[a]]", "line 2:"},

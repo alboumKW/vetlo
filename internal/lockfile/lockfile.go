@@ -35,6 +35,8 @@ type Package struct {
 	PrevSourceURL          string
 	DeclaredSource         string
 	PrevDeclaredSource     string
+	Index                  string // name of the package index that poetry.lock selects, in lower case
+	PrevIndex              string // set if the matched base entry selects another one
 	Integrity              string
 	PrevIntegrity          string
 	PrevVersion            string
@@ -213,6 +215,9 @@ func (p Package) DiffKey() string {
 		strings.TrimSpace(p.Integrity),
 		fmt.Sprintf("%t", p.NonStandardSource),
 		fmt.Sprintf("%t", p.SourceMismatch),
+	}
+	if p.Index != "" {
+		parts = append(parts, p.Index)
 	}
 	if len(p.ArtifactURLs) > 0 {
 		cp := append([]string(nil), p.ArtifactURLs...)
@@ -456,6 +461,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 					b := &prevs[i]
 					if b.Version == p.Version &&
 						effectiveComparableSource(*b) == headEff &&
+						b.Index == p.Index &&
 						strings.TrimSpace(b.DeclaredSource) == headDecl &&
 						strings.TrimSpace(b.Integrity) == headInt &&
 						stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
@@ -473,7 +479,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 					for i := range prevs {
 						b := &prevs[i]
 						baseEff := effectiveComparableSource(*b)
-						if baseEff == headEff && strings.TrimSpace(b.DeclaredSource) == headDecl && strings.TrimSpace(b.Integrity) == headInt && stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
+						if baseEff == headEff && b.Index == p.Index && strings.TrimSpace(b.DeclaredSource) == headDecl && strings.TrimSpace(b.Integrity) == headInt && stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
 							continue
 						}
 						displaced := !headSet[b.DiffKey()]
@@ -505,7 +511,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 							b := &prevs[i]
 							baseInt := strings.TrimSpace(b.Integrity)
 							if b.Version == p.Version && effectiveComparableSource(*b) == headEff &&
-								baseInt != "" && baseInt != headInt && sameIntegrityAlgorithm(baseInt, headInt) {
+								baseInt != "" && baseInt != headInt && integrityKind(*b) == integrityKind(p) {
 								matchedBase = b
 								break
 							}
@@ -523,6 +529,9 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			if baseEff != headEff {
 				p.PrevSourceURL = baseEff
 				p.PrevVersion = matchedBase.Version
+			}
+			if matchedBase.Index != p.Index {
+				p.PrevIndex = matchedBase.Index
 			}
 			baseDecl := strings.TrimSpace(matchedBase.DeclaredSource)
 			headDecl := strings.TrimSpace(p.DeclaredSource)
@@ -561,7 +570,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 		if hi == "" {
 			continue
 		}
-		k := pkgNameKey(added[i]) + "\x00" + added[i].Version + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityAlgorithm(hi)
+		k := pkgNameKey(added[i]) + "\x00" + added[i].Version + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityKind(added[i])
 		if idx, ok := seenAddedInt[k]; ok {
 			prev := strings.TrimSpace(added[idx].Integrity)
 			if prev != hi && added[i].PrevIntegrity == "" {
@@ -640,10 +649,13 @@ func integrityAlgorithm(h string) string {
 	return "raw"
 }
 
-func sameIntegrityAlgorithm(a, b string) bool {
-	aa := integrityAlgorithm(a)
-	ab := integrityAlgorithm(b)
-	return aa != "" && aa == ab
+// integrityKind says which packages have comparable digests. A list of locked files starts with
+// a file name instead of an algorithm.
+func integrityKind(p Package) string {
+	if len(p.ArtifactFiles) > 0 {
+		return "files"
+	}
+	return integrityAlgorithm(p.Integrity)
 }
 
 // IsURIReference reports whether s is a URL ("://" or leading "//") or an RFC 3986

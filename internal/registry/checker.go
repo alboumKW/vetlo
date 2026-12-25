@@ -316,6 +316,32 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			}
 		}
 
+		// poetry.lock selects an index by name, so it can switch to another one without a new URL.
+		// allow_registries does not apply, because the URL is not what changed.
+		if changed, pinned := p.IndexChange(); changed {
+			indexes := safeIndexName(p.PrevIndex) + " -> " + safeIndexName(p.Index)
+			sev := finding.SeverityHigh
+			title := fmt.Sprintf("Package index changed for %s@%s: %s", safeName, safeVer, indexes)
+			detail := fmt.Sprintf("the lockfile now takes this package from another index, although its recorded URL is still at %s", newOrigin)
+			if pinned {
+				sev = finding.SeverityMedium
+				title = fmt.Sprintf("Package index changed for %s@%s (version and hashes unchanged): %s", safeName, safeVer, indexes)
+			}
+			findings = append(findings, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        sev,
+				Title:           title,
+				Detail:          detail,
+				File:            p.File,
+				Ecosystem:       string(p.Ecosystem),
+				Package:         safeName,
+				Version:         safeVer,
+				Source:          newOrigin,
+				RawSource:       p.SourceURL,
+				NoRegistryAllow: true,
+			})
+		}
+
 		if hasSwap && sameVer {
 			findings = append(findings, finding.Finding{
 				RuleID:    "VLT004",
@@ -338,17 +364,23 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 				title = fmt.Sprintf("Non-standard package source for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost)
 				detail = fmt.Sprintf("source origin changed from %s (%s) to %s", oldOrigin, redactVersion(p.PrevVersion), newOrigin)
 			}
+			unconfirmed := p.HasUnconfirmedIndex()
+			if unconfirmed {
+				title = fmt.Sprintf("Unconfirmed package index for %s@%s: %s", safeName, safeVer, safeIndexName(p.Index))
+				detail = fmt.Sprintf("the lockfile takes this package from an index named %s and lists no file hashes, so nothing shows that it comes from %s", safeIndexName(p.Index), newOrigin)
+			}
 			findings = append(findings, finding.Finding{
-				RuleID:    "VLT004",
-				Severity:  finding.SeverityHigh,
-				Title:     title,
-				Detail:    detail,
-				File:      p.File,
-				Ecosystem: string(p.Ecosystem),
-				Package:   safeName,
-				Version:   safeVer,
-				Source:    newOrigin,
-				RawSource: p.SourceURL,
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           title,
+				Detail:          detail,
+				File:            p.File,
+				Ecosystem:       string(p.Ecosystem),
+				Package:         safeName,
+				Version:         safeVer,
+				Source:          newOrigin,
+				RawSource:       p.SourceURL,
+				NoRegistryAllow: unconfirmed,
 			})
 		} else if hasSwap && !sameVer && p.PrevSourceURL != "" {
 			// Compare only confirmed, explicitly recorded origins so regenerating an npm
@@ -910,6 +942,11 @@ func redactVersion(v string) string {
 		return lockfile.SourceOriginLabel(v)
 	}
 	return v
+}
+
+// safeIndexName quotes a name that the lockfile's author chose, unless it could hold a credential.
+func safeIndexName(name string) string {
+	return fmt.Sprintf("%q", redactVersion(name))
 }
 
 // summarizeFileNames lists at most three names and counts the others.

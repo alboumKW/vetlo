@@ -15,6 +15,12 @@ import (
 // into a very large package list.
 const maxPoetrySharedFiles = 100000
 
+// poetryPyPIIndex is the name that Poetry reserves for PyPI. A package without a source uses it.
+const (
+	poetryPyPIIndex = "pypi"
+	poetryPyPIURL   = "https://pypi.org/simple"
+)
+
 var (
 	poetryLockVersionRE = regexp.MustCompile(`^[12](?:\.[0-9]+)*$`)
 	poetryNameRE        = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
@@ -297,6 +303,7 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 	}
 	split := map[string]poetryFileSplit{}
 	sharedFiles := 0
+	indexURLs := map[string]string{}
 
 	out := make([]Package, 0, len(pkgs))
 	for _, p := range pkgs {
@@ -348,7 +355,12 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 		}
 
 		pkg := Package{Ecosystem: EcosystemPyPI, Name: pypiNormalizeName(p.name), Version: p.version, File: relPath}
-		if p.source != nil {
+		pkg.setArtifactFiles(files)
+		if p.source == nil {
+			pkg.Index = poetryPyPIIndex
+			pkg.SourceURL = poetryPyPIURL
+		} else {
+			pkg.NonStandardSource = true
 			src := p.source["url"]
 			if src == "" {
 				return failLock("package %q has a source without a url", p.name)
@@ -364,10 +376,24 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 				}
 				continue
 			case "legacy":
-				// An explicit PyPI url is the same source as the default one.
-				if isNonStandardPyPISource(src) {
-					pkg.SourceURL = src
+				// Poetry finds the index by its name (the reference) and does not use the url, so
+				// the url counts only as far as nothing in the lock contradicts it.
+				index := asciiLower(p.source["reference"])
+				if index == "" {
+					return failLock("package %q has an index source without a name", p.name)
 				}
+				official := !isNonStandardPyPISource(src)
+				if official {
+					src = poetryPyPIURL
+				}
+				base := strings.TrimRight(src, "/")
+				if known, ok := indexURLs[index]; (ok && known != base) || (index == poetryPyPIIndex && !official) {
+					return failLock("package %q names an index that has another url", p.name)
+				}
+				indexURLs[index] = base
+				pkg.Index = index
+				pkg.SourceURL = src
+				pkg.NonStandardSource = !official || pkg.HasUnconfirmedIndex()
 			case "url":
 				pkg.SourceURL = src
 			case "file":
@@ -377,9 +403,7 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 			default:
 				return failLock("package %q has unsupported source type %q", p.name, kind)
 			}
-			pkg.NonStandardSource = pkg.SourceURL != ""
 		}
-		pkg.setArtifactFiles(files)
 		out = append(out, pkg)
 	}
 	return Deduplicate(out), nil
@@ -403,6 +427,33 @@ func (p *Package) setArtifactFiles(files []ArtifactFile) {
 		pairs = append(pairs, f.Name+"="+f.Hash)
 	}
 	p.Integrity = strings.Join(pairs, ";")
+}
+
+// HasUnconfirmedIndex reports whether the lockfile gives a package a PyPI URL but takes it from
+// an index with another name, and has no hash that could show the two to be the same.
+func (p Package) HasUnconfirmedIndex() bool {
+	return p.Index != "" && p.Index != poetryPyPIIndex && p.SourceURL == poetryPyPIURL && len(p.ArtifactFiles) == 0
+}
+
+// IndexChange reports whether the lockfile now selects another index than before without
+// recording another URL. If pinned is true, the version and its locked files are still the same.
+// PyPI's own name needs no report, since Poetry does not allow it for any other index.
+func (p Package) IndexChange() (changed, pinned bool) {
+	if p.PrevIndex == "" || p.Index == poetryPyPIIndex || p.PrevSourceURL != "" {
+		return false, false
+	}
+	return true, p.MatchedBaseSameVersion && len(p.ArtifactFiles) > 0 && slices.Equal(p.ArtifactFiles, p.PrevArtifactFiles)
+}
+
+// asciiLower leaves other letters alone, because Go and Python lower some of them differently.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 // poetryGitSource joins the parts of a git source that select the installed code.

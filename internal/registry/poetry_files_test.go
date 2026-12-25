@@ -75,7 +75,7 @@ func TestPoetryArtifactMembershipAndIntegrity(t *testing.T) {
 
 		{"same files, other spelling", six("", wheel, sdist), poetryPkg("Six", "1.17.0", "", sdist, wheel), nil},
 		{"fill an empty list", six(""), six("", wheel, sdist), nil},
-		{"spell out PyPI", six("", wheel), six(legacy("https://pypi.org/simple"), wheel), nil},
+		{"second entry with another hash", six("", wheel), six("", wheel) + six("", poetryFile("0a-1.0.zip", "c"), swapped), []string{add, change}},
 		{"upgrade", poetryPkg("six", "1.16.0", "", poetryFile("six-1.16.0.tar.gz", "c")), six("", wheel, sdist), nil},
 		{"new package", "", six("", wheel, sdist), nil},
 	} {
@@ -108,6 +108,76 @@ func TestPoetryArtifactMembershipAndIntegrity(t *testing.T) {
 	}
 }
 
+func poetryIndexSource(name, url string) string {
+	return fmt.Sprintf("type = \"legacy\"\nurl = %q\nreference = %q\n", url, name)
+}
+
+func TestPoetryIndexes(t *testing.T) {
+	const (
+		pypiURL = "https://pypi.org/simple"
+		corpURL = "https://pypi.corp.example/simple"
+
+		pinned      = "medium Package index changed"
+		renamed     = "high Package index changed"
+		unconfirmed = "high Unconfirmed package index"
+		custom      = "high Non-standard package source"
+		toDefault   = "high Package source changed to default registry"
+	)
+	pkg := func(version, source string) string {
+		return poetryPkg("six", version, source, poetryFile("six-"+version+".zip", version[:1]))
+	}
+	noFiles := func(version, source string) string { return poetryPkg("six", version, source) }
+	mirror, corp := poetryIndexSource("pypi-public", pypiURL), poetryIndexSource("corp", corpURL)
+	for _, tc := range []struct {
+		name, before, after string
+		want, approved      []string // approved is what remains if policy allows *.corp.example
+	}{
+		{"private index to PyPI", pkg("1.0", corp), pkg("9.0", ""), []string{toDefault}, []string{toDefault}},
+		{"private index to a PyPI url", pkg("1.0", corp), pkg("9.0", mirror), []string{toDefault}, []string{toDefault}},
+		{"git to PyPI", pkg("1.0", "type = \"git\"\nurl = \"https://git.example/six\"\n"), pkg("2.0", ""), []string{toDefault}, []string{toDefault}},
+		{"other index behind a PyPI url", pkg("1.0", ""), pkg("2.0", poetryIndexSource("corp", pypiURL)), []string{renamed}, []string{renamed}},
+		{"other index without hashes", pkg("1.0", mirror), noFiles("2.0", poetryIndexSource("corp", pypiURL)), []string{renamed, unconfirmed}, []string{renamed, unconfirmed}},
+		{"other index behind an approved url", pkg("1.0", corp), pkg("2.0", poetryIndexSource("other", corpURL)), []string{custom, renamed}, []string{renamed}},
+		{"new package without hashes", "", noFiles("1.0", mirror), []string{unconfirmed}, []string{unconfirmed}},
+		// The hashes still decide what is installed, but the next update comes from another index.
+		{"other index, same hashes", pkg("1.0", mirror), pkg("1.0", poetryIndexSource("corp", pypiURL)), []string{pinned}, []string{pinned}},
+		{"other index, no hashes either way", noFiles("1.0", mirror), noFiles("1.0", poetryIndexSource("corp", pypiURL)), []string{renamed, unconfirmed}, []string{renamed, unconfirmed}},
+		{"other version of the same files", pkg("1.0", mirror), strings.Replace(pkg("1.0", poetryIndexSource("corp", pypiURL)), `version = "1.0"`, `version = "2.0"`, 1), []string{renamed}, []string{renamed}},
+		{"PyPI by another name", pkg("1.0", ""), pkg("1.0", mirror), []string{pinned}, []string{pinned}},
+
+		{"new package from a named mirror", "", pkg("1.0", mirror), nil, nil},
+		{"update from PyPI", pkg("1.0", ""), pkg("2.0", ""), nil, nil},
+		{"update from a named mirror", pkg("1.0", mirror), pkg("2.0", mirror), nil, nil},
+		{"named mirror back to PyPI", pkg("1.0", mirror), pkg("2.0", ""), nil, nil},
+		{"PyPI spelled out", pkg("1.0", ""), pkg("1.0", poetryIndexSource("PyPI", pypiURL)), nil, nil},
+		{"index name in other case", pkg("1.0", mirror), pkg("1.0", poetryIndexSource("PyPI-Public", pypiURL+"/")), nil, nil},
+		{"update from a private index", pkg("1.0", corp), pkg("2.0", corp), []string{custom}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diff := lockfile.DiffAddedOrUpdated(parsePoetry(t, tc.before), parsePoetry(t, tc.after))
+			found := NewClient(nil).CheckPackages(context.Background(), diff, CheckOptions{Offline: true})
+			kept, _ := config.Config{AllowRegistries: []string{"*.corp.example"}}.Filter(found)
+			for i, want := range [][]string{tc.want, tc.approved} {
+				var got []string
+				for _, f := range [][]finding.Finding{found, kept}[i] {
+					title, _, _ := strings.Cut(f.Title, " for ")
+					got = append(got, string(f.Severity)+" "+title)
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Errorf("got %q, want %q", got, want)
+				}
+			}
+		})
+	}
+
+	// Approving pypi.org says nothing about an index that only claims its URL.
+	found := NewClient(nil).CheckPackages(context.Background(), parsePoetry(t, noFiles("1.0", mirror)), CheckOptions{Offline: true})
+	if kept, _ := (config.Config{AllowRegistries: []string{"pypi.org"}}).Filter(found); len(kept) != 1 {
+		t.Errorf("got %+v, want one finding", kept)
+	}
+}
+
 func TestPoetrySources(t *testing.T) {
 	src := func(kind, url string) string { return fmt.Sprintf("type = %q\nurl = %q\n", kind, url) }
 	check := func(entries string, cfg config.Config) []finding.Finding {
@@ -116,7 +186,7 @@ func TestPoetrySources(t *testing.T) {
 		kept, _ := cfg.Filter(found)
 		return kept
 	}
-	custom := poetryPkg("a", "1", src("legacy", "https://pypi.corp.example/simple")) +
+	custom := poetryPkg("a", "1", poetryIndexSource("corp", "https://pypi.corp.example/simple")) +
 		poetryPkg("b", "1", src("git", "https://git.corp.example/b.git")) +
 		poetryPkg("c", "1", src("url", "https://dl.corp.example/c-1.zip"))
 	local := poetryPkg("d", "1", src("git", "git@git.corp.example:x/d.git")) +
@@ -137,10 +207,10 @@ func TestPoetrySources(t *testing.T) {
 		t.Errorf("approved hosts still reported: %+v", got)
 	}
 
-	// A lock that spells out PyPI for every package, and a monorepo of local projects.
+	// A lock that names a PyPI mirror for every package, and a monorepo of local projects.
 	var benign strings.Builder
 	for i := range 100 {
-		benign.WriteString(poetryPkg(fmt.Sprintf("pypi-%d", i), "1", src("legacy", "https://pypi.org/simple"), poetryFile("x-1.zip", "a")))
+		benign.WriteString(poetryPkg(fmt.Sprintf("pypi-%d", i), "1", poetryIndexSource("pypi-public", "https://pypi.org/simple"), poetryFile("x-1.zip", "a")))
 		benign.WriteString(poetryPkg(fmt.Sprintf("local-%d", i), "1", src("directory", fmt.Sprintf("../libs/%d", i))))
 	}
 	if got := check(benign.String(), config.Config{}); len(got) != 0 {
@@ -160,7 +230,9 @@ func TestPoetryFilesVerifiedOnPyPI(t *testing.T) {
 	releases := map[string][]release{
 		"clean":        {{"1", "bdist_wheel", old, false}, {"2", "sdist", old, false}, {"3", "bdist_wheel", fresh, false}},
 		"missing":      {{"1", "bdist_wheel", old, false}, {"2", "sdist", old, false}},
+		"named-index":  {{"1", "bdist_wheel", old, false}},
 		"late-wheel":   {{"1", "bdist_wheel", old, false}, {"2", "bdist_wheel", fresh, false}},
+		"late-sdist":   {{"1", "bdist_wheel", old, false}, {"2", "sdist", fresh, false}},
 		"yanked":       {{"1", "bdist_wheel", old, true}},
 		"no-sha256":    {{"1", "bdist_wheel", old, false}},
 		"pyyaml":       {{"1", "bdist_wheel", old, false}},
@@ -217,7 +289,9 @@ func TestPoetryFilesVerifiedOnPyPI(t *testing.T) {
 
 	pkgs := parsePoetry(t, poetryPkg("clean", "1", "", poetryFile("clean-1.whl", "1"), poetryFile("clean-1.zip", "2"))+
 		poetryPkg("missing", "1", "", poetryFile("missing-1.whl", "1"), poetryFile("missing-1.zip", "f"))+
+		poetryPkg("named-index", "1", poetryIndexSource("corp", "https://pypi.org/simple"), poetryFile("named-1.whl", "f"))+
 		poetryPkg("late-wheel", "1", "", poetryFile("late-1.whl", "1"), poetryFile("late-2.whl", "2"))+
+		poetryPkg("late-sdist", "1", "", poetryFile("late-2.zip", "2"))+
 		poetryPkg("yanked", "1", "", poetryFile("yanked-1.whl", "1"))+
 		poetryPkg("no-sha256", "1", "", `{file = "no-1.whl", hash = "md5:0123456789abcdef0123456789abcdef"}`)+
 		poetryPkg("PyYAML", "1", "", poetryFile("PyYAML-1.whl", "1"))+
@@ -230,7 +304,9 @@ func TestPoetryFilesVerifiedOnPyPI(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"missing":      "VLT015 high locked PyPI artifact(s) not found on PyPI: missing-1.zip (",
+		"named-index":  "VLT015 high locked PyPI artifact(s) not found on PyPI: named-1.whl (",
 		"late-wheel":   "VLT002 medium published 2h ago",
+		"late-sdist":   "VLT002 high published 2h ago",
 		"yanked":       "VLT002 high locked PyPI artifact(s) yanked on PyPI: yanked-1.whl",
 		"no-sha256":    "VLT015 high locked PyPI artifact has no valid sha256 digest",
 		"listed-twice": "VLT015 high locked PyPI artifact(s) not found on PyPI: b.whl (",
@@ -277,8 +353,11 @@ func TestPoetrySecretsStayOutOfReports(t *testing.T) {
 		pkgs = append(pkgs, p)
 	}
 	for _, kind := range []string{"legacy", "git", "url"} {
-		pkgs = append(pkgs, parsePoetry(t, poetryPkg("a", "1", fmt.Sprintf("type = %q\nurl = %q\n", kind, src)))...)
+		pkgs = append(pkgs, parsePoetry(t, poetryPkg("a", "1", fmt.Sprintf("type = %q\nurl = %q\nreference = %q\n", kind, src, src)))...)
 	}
+	renamed := parsePoetry(t, poetryPkg("a", "1", poetryIndexSource(src, "https://pypi.org/simple")))
+	renamed[0].PrevIndex = "SECRET1@dl.example"
+	pkgs = append(pkgs, renamed...)
 	for _, offline := range []bool{true, false} {
 		found := client.CheckPackages(context.Background(), pkgs, CheckOptions{Offline: offline, SkipOSV: true, MinAge: time.Hour})
 		if len(found) < len(pkgs) {

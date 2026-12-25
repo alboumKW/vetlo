@@ -25,7 +25,12 @@ func poetrySource(kind, url string) string {
 	return fmt.Sprintf("[package.source]\ntype = %q\nurl = %q\n\n", kind, url)
 }
 
-// describePoetry renders the fields the checks read, one line per package.
+func poetryIndex(name, url string) string {
+	return strings.TrimSuffix(poetrySource("legacy", url), "\n") + fmt.Sprintf("reference = %q\n\n", name)
+}
+
+// describePoetry renders the fields the checks read, one line per package. It leaves out the
+// source of a package that Poetry takes from PyPI by default.
 func describePoetry(pkgs []Package) string {
 	var b strings.Builder
 	for _, p := range pkgs {
@@ -33,8 +38,8 @@ func describePoetry(pkgs []Package) string {
 		for _, f := range p.ArtifactFiles {
 			fmt.Fprintf(&b, " %s=%s", f.Name, f.Hash)
 		}
-		if p.SourceURL != "" || p.NonStandardSource {
-			fmt.Fprintf(&b, " <- %s %t", p.SourceURL, p.NonStandardSource)
+		if p.Index != "pypi" || p.SourceURL != "https://pypi.org/simple" || p.NonStandardSource {
+			fmt.Fprintf(&b, " <- %s %t", strings.TrimSpace(p.Index+" "+p.SourceURL), p.NonStandardSource)
 		}
 		b.WriteByte('\n')
 	}
@@ -141,16 +146,21 @@ importlib-metadata = [
 		{"empty 1.1 list", "[[package]]\nname = \"six\"\nversion = \"1.17.0\"\n" + poetryMeta11 + "six = []\n", "six 1.17.0\n"},
 		{"exact duplicate files", poetryEntry("six", "1.17.0", poetrySdist, poetrySdist) + poetryMeta21, "six 1.17.0 six-1.17.0.tar.gz=sha256:bb\n"},
 		{"unknown keys", strings.Replace(poetryEntry("six", "1.17.0", strings.Replace(poetrySdist, "}", ", size = 3}", 1)), "optional", "future = {a = 1}\noptional", 1) + poetryMeta21, "six 1.17.0 six-1.17.0.tar.gz=sha256:bb\n"},
-		{"sources", poetryEntry("a", "1") + poetrySource("legacy", "https://pypi.org/simple") +
-			poetryEntry("b", "1") + poetrySource("legacy", "https://pypi.corp.example/simple") +
+		{"sources", poetryEntry("a", "1") + poetryIndex("PyPI", "https://pypi.org/simple/") +
+			poetryEntry("b", "1") + poetryIndex("Corp", "https://pypi.corp.example/simple") +
+			poetryEntry("b", "2") + poetryIndex("corp", "https://pypi.corp.example/simple/") +
 			poetryEntry("c", "1") + poetrySource("git", "https://git.example/c.git") +
 			poetryEntry("d", "1") + "[package.source]\ntype = \"git\"\nurl = \"git@git.example:x/d.git\"\nreference = \"main\"\nresolved_reference = \"abc\"\nsubdirectory = \"lib\"\n\n" +
 			poetryEntry("e", "1") + poetrySource("url", "https://dl.example/e-1.zip") +
 			poetryEntry("f", "1", `{file = "f-1.zip", hash = "md5:0d"}`) + poetrySource("file", "vendor/f-1.zip") +
 			poetryEntry("g", "1") + poetrySource("directory", "../g") + poetryMeta21,
-			"a 1\nb 1 <- https://pypi.corp.example/simple true\nc 1 <- git+https://git.example/c.git true\n" +
+			"a 1\nb 1 <- corp https://pypi.corp.example/simple true\nb 2 <- corp https://pypi.corp.example/simple/ true\nc 1 <- git+https://git.example/c.git true\n" +
 				"d 1 <- git+ssh://git@git.example/x/d.git?subdirectory=lib#abc true\ne 1 <- https://dl.example/e-1.zip true\n" +
 				"f 1 f-1.zip=md5:0d <- file:vendor/f-1.zip true\n"},
+		// Only the name selects the index. Without a hash, a PyPI url does not say what is behind it.
+		{"named index with a PyPI url", poetryEntry("a", "1", `{file = "a-1.zip", hash = "sha256:01"}`) + poetryIndex("pypi-public", "https://pypi.org/simple") +
+			poetryEntry("b", "1") + poetryIndex("pypi-public", "https://pypi.org/simple/") + poetryMeta21,
+			"a 1 a-1.zip=sha256:01 <- pypi-public https://pypi.org/simple false\nb 1 <- pypi-public https://pypi.org/simple true\n"},
 		// Poetry reads only the entry named like the local file, and no list at all for a
 		// git, url or directory package that metadata.files omits.
 		{"1.1 sources", "[[package]]\nname = \"f\"\nversion = \"1\"\n" + poetrySource("file", "vendor/f-1.zip") +
@@ -239,6 +249,9 @@ func TestParsePoetryLockFailsClosed(t *testing.T) {
 		{"space in file name", poetryEntry("six", "1", `{file = "a b.zip", hash = "sha256:aa"}`) + poetryMeta21, "file name"},
 		{"source without url", six + "[package.source]\ntype = \"git\"\n" + poetryMeta21, "without a url"},
 		{"source without type", six + "[package.source]\nurl = \"https://git.example/x\"\n" + poetryMeta21, "source type"},
+		{"index without a name", six + poetrySource("legacy", "https://pypi.org/simple") + poetryMeta21, "index source without a name"},
+		{"PyPI's name with another url", six + poetryIndex("PyPI", "https://pypi.corp.example/simple") + poetryMeta21, "another url"},
+		{"one index with two urls", poetryEntry("a", "1") + poetryIndex("corp", "https://pypi.corp.example/simple") + six + poetryIndex("Corp", "https://pypi.org/simple") + poetryMeta21, "another url"},
 		{"unknown source type", six + poetrySource("hg", "https://hg.example/x") + poetryMeta21, "source type"},
 		{"URL as a local path", six + poetrySource("file", "https://dl.example/x.zip") + poetryMeta21, "local path"},
 		{"directory with files", six + poetrySource("directory", "../six") + poetryMeta21, "directory package"},

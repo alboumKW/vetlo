@@ -134,8 +134,37 @@ func parseCargoLock(relPath string, data []byte) ([]Package, error) {
 	return Deduplicate(pkgs), nil
 }
 
+// hasTOMLTripleQuote reports whether line opens a TOML triple-quoted string (`"""` or `”'`)
+// outside a single-line string literal or `#` comment.
 func hasTOMLTripleQuote(line string) bool {
-	return strings.Contains(line, `"""`) || strings.Contains(line, `'''`)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == '#' {
+			return false
+		}
+		if c != '"' && c != '\'' {
+			continue
+		}
+		if i+2 < len(line) && line[i+1] == c && line[i+2] == c {
+			return true
+		}
+		escaped := false
+		for i++; i < len(line); i++ {
+			ch := line[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' && c == '"' {
+				escaped = true
+				continue
+			}
+			if ch == c {
+				break
+			}
+		}
+	}
+	return false
 }
 
 func isBareTOMLArrayHeader(line, expected string) bool {

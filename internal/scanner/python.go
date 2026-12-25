@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -1685,6 +1686,13 @@ type pyHatchDepScope struct {
 	line                int
 }
 
+type pyPoetrySource struct {
+	name     string
+	url      string
+	line     int
+	seenKeys map[string]bool
+}
+
 type pyProjectParsed struct {
 	hasExplicitBackend bool
 	buildBackend       string
@@ -1729,6 +1737,7 @@ type pyProjectParsed struct {
 
 	poetryBuildScript string
 	poetryBuildLine   int
+	poetrySources     []*pyPoetrySource
 
 	setuptoolsCmdclass     map[string]string // cmd -> dotted target
 	setuptoolsCmdLine      int
@@ -1955,6 +1964,39 @@ func matchHatchBuildDepKey(full []string) (scopeKey, targetName, field string, i
 	return "", "", "", false, false
 }
 
+func isPoetrySourceSection(parts []string) bool {
+	return len(parts) == 3 && parts[0] == "tool" && parts[1] == "poetry" && parts[2] == "source"
+}
+
+func isDefaultPyPISimpleURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	if !strings.EqualFold(u.Hostname(), "pypi.org") {
+		return false
+	}
+	return u.Path == "/simple" || u.Path == "/simple/"
+}
+
+// FormatPoetrySourceName returns a safe, secret-redacted label for a Poetry source name.
+func FormatPoetrySourceName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if lockfile.IsURIReference(trimmed) || strings.ContainsAny(trimmed, ":?#@") {
+		return lockfile.SourceOriginLabel(trimmed)
+	}
+	return formatYarnSafeLabel(trimmed, 60)
+}
+
 func isPyProjectSecuritySection(parts []string) bool {
 	if len(parts) == 1 && parts[0] == "build-system" {
 		return true
@@ -1969,10 +2011,13 @@ func isPyProjectSecuritySection(parts []string) bool {
 		case "pdm":
 			return parts[2] == "build" || parts[2] == "version"
 		case "poetry":
-			return parts[2] == "build"
+			return parts[2] == "build" || parts[2] == "source"
 		case "setuptools":
 			return parts[2] == "cmdclass" || parts[2] == "dynamic"
 		}
+	}
+	if len(parts) > 3 && parts[0] == "tool" && parts[1] == "poetry" && parts[2] == "source" {
+		return true
 	}
 	if len(parts) == 4 && parts[0] == "tool" && parts[1] == "setuptools" && parts[2] == "dynamic" {
 		return true
@@ -2052,10 +2097,13 @@ func isPyProjectSecurityKeyPath(full []string) bool {
 	if len(full) == 4 && full[0] == "tool" && full[1] == "pdm" && full[2] == "version" {
 		return full[3] == "source" || full[3] == "getter" || full[3] == "version_format"
 	}
-	if len(full) == 3 && full[0] == "tool" && full[1] == "poetry" && full[2] == "build" {
+	if len(full) == 3 && full[0] == "tool" && full[1] == "poetry" && (full[2] == "build" || full[2] == "source") {
 		return true
 	}
 	if len(full) == 4 && full[0] == "tool" && full[1] == "poetry" && full[2] == "build" && full[3] == "script" {
+		return true
+	}
+	if len(full) == 4 && full[0] == "tool" && full[1] == "poetry" && full[2] == "source" && (full[3] == "name" || full[3] == "url") {
 		return true
 	}
 	if len(full) == 3 && full[0] == "tool" && full[1] == "setuptools" && full[2] == "cmdclass" {
@@ -2584,6 +2632,126 @@ func parseFlatTOMLInlineTable(raw string, allowNestedArrays bool) (map[string]st
 	return out, nil
 }
 
+// parsePyProjectTOMLInlineTableArray parses a TOML array of inline tables (`[{...}, ...]`).
+func parsePyProjectTOMLInlineTableArray(raw string) ([]map[string]string, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+		return nil, errors.New("expected TOML array of inline tables")
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	if inner == "" {
+		return nil, nil
+	}
+	var out []map[string]string
+	var cur strings.Builder
+	var quote byte
+	triple := false
+	escaped := false
+	braceDepth := 0
+	bracketDepth := 0
+	flush := func() error {
+		tok := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if tok == "" {
+			return nil
+		}
+		if len(out) >= maxPyProjectEntries {
+			return errors.New("TOML array exceeded safety limit")
+		}
+		m, err := parseFlatTOMLInlineTable(tok, true)
+		if err != nil {
+			return err
+		}
+		out = append(out, m)
+		return nil
+	}
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if quote != 0 {
+			if triple {
+				if escaped {
+					cur.WriteByte(c)
+					escaped = false
+					continue
+				}
+				if c == '\\' && quote == '"' {
+					cur.WriteByte(c)
+					escaped = true
+					continue
+				}
+				if c == quote && i+2 < len(inner) && inner[i+1] == quote && inner[i+2] == quote {
+					cur.WriteString(inner[i : i+3])
+					i += 2
+					quote = 0
+					triple = false
+					continue
+				}
+				cur.WriteByte(c)
+				continue
+			}
+			cur.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' && quote == '"' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			if i+2 < len(inner) && inner[i+1] == c && inner[i+2] == c {
+				quote = c
+				triple = true
+				cur.WriteString(inner[i : i+3])
+				i += 2
+				continue
+			}
+			quote = c
+			triple = false
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '{':
+			braceDepth++
+			cur.WriteByte(c)
+		case '}':
+			braceDepth--
+			if braceDepth < 0 {
+				return nil, errors.New("unbalanced brace in inline table array")
+			}
+			cur.WriteByte(c)
+		case '[':
+			bracketDepth++
+			cur.WriteByte(c)
+		case ']':
+			bracketDepth--
+			if bracketDepth < 0 {
+				return nil, errors.New("unbalanced bracket in inline table array")
+			}
+			cur.WriteByte(c)
+		case ',':
+			if braceDepth == 0 && bracketDepth == 0 {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			cur.WriteByte(c)
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if quote != 0 || braceDepth != 0 || bracketDepth != 0 {
+		return nil, errors.New("unclosed quote or delimiter in inline table array")
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 	res := pyProjectParsed{
 		projectOptDeps:     map[string][]string{},
@@ -2646,6 +2814,8 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 	secInlineStartLine := 0
 
 	seenSecKeys := map[string]bool{}
+	var curPoetrySource *pyPoetrySource
+	hasPoetrySourceArrayTable := false
 	ensureHatchHook := func(secKey string, isMetadata bool, targetName string, ln int) *pyProjectCustomHook {
 		h := res.hatchCustomHooks[secKey]
 		if h == nil {
@@ -2755,7 +2925,69 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 		}
 	}
 
+	applyPoetrySourceArray := func(raw string, lineNum int) {
+		if hasPoetrySourceArrayTable || seenSecKeys["tool.poetry.source"] {
+			addErr(lineNum, "duplicate definition of tool.poetry.source")
+			return
+		}
+		seenSecKeys["tool.poetry.source"] = true
+		tables, err := parsePyProjectTOMLInlineTableArray(raw)
+		if err != nil {
+			addErr(lineNum, "tool.poetry.source: "+err.Error())
+			return
+		}
+		for _, m := range tables {
+			if len(res.poetrySources) >= maxPyProjectEntries {
+				addErr(lineNum, "tool.poetry.source exceeded safety limit")
+				return
+			}
+			src := &pyPoetrySource{line: lineNum}
+			if nv, has := m["name"]; has {
+				s, err := unquotePyProjectTOMLString(nv)
+				if err != nil {
+					addErr(lineNum, "tool.poetry.source.name must be a string")
+					return
+				}
+				src.name = s
+			}
+			if uv, has := m["url"]; has {
+				s, err := unquotePyProjectTOMLString(uv)
+				if err != nil {
+					addErr(lineNum, "tool.poetry.source.url must be a string")
+					return
+				}
+				src.url = s
+			}
+			res.poetrySources = append(res.poetrySources, src)
+		}
+	}
+
 	applySecScalar = func(fullPath []string, rawVal string, lineNum int) {
+		if len(fullPath) == 4 && fullPath[0] == "tool" && fullPath[1] == "poetry" && fullPath[2] == "source" {
+			if curPoetrySource == nil {
+				addErr(lineNum, "tool.poetry.source must be an array of tables")
+				return
+			}
+			field := fullPath[3]
+			if curPoetrySource.seenKeys[field] {
+				addErr(lineNum, fmt.Sprintf("duplicate key %q in [[tool.poetry.source]]", field))
+				return
+			}
+			curPoetrySource.seenKeys[field] = true
+			s, err := unquotePyProjectTOMLString(rawVal)
+			if err != nil {
+				addErr(lineNum, "tool.poetry.source."+field+" must be a string")
+				return
+			}
+			switch field {
+			case "name":
+				curPoetrySource.name = s
+			case "url":
+				curPoetrySource.url = s
+				curPoetrySource.line = lineNum
+			}
+			return
+		}
 		joined := strings.Join(fullPath, ".")
 		if seenSecKeys[joined] {
 			addErr(lineNum, fmt.Sprintf("duplicate key %q in security section", joined))
@@ -2764,6 +2996,9 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 		seenSecKeys[joined] = true
 
 		switch {
+		case len(fullPath) == 3 && fullPath[0] == "tool" && fullPath[1] == "poetry" && fullPath[2] == "source":
+			addErr(lineNum, "tool.poetry.source must be an array of tables")
+			return
 		case len(fullPath) == 1 && fullPath[0] == "build-system":
 			m, err := parseFlatTOMLInlineTable(rawVal, true)
 			if err != nil {
@@ -3385,15 +3620,19 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 				return res
 			}
 			if secArrayDepth == 0 {
-				elems, err := parsePyProjectTOMLStringArray(secArrayBuf.String())
-				if err != nil {
-					if bestEffortArrayKind != "" {
-						recordBestEffortErr(bestEffortArrayKind, secArrayPath, err.Error())
-					} else {
-						addErr(secArrayStartLine, err.Error())
-					}
+				if isPoetrySourceSection(secArrayPath) {
+					applyPoetrySourceArray(secArrayBuf.String(), secArrayStartLine)
 				} else {
-					applySecArray(secArrayPath, elems, secArrayStartLine)
+					elems, err := parsePyProjectTOMLStringArray(secArrayBuf.String())
+					if err != nil {
+						if bestEffortArrayKind != "" {
+							recordBestEffortErr(bestEffortArrayKind, secArrayPath, err.Error())
+						} else {
+							addErr(secArrayStartLine, err.Error())
+						}
+					} else {
+						applySecArray(secArrayPath, elems, secArrayStartLine)
+					}
 				}
 				inSecArray = false
 				bestEffortArrayKind = ""
@@ -3411,6 +3650,7 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 		}
 
 		if strings.HasPrefix(line, "[") {
+			curPoetrySource = nil
 			inner := ""
 			isArrayTable := false
 			if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
@@ -3425,6 +3665,29 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 			parts, err := splitPyProjectTOMLKeyPath(inner)
 			if err != nil {
 				addErr(lineNum, "unsupported TOML table header: "+err.Error())
+				return res
+			}
+			if isPoetrySourceSection(parts) {
+				if !isArrayTable {
+					addErr(lineNum, "table header [tool.poetry.source] must use [[tool.poetry.source]] array-of-tables syntax")
+					return res
+				}
+				if seenSecKeys["tool.poetry.source"] {
+					addErr(lineNum, "duplicate definition of tool.poetry.source")
+					return res
+				}
+				if len(res.poetrySources) >= maxPyProjectEntries {
+					addErr(lineNum, "tool.poetry.source exceeded safety limit")
+					return res
+				}
+				hasPoetrySourceArrayTable = true
+				curPoetrySource = &pyPoetrySource{line: lineNum, seenKeys: map[string]bool{}}
+				res.poetrySources = append(res.poetrySources, curPoetrySource)
+				sectionParts = parts
+				continue
+			}
+			if len(parts) > 3 && parts[0] == "tool" && parts[1] == "poetry" && parts[2] == "source" {
+				addErr(lineNum, "unsupported sub-table under tool.poetry.source")
 				return res
 			}
 			if isArrayTable && isPyProjectSecuritySection(parts) {
@@ -3735,6 +3998,10 @@ func parsePyProjectTOML(relPath string, data []byte) pyProjectParsed {
 				secArrayBuf.Reset()
 				secArrayBuf.WriteString(val)
 				secArrayDepth = sc.bracketDelta
+				continue
+			}
+			if isPoetrySourceSection(fullPath) {
+				applyPoetrySourceArray(val, lineNum)
 				continue
 			}
 			elems, err := parsePyProjectTOMLStringArray(val)
@@ -4521,6 +4788,48 @@ func scanPyProjectTOML(relPath string, data []byte) []finding.Finding {
 		})
 	}
 
+	// 6b. Poetry `[[tool.poetry.source]]` custom package sources (active for poetry lock/install
+	// regardless of build-backend). Non-PyPI URLs emit HIGH VLT004, suppressible by allow_registries
+	// when the URL is clean and unambiguous.
+	for _, src := range parsed.poetrySources {
+		rawURL := strings.TrimSpace(src.url)
+		if rawURL == "" || isDefaultPyPISimpleURL(rawURL) {
+			continue
+		}
+		origin := lockfile.SourceOriginLabel(rawURL)
+		if strings.HasPrefix(strings.ToLower(rawURL), "file:") {
+			origin = "file:(local path)"
+		}
+		rawSrc := ""
+		noAllow := true
+		if isCleanAllowableRegistryURL(rawURL) {
+			rawSrc = rawURL
+			noAllow = false
+		}
+		normName := strings.ToLower(strings.TrimSpace(src.name))
+		safeName := FormatPoetrySourceName(src.name)
+		title := "pyproject.toml configures custom Poetry package source"
+		detail := fmt.Sprintf("[tool.poetry.source] -> %s", origin)
+		if safeName != "" {
+			title = fmt.Sprintf("pyproject.toml configures custom Poetry package source %q", safeName)
+			detail = fmt.Sprintf("[tool.poetry.source] %q -> %s", safeName, origin)
+		}
+		normURL := strings.TrimRight(rawURL, "/")
+		out = append(out, finding.Finding{
+			RuleID:          "VLT004",
+			Severity:        finding.SeverityHigh,
+			Title:           title,
+			Detail:          detail,
+			File:            relPath,
+			Line:            src.line,
+			Ecosystem:       string(lockfile.EcosystemPyPI),
+			Source:          origin,
+			RawSource:       rawSrc,
+			NoRegistryAllow: noAllow,
+			Fingerprint:     "pyproject:poetry-source=" + sha256Hex(normName+"\x00"+normURL),
+		})
+	}
+
 	// 7. Setuptools `[tool.setuptools.cmdclass]`.
 	setuptoolsActive := parsed.backendActive("setuptools")
 	if setuptoolsActive && (len(parsed.setuptoolsCmdclass) > 0 || len(parsed.setuptoolsDynAttr) > 0) {
@@ -4597,6 +4906,32 @@ func scanPyProjectTOML(relPath string, data []byte) []finding.Finding {
 	}
 
 	return out
+}
+
+// PyProjectPoetrySource describes a parsed [[tool.poetry.source]] entry in pyproject.toml.
+type PyProjectPoetrySource struct {
+	Name      string
+	URL       string
+	IsDefault bool
+}
+
+// ExtractPyProjectPoetrySources extracts [[tool.poetry.source]] entries from pyproject.toml.
+// Returns (nil, false) when pyproject.toml contains malformed security syntax.
+func ExtractPyProjectPoetrySources(relPath string, data []byte) ([]PyProjectPoetrySource, bool) {
+	parsed := parsePyProjectTOML(relPath, data)
+	if len(parsed.malformed) > 0 {
+		return nil, false
+	}
+	out := make([]PyProjectPoetrySource, 0, len(parsed.poetrySources))
+	for _, s := range parsed.poetrySources {
+		u := strings.TrimSpace(s.url)
+		out = append(out, PyProjectPoetrySource{
+			Name:      strings.TrimSpace(s.name),
+			URL:       u,
+			IsDefault: u == "" || isDefaultPyPISimpleURL(u),
+		})
+	}
+	return out, true
 }
 
 // PyProjectActivationState summarizes backend-level execution activations in pyproject.toml

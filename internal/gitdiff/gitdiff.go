@@ -746,6 +746,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				if !stillExists {
 					baseData, baseReadErr := readFileAt(rx, effectiveBase, ch.oldPath, maxDiffFileBytes)
 					res.NewFindings = append(res.NewFindings, diffPyProjectSiblingActivations(rx, rng.Head, effectiveBase, symlinkSet, ch.oldPath, ch.oldPath, "D", baseData, baseReadErr, nil)...)
+					if baseReadErr == nil && len(baseData) > 0 {
+						res.NewFindings = append(res.NewFindings, diffRemovedPoetrySources(ch.oldPath, baseData, nil)...)
+					}
 				}
 			}
 			if ch.status == "D" {
@@ -1059,6 +1062,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		}
 		if strings.EqualFold(path.Base(ch.newPath), "pyproject.toml") {
 			res.NewFindings = append(res.NewFindings, diffPyProjectSiblingActivations(rx, rng.Head, effectiveBase, symlinkSet, ch.newPath, ch.oldPath, ch.status, baseData, baseReadErr, headData)...)
+			if ch.status != "A" && ch.oldPath == ch.newPath && baseReadErr == nil && len(baseData) > 0 {
+				res.NewFindings = append(res.NewFindings, diffRemovedPoetrySources(ch.newPath, baseData, headData)...)
+			}
 		}
 		if len(headFindings) == 0 {
 			continue
@@ -4689,6 +4695,93 @@ func diffSHA256Hex(s string) string {
 // diffRemovedYarnRegistries reports VLT004 when a diff removes a private registry mapping
 // from .yarnrc.yml or .yarnrc (or reverts it to a standard public registry) and the effective
 // head fallback registry differs from the removed mapping.
+// diffRemovedPoetrySources reports HIGH VLT004 (NoRegistryAllow: true) when a diff removes
+// a private/custom [[tool.poetry.source]] from pyproject.toml or redirects it to default PyPI,
+// which can redirect poetry.lock index references to public PyPI (dependency confusion).
+func diffRemovedPoetrySources(filePath string, baseData, headData []byte) []finding.Finding {
+	baseSources, baseOK := scanner.ExtractPyProjectPoetrySources(filePath, baseData)
+	if !baseOK || len(baseSources) == 0 {
+		return nil
+	}
+	var headSources []scanner.PyProjectPoetrySource
+	if len(headData) > 0 {
+		var headOK bool
+		headSources, headOK = scanner.ExtractPyProjectPoetrySources(filePath, headData)
+		if !headOK {
+			// Head already emits VLT014 from ScanFile.
+			return nil
+		}
+	}
+	headCustomByName := map[string]bool{}
+	headDefaultByName := map[string]bool{}
+	headCustomByURL := map[string]bool{}
+	for _, s := range headSources {
+		normName := strings.ToLower(s.Name)
+		normURL := strings.TrimRight(s.URL, "/")
+		if !s.IsDefault {
+			if normName != "" {
+				headCustomByName[normName] = true
+			}
+			if normURL != "" {
+				headCustomByURL[normURL] = true
+			}
+		} else if normName != "" {
+			headDefaultByName[normName] = true
+		}
+	}
+	var out []finding.Finding
+	seen := map[string]bool{}
+	for _, s := range baseSources {
+		if s.IsDefault {
+			continue
+		}
+		normName := strings.ToLower(s.Name)
+		normURL := strings.TrimRight(s.URL, "/")
+		baseOrigin := lockfile.SourceOriginLabel(s.URL)
+		if strings.HasPrefix(strings.ToLower(s.URL), "file:") {
+			baseOrigin = "file:(local path)"
+		}
+		if normName != "" {
+			if headCustomByName[normName] || seen["name:"+normName] {
+				continue
+			}
+			seen["name:"+normName] = true
+			safeName := scanner.FormatPoetrySourceName(s.Name)
+			title := fmt.Sprintf("pyproject.toml removed private Poetry package source %q", safeName)
+			if headDefaultByName[normName] {
+				title = fmt.Sprintf("pyproject.toml redirected private Poetry package source %q to PyPI", safeName)
+			}
+			out = append(out, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           title,
+				Detail:          fmt.Sprintf("[tool.poetry.source] %q (%s -> https://pypi.org/simple; verify packages were not redirected from private index to public PyPI)", safeName, baseOrigin),
+				File:            filePath,
+				Ecosystem:       string(lockfile.EcosystemPyPI),
+				Source:          "https://pypi.org",
+				NoRegistryAllow: true,
+				Fingerprint:     "pyproject:poetry-source-removed=" + diffSHA256Hex(normName+"\x00"+normURL),
+			})
+			continue
+		}
+		if normURL != "" && !headCustomByURL[normURL] && !seen["url:"+normURL] {
+			seen["url:"+normURL] = true
+			out = append(out, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           "pyproject.toml removed private Poetry package source",
+				Detail:          fmt.Sprintf("[tool.poetry.source] (%s -> https://pypi.org/simple; verify packages were not redirected from private index to public PyPI)", baseOrigin),
+				File:            filePath,
+				Ecosystem:       string(lockfile.EcosystemPyPI),
+				Source:          "https://pypi.org",
+				NoRegistryAllow: true,
+				Fingerprint:     "pyproject:poetry-source-removed=" + diffSHA256Hex("\x00"+normURL),
+			})
+		}
+	}
+	return out
+}
+
 func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML bool) []finding.Finding {
 	var baseRegs, headRegs map[string]string
 	var headScopes map[string]bool

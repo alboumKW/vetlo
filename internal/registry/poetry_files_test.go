@@ -133,11 +133,14 @@ func TestPoetryIndexes(t *testing.T) {
 		want, approved      []string // approved is what remains if policy allows *.corp.example
 	}{
 		{"private index to PyPI", pkg("1.0", corp), pkg("9.0", ""), []string{toDefault}, []string{toDefault}},
-		{"private index to a PyPI url", pkg("1.0", corp), pkg("9.0", mirror), []string{toDefault}, []string{toDefault}},
+		{"private index to a PyPI url", pkg("1.0", corp), pkg("9.0", mirror), []string{renamed, toDefault}, []string{renamed, toDefault}},
 		{"git to PyPI", pkg("1.0", "type = \"git\"\nurl = \"https://git.example/six\"\n"), pkg("2.0", ""), []string{toDefault}, []string{toDefault}},
 		{"other index behind a PyPI url", pkg("1.0", ""), pkg("2.0", poetryIndexSource("corp", pypiURL)), []string{renamed}, []string{renamed}},
 		{"other index without hashes", pkg("1.0", mirror), noFiles("2.0", poetryIndexSource("corp", pypiURL)), []string{renamed, unconfirmed}, []string{renamed, unconfirmed}},
 		{"other index behind an approved url", pkg("1.0", corp), pkg("2.0", poetryIndexSource("other", corpURL)), []string{custom, renamed}, []string{renamed}},
+		{"other index behind approved url with trailing slash", pkg("1.0", corp), pkg("2.0", poetryIndexSource("other", corpURL+"/")), []string{custom, renamed}, []string{renamed}},
+		{"other index behind different approved url", pkg("1.0", corp), pkg("2.0", poetryIndexSource("other", "https://other.corp.example/simple")), []string{custom, renamed}, []string{renamed}},
+		{"same index behind approved url with trailing slash", pkg("1.0", corp), pkg("1.0", poetryIndexSource("corp", corpURL+"/")), nil, nil},
 		{"new package without hashes", "", noFiles("1.0", mirror), []string{unconfirmed}, []string{unconfirmed}},
 		// The hashes still decide what is installed, but the next update comes from another index.
 		{"other index, same hashes", pkg("1.0", mirror), pkg("1.0", poetryIndexSource("corp", pypiURL)), []string{pinned}, []string{pinned}},
@@ -171,10 +174,26 @@ func TestPoetryIndexes(t *testing.T) {
 		})
 	}
 
-	// Approving pypi.org says nothing about an index that only claims its URL.
+	// Approving pypi.org says nothing about an index that only claims its URL,
+	// nor may it suppress switching from a private index to PyPI or a PyPI-claiming index.
 	found := NewClient(nil).CheckPackages(context.Background(), parsePoetry(t, noFiles("1.0", mirror)), CheckOptions{Offline: true})
 	if kept, _ := (config.Config{AllowRegistries: []string{"pypi.org"}}).Filter(found); len(kept) != 1 {
 		t.Errorf("got %+v, want one finding", kept)
+	}
+	for _, tc := range []struct {
+		name  string
+		after string
+		want  int
+	}{
+		{"private_to_non_pypi_claiming_pypi", pkg("9.0", mirror), 2},
+		{"private_to_pypi", pkg("9.0", ""), 1},
+	} {
+		diff := lockfile.DiffAddedOrUpdated(parsePoetry(t, pkg("1.0", corp)), parsePoetry(t, tc.after))
+		fs := NewClient(nil).CheckPackages(context.Background(), diff, CheckOptions{Offline: true})
+		kept, _ := config.Config{AllowRegistries: []string{"pypi.org"}}.Filter(fs)
+		if len(kept) != tc.want {
+			t.Errorf("%s: allow_registries=[pypi.org] suppressed private->PyPI transition: got %+v, want %d", tc.name, kept, tc.want)
+		}
 	}
 }
 
@@ -379,4 +398,158 @@ func TestPoetrySecretsStayOutOfReports(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPoetryReviewFindingsEndToEnd(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-90 * 24 * time.Hour)
+
+	t.Run("finding1_and_finding5_online_check_and_diff", func(t *testing.T) {
+		releases := map[string][]string{
+			"requests@2.32.3": {strings.Repeat("1", 64)},
+			"foo@1.0.0":       {strings.Repeat("2", 64)},
+			"foo@1.0.0a1":     {strings.Repeat("3", 64)},
+			"my-pkg@1.0.0a1":  {strings.Repeat("4", 64)},
+			"my-pkg@2.0.0":    {strings.Repeat("5", 64)},
+		}
+		pypi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			key := parts[0] + "@" + parts[1]
+			var urls []map[string]any
+			for i, digest := range releases[key] {
+				urls = append(urls, map[string]any{
+					"url":                  fmt.Sprintf("https://files.pythonhosted.org/packages/a/b/c/%s-%d", parts[0], i),
+					"packagetype":          "bdist_wheel",
+					"upload_time_iso_8601": old.Format(time.RFC3339),
+					"digests":              map[string]string{"sha256": digest},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"info": map[string]any{}, "urls": urls})
+		}))
+		defer pypi.Close()
+		deps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"responses": []any{}})
+		}))
+		defer deps.Close()
+		osv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req osvBatchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": make([]struct{}, len(req.Queries))})
+		}))
+		defer osv.Close()
+
+		client := NewClient(NewMemoryCache())
+		client.PyPIURL, client.DepsDevURL, client.OSVURL = pypi.URL, deps.URL, osv.URL
+		client.Now = func() time.Time { return now }
+
+		const meta11 = "\n[metadata]\nlock-version = \"1.1\"\npython-versions = \"*\"\ncontent-hash = \"00\"\n\n[metadata.files]\n"
+
+		// Finding 1 true positive: dummy directory entry with PEP 440-equivalent or other version
+		// cannot hide a poisoned hash from online check or diff.
+		for _, dummyVer := range []string{"02.32.3", "2.32.4"} {
+			base11 := "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n" + meta11 +
+				"requests = [\n    " + poetryFile("requests-2.32.3-py3-none-any.whl", "1") + ",\n]\n"
+			poison11 := "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n\n" +
+				"[[package]]\nname = \"requests\"\nversion = \"" + dummyVer + "\"\n[package.source]\ntype = \"directory\"\nurl = \"../dummy\"\n" +
+				meta11 +
+				"requests = [\n    " + poetryFile("requests-2.32.3-py3-none-any.whl", "1") + ",\n" +
+				"    " + poetryFile("requests-"+dummyVer+"-py3-none-any.whl", "f") + ",\n]\n"
+			basePkgs, err := lockfile.Parse("poetry.lock", []byte(base11))
+			if err != nil {
+				t.Fatal(err)
+			}
+			poisonPkgs, err := lockfile.Parse("poetry.lock", []byte(poison11))
+			if err != nil {
+				t.Fatal(err)
+			}
+			online := client.CheckPackages(context.Background(), poisonPkgs, CheckOptions{MinAge: 7 * 24 * time.Hour})
+			if len(online) != 1 || online[0].RuleID != "VLT015" || !strings.Contains(online[0].Detail, "requests-"+dummyVer+"-py3-none-any.whl") {
+				t.Errorf("dummy %s online check: expected VLT015 for poisoned wheel, got %+v", dummyVer, online)
+			}
+			diff := lockfile.DiffAddedOrUpdated(basePkgs, poisonPkgs)
+			diffFindings := client.CheckPackages(context.Background(), diff, CheckOptions{Offline: true})
+			if len(diffFindings) != 1 || diffFindings[0].RuleID != "VLT004" || diffFindings[0].Severity != finding.SeverityCritical {
+				t.Errorf("dummy %s diff check: expected CRITICAL VLT004, got %+v", dummyVer, diffFindings)
+			}
+		}
+
+		// Finding 5 benign control: valid Poetry 1.1 multi-version lock with PEP 440 wheel
+		// spelling (foo-1.0-...) and hyphenated sdist pre-release names must emit 0 VLT015.
+		validMulti11 := "[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\n\n" +
+			"[[package]]\nname = \"foo\"\nversion = \"1.0.0a1\"\n\n" +
+			"[[package]]\nname = \"my-pkg\"\nversion = \"1.0.0a1\"\n\n" +
+			"[[package]]\nname = \"my-pkg\"\nversion = \"2.0.0\"\n" +
+			meta11 +
+			"foo = [\n" +
+			"    " + poetryFile("foo-1.0-py3-none-any.whl", "2") + ",\n" +
+			"    " + poetryFile("foo-1.0.0-alpha.1.tar.gz", "3") + ",\n" +
+			"]\n" +
+			"my-pkg = [\n" +
+			"    " + poetryFile("my-pkg-1.0.0-alpha.1.tar.gz", "4") + ",\n" +
+			"    " + poetryFile("my_pkg-2.0-py3-none-any.whl", "5") + ",\n" +
+			"]\n"
+		validPkgs, err := lockfile.Parse("poetry.lock", []byte(validMulti11))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fs := client.CheckPackages(context.Background(), validPkgs, CheckOptions{MinAge: 7 * 24 * time.Hour}); len(fs) != 0 {
+			t.Errorf("valid multi-version 1.1 lock produced unexpected findings: %+v", fs)
+		}
+	})
+
+	t.Run("finding3_retained_baseline_attacks_and_finding4_pep440_swaps", func(t *testing.T) {
+		wheel := poetryFile("six-1.17.0-py2.py3-none-any.whl", "a")
+		swapped := poetryFile("six-1.17.0-py2.py3-none-any.whl", "e")
+		corp := poetryIndexSource("corp", "https://pypi.corp.example/simple")
+		evilPyPI := poetryIndexSource("evil", "https://pypi.org/simple")
+		allowCorp := config.Config{AllowRegistries: []string{"*.corp.example"}}
+
+		// Retained PyPI baseline + hash stripped (files = []).
+		basePyPI := parsePoetry(t, poetryPkg("six", "1.17.0", "", wheel))
+		headStrip := parsePoetry(t, poetryPkg("six", "1.17.0", "", wheel)+poetryPkg("six", "1.17.0", ""))
+		fsStrip := NewClient(nil).CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(basePyPI, headStrip), CheckOptions{Offline: true})
+		if len(fsStrip) != 1 || fsStrip[0].Severity != finding.SeverityCritical || !strings.Contains(fsStrip[0].Title, "artifact removed") {
+			t.Fatalf("retained baseline hash strip: got %+v", fsStrip)
+		}
+
+		// Retained PyPI baseline + same-version index switch.
+		headIdx := parsePoetry(t, poetryPkg("six", "1.17.0", "", wheel)+poetryPkg("six", "1.17.0", evilPyPI, wheel))
+		fsIdx := NewClient(nil).CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(basePyPI, headIdx), CheckOptions{Offline: true})
+		if len(fsIdx) != 1 || fsIdx[0].Severity != finding.SeverityMedium || !fsIdx[0].NoRegistryAllow || !strings.Contains(fsIdx[0].Title, "Package index changed") {
+			t.Fatalf("retained baseline index switch: got %+v", fsIdx)
+		}
+
+		// Retained private-registry baseline + swapped hash on same allowlisted private registry.
+		baseCorp := parsePoetry(t, poetryPkg("six", "1.17.0", corp, wheel))
+		headCorpSwap := parsePoetry(t, poetryPkg("six", "1.17.0", corp, wheel)+poetryPkg("six", "1.17.0", corp, swapped))
+		fsCorp := NewClient(nil).CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(baseCorp, headCorpSwap), CheckOptions{Offline: true})
+		keptCorp, _ := allowCorp.Filter(fsCorp)
+		if len(keptCorp) != 1 || keptCorp[0].Severity != finding.SeverityCritical || !strings.Contains(keptCorp[0].Title, "integrity hash changed") {
+			t.Fatalf("retained private-registry hash swap must emit non-suppressible CRITICAL: got %+v", keptCorp)
+		}
+
+		// Retained PyPI baseline + added private-registry entry with swapped hash.
+		headPyPICorpSwap := parsePoetry(t, poetryPkg("six", "1.17.0", "", wheel)+poetryPkg("six", "1.17.0", corp, swapped))
+		fsPyPICorp := NewClient(nil).CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(basePyPI, headPyPICorpSwap), CheckOptions{Offline: true})
+		keptPyPICorp, _ := allowCorp.Filter(fsPyPICorp)
+		if len(keptPyPICorp) != 2 || keptPyPICorp[0].Severity != finding.SeverityCritical || keptPyPICorp[1].Severity != finding.SeverityCritical {
+			t.Fatalf("retained baseline PyPI->corp hash swap must emit 2 CRITICAL findings: got %+v", keptPyPICorp)
+		}
+
+		// Finding 4: non-canonical PEP 440 version spellings cannot bypass CRITICAL hash swap.
+		for _, pair := range [][2]string{
+			{"2.32.3", "02.32.3"},
+			{"1.0.0", "v1.0.0"},
+			{"1.0.0", "0!1.0.0"},
+			{"1.0rc1", "1.0RC1"},
+			{"1.0", "1.0.0"},
+		} {
+			bp := parsePoetry(t, poetryPkg("requests", pair[0], "", wheel))
+			hp := parsePoetry(t, poetryPkg("requests", pair[1], "", swapped))
+			fs := NewClient(nil).CheckPackages(context.Background(), lockfile.DiffAddedOrUpdated(bp, hp), CheckOptions{Offline: true})
+			if len(fs) != 1 || fs[0].Severity != finding.SeverityCritical || !strings.Contains(fs[0].Title, "integrity hash changed") {
+				t.Errorf("%s -> %s: expected CRITICAL hash swap, got %+v", pair[0], pair[1], fs)
+			}
+		}
+	})
 }

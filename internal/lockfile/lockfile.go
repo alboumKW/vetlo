@@ -399,6 +399,27 @@ func effectiveComparableSource(p Package) string {
 	return ImplicitDefaultSource(p.Ecosystem)
 }
 
+func comparablePackageVersion(p Package) string {
+	if p.Ecosystem == EcosystemPyPI {
+		if _, eq, ok := canonicalizePEP440(p.Version); ok {
+			return eq
+		}
+	}
+	return p.Version
+}
+
+func samePackageVersion(a, b Package) bool {
+	if a.Version == b.Version {
+		return true
+	}
+	if a.Ecosystem == EcosystemPyPI && b.Ecosystem == EcosystemPyPI {
+		_, eqA, okA := canonicalizePEP440(a.Version)
+		_, eqB, okB := canonicalizePEP440(b.Version)
+		return okA && okB && eqA == eqB
+	}
+	return false
+}
+
 func stringSlicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -459,7 +480,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 				alreadyExistsAtSameVersion := false
 				for i := range prevs {
 					b := &prevs[i]
-					if b.Version == p.Version &&
+					if samePackageVersion(*b, p) &&
 						effectiveComparableSource(*b) == headEff &&
 						b.Index == p.Index &&
 						strings.TrimSpace(b.DeclaredSource) == headDecl &&
@@ -470,10 +491,16 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 					}
 				}
 				if !alreadyExistsAtSameVersion {
-					// Reserve same-version swap matching for an identified transition against a
-					// displaced baseline entry (no longer present unchanged in head) so adding a
-					// new install path alongside untouched baseline entries never invents a swap.
+					// For lockfiles with InstallPath (e.g. nested node_modules), reserve same-version
+					// swap matching for a displaced baseline entry so adding a new install path
+					// alongside untouched entries never invents a swap. For lockfiles without
+					// InstallPath (e.g. poetry.lock), match any existing same-version baseline entry
+					// even when retained in head so duplicate entries cannot strip hashes, switch
+					// indexes, or swap hashes on a private registry silently.
 					var displacedSameVer *Package
+					var displacedSameVerExactSrc *Package
+					var anySameVer *Package
+					var anySameVerExactSrc *Package
 					var displacedDiffVer *Package
 					var anyDiffVer *Package
 					for i := range prevs {
@@ -482,22 +509,40 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 						if baseEff == headEff && b.Index == p.Index && strings.TrimSpace(b.DeclaredSource) == headDecl && strings.TrimSpace(b.Integrity) == headInt && stringSlicesEqual(b.ArtifactURLs, p.ArtifactURLs) {
 							continue
 						}
+						sameV := samePackageVersion(*b, p)
+						sameSrc := baseEff == headEff && b.Index == p.Index
 						displaced := !headSet[b.DiffKey()]
 						if displaced {
-							if b.Version == p.Version {
+							if sameV {
 								if displacedSameVer == nil {
 									displacedSameVer = b
+								}
+								if sameSrc && displacedSameVerExactSrc == nil {
+									displacedSameVerExactSrc = b
 								}
 							} else if displacedDiffVer == nil {
 								displacedDiffVer = b
 							}
-						} else if b.Version != p.Version && anyDiffVer == nil {
+						} else if sameV {
+							if anySameVer == nil {
+								anySameVer = b
+							}
+							if sameSrc && anySameVerExactSrc == nil {
+								anySameVerExactSrc = b
+							}
+						} else if anyDiffVer == nil {
 							anyDiffVer = b
 						}
 					}
 					switch {
+					case displacedSameVerExactSrc != nil:
+						matchedBase = displacedSameVerExactSrc
 					case displacedSameVer != nil:
 						matchedBase = displacedSameVer
+					case p.InstallPath == "" && anySameVerExactSrc != nil:
+						matchedBase = anySameVerExactSrc
+					case p.InstallPath == "" && anySameVer != nil:
+						matchedBase = anySameVer
 					case displacedDiffVer != nil:
 						matchedBase = displacedDiffVer
 					case p.InstallPath == "" && anyDiffVer != nil:
@@ -510,7 +555,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 						for i := range prevs {
 							b := &prevs[i]
 							baseInt := strings.TrimSpace(b.Integrity)
-							if b.Version == p.Version && effectiveComparableSource(*b) == headEff &&
+							if samePackageVersion(*b, p) && effectiveComparableSource(*b) == headEff &&
 								baseInt != "" && baseInt != headInt && integrityKind(*b) == integrityKind(p) {
 								matchedBase = b
 								break
@@ -521,7 +566,8 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 			}
 		}
 		if matchedBase != nil {
-			if matchedBase.Version == p.Version {
+			sameMatchedVer := samePackageVersion(*matchedBase, p)
+			if sameMatchedVer {
 				p.MatchedBaseSameVersion = true
 				p.PrevVersion = matchedBase.Version
 			}
@@ -545,7 +591,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 				}
 			}
 			baseInt := strings.TrimSpace(matchedBase.Integrity)
-			if baseInt != "" && baseInt != headInt && (headInt != "" || matchedBase.Version == p.Version) {
+			if baseInt != "" && baseInt != headInt && (headInt != "" || sameMatchedVer) {
 				p.PrevIntegrity = baseInt
 				p.prevUVHashes = matchedBase.uvHashes
 				if p.PrevVersion == "" {
@@ -570,7 +616,7 @@ func DiffAddedOrUpdated(base, head []Package) []Package {
 		if hi == "" {
 			continue
 		}
-		k := pkgNameKey(added[i]) + "\x00" + added[i].Version + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityKind(added[i])
+		k := pkgNameKey(added[i]) + "\x00" + comparablePackageVersion(added[i]) + "\x00" + effectiveComparableSource(added[i]) + "\x00" + integrityKind(added[i])
 		if idx, ok := seenAddedInt[k]; ok {
 			prev := strings.TrimSpace(added[idx].Integrity)
 			if prev != hi && added[i].PrevIntegrity == "" {

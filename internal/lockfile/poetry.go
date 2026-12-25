@@ -24,7 +24,16 @@ const (
 var (
 	poetryLockVersionRE = regexp.MustCompile(`^[12](?:\.[0-9]+)*$`)
 	poetryNameRE        = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
-	poetryVersionRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.!+_-]*$`)
+	// PEP 440 public and local version grammar (ASCII-only; callers verify ASCII before matching).
+	pep440VersionRE = regexp.MustCompile(
+		`^(?i)v?` +
+			`(?:([0-9]+)!)?` +
+			`([0-9]+(?:\.[0-9]+)*)` +
+			`(?:[-_.]?(alpha|beta|preview|pre|rc|a|b|c)(?:[-_.]?([0-9]+))?)?` +
+			`(?:(?:-([0-9]+))|(?:[-_.]?(post|rev|r)(?:[-_.]?([0-9]+))?))?` +
+			`(?:[-_.]?(dev)(?:[-_.]?([0-9]+))?)?` +
+			`(?:\+([a-z0-9]+(?:[-_.][a-z0-9]+)*))?$`,
+	)
 	// Findings print file names, so a URL or path in place of a name must not get through.
 	poetryFileNameRE = regexp.MustCompile(`^[A-Za-z0-9._+!%-]+$`)
 	poetryFileHashRE = regexp.MustCompile(`^[a-z0-9_]+:[0-9A-Fa-f]+$`)
@@ -33,12 +42,14 @@ var (
 )
 
 type poetryPackage struct {
-	name     string
-	version  string
-	keys     map[string]bool
-	source   map[string]string
-	files    []ArtifactFile
-	hasFiles bool
+	name         string
+	version      string
+	canonVersion string
+	eqVersion    string
+	keys         map[string]bool
+	source       map[string]string
+	files        []ArtifactFile
+	hasFiles     bool
 }
 
 // parsePoetryLock strictly parses the poetry.lock files that Poetry 1.0 and later write
@@ -289,17 +300,35 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 	}
 
 	// metadata.files has one list per name as spelled in the lock, even if several versions are locked.
+	// Only PyPI and legacy index entries consume metadata.files via version splitting; directory,
+	// git, url, and file entries must not populate versions/entries or steal files from s.rest.
 	versions := map[string]map[string]bool{}
 	entries := map[string]int{}
+	fileEntries := map[string]int{}
+	urlEntries := map[string]int{}
 	for _, p := range pkgs {
-		if !poetryNameRE.MatchString(p.name) || !poetryVersionRE.MatchString(p.version) {
+		if !poetryNameRE.MatchString(p.name) {
 			return failLock("package entry without a valid name and version")
 		}
-		entries[p.name]++
-		if versions[p.name] == nil {
-			versions[p.name] = map[string]bool{}
+		canon, eq, ok := canonicalizePEP440(p.version)
+		if !ok {
+			return failLock("package entry without a valid name and version")
 		}
-		versions[p.name][p.version] = true
+		p.canonVersion = canon
+		p.eqVersion = eq
+		kind := p.source["type"]
+		switch {
+		case p.source == nil || kind == "legacy":
+			entries[p.name]++
+			if versions[p.name] == nil {
+				versions[p.name] = map[string]bool{}
+			}
+			versions[p.name][eq] = true
+		case kind == "file":
+			fileEntries[p.name]++
+		case kind == "url":
+			urlEntries[p.name]++
+		}
 	}
 	split := map[string]poetryFileSplit{}
 	sharedFiles := 0
@@ -308,7 +337,6 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 	out := make([]Package, 0, len(pkgs))
 	for _, p := range pkgs {
 		kind := p.source["type"]
-		shared := false
 		files := p.files
 		if p.hasFiles {
 			// Old Poetry versions read metadata.files, new ones prefer the package's own list.
@@ -320,32 +348,51 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 			if !ok && kind != "git" && kind != "url" && kind != "directory" {
 				return failLock("no file list for package %q", p.name)
 			}
-			shared = entries[p.name] > 1
-			visited := 0
 			switch {
+			case kind == "directory":
+				// A directory package never consumes metadata.files. Fail closed if a list
+				// exists for this name and no PyPI, legacy, file, or url entry owns it.
+				if len(listed) > 0 && entries[p.name] == 0 && fileEntries[p.name] == 0 && urlEntries[p.name] == 0 {
+					return failLock("directory package %q lists files", p.name)
+				}
+				files = nil
+			case kind == "git":
+				files = nil
 			case kind == "file":
-				visited = len(listed)
 				files = nil
 				for _, f := range listed {
 					if f.Name == path.Base(p.source["url"]) {
 						files = append(files, f)
 					}
 				}
-			case shared:
+				if entries[p.name]+fileEntries[p.name]+urlEntries[p.name] > 1 {
+					if sharedFiles += len(listed); sharedFiles > maxPoetrySharedFiles {
+						return failLock("shared file list of package %q is too large", p.name)
+					}
+				}
+			case kind == "url":
+				if entries[p.name] > 0 {
+					files = nil
+				} else {
+					files = listed
+					if fileEntries[p.name]+urlEntries[p.name] > 1 {
+						if sharedFiles += len(files); sharedFiles > maxPoetrySharedFiles {
+							return failLock("shared file list of package %q is too large", p.name)
+						}
+					}
+				}
+			case entries[p.name] > 1:
 				s, done := split[p.name]
 				if !done {
-					s = splitPoetryFiles(listed, versions[p.name])
+					s = splitPoetryFiles(listed, p.name, versions[p.name])
 					split[p.name] = s
 				}
-				files = slices.Concat(s.byVersion[p.version], s.rest)
-				visited = len(files)
-			default:
-				files = listed
-			}
-			if shared {
-				if sharedFiles += visited; sharedFiles > maxPoetrySharedFiles {
+				files = slices.Concat(s.byVersion[p.eqVersion], s.rest)
+				if sharedFiles += len(files); sharedFiles > maxPoetrySharedFiles {
 					return failLock("shared file list of package %q is too large", p.name)
 				}
+			default:
+				files = listed
 			}
 		}
 		for _, f := range files {
@@ -354,7 +401,7 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 			}
 		}
 
-		pkg := Package{Ecosystem: EcosystemPyPI, Name: pypiNormalizeName(p.name), Version: p.version, File: relPath}
+		pkg := Package{Ecosystem: EcosystemPyPI, Name: pypiNormalizeName(p.name), Version: p.canonVersion, File: relPath}
 		pkg.setArtifactFiles(files)
 		if p.source == nil {
 			pkg.Index = poetryPyPIIndex
@@ -370,15 +417,14 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 			}
 			switch kind {
 			case "directory":
-				// A shared list may belong to another entry of the same name.
-				if len(files) > 0 && !shared {
+				if len(files) > 0 {
 					return failLock("directory package %q lists files", p.name)
 				}
 				continue
 			case "legacy":
 				// Poetry finds the index by its name (the reference) and does not use the url, so
 				// the url counts only as far as nothing in the lock contradicts it.
-				index := asciiLower(p.source["reference"])
+				index := strings.ToLower(p.source["reference"])
 				if index == "" {
 					return failLock("package %q has an index source without a name", p.name)
 				}
@@ -386,13 +432,16 @@ func parsePoetryLock(relPath string, data []byte) ([]Package, error) {
 				if official {
 					src = poetryPyPIURL
 				}
-				base := strings.TrimRight(src, "/")
+				base := src
+				if trimmed := strings.TrimRight(src, "/"); trimmed != "" && !strings.HasSuffix(trimmed, ":") {
+					base = trimmed
+				}
 				if known, ok := indexURLs[index]; (ok && known != base) || (index == poetryPyPIIndex && !official) {
 					return failLock("package %q names an index that has another url", p.name)
 				}
 				indexURLs[index] = base
 				pkg.Index = index
-				pkg.SourceURL = src
+				pkg.SourceURL = base
 				pkg.NonStandardSource = !official || pkg.HasUnconfirmedIndex()
 			case "url":
 				pkg.SourceURL = src
@@ -435,25 +484,128 @@ func (p Package) HasUnconfirmedIndex() bool {
 	return p.Index != "" && p.Index != poetryPyPIIndex && p.SourceURL == poetryPyPIURL && len(p.ArtifactFiles) == 0
 }
 
-// IndexChange reports whether the lockfile now selects another index than before without
-// recording another URL. If pinned is true, the version and its locked files are still the same.
+// IndexChange reports whether the lockfile now selects another index than before.
+// If pinned is true, the version, recorded URL, and locked files are still the same.
 // PyPI's own name needs no report, since Poetry does not allow it for any other index.
 func (p Package) IndexChange() (changed, pinned bool) {
-	if p.PrevIndex == "" || p.Index == poetryPyPIIndex || p.PrevSourceURL != "" {
+	if p.PrevIndex == "" || p.Index == "" || p.Index == poetryPyPIIndex {
 		return false, false
 	}
-	return true, p.MatchedBaseSameVersion && len(p.ArtifactFiles) > 0 && slices.Equal(p.ArtifactFiles, p.PrevArtifactFiles)
+	return true, p.PrevSourceURL == "" && p.MatchedBaseSameVersion && len(p.ArtifactFiles) > 0 && slices.Equal(p.ArtifactFiles, p.PrevArtifactFiles)
 }
 
-// asciiLower leaves other letters alone, because Go and Python lower some of them differently.
-func asciiLower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + 'a' - 'A'
+func stripLeadingZeros(s string) string {
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return "0"
+	}
+	return s
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
 		}
 	}
-	return string(b)
+	return true
+}
+
+// canonicalizePEP440 parses a PEP 440 version string and returns:
+//   - canonical: PEP 440 canonical display form (matching packaging.version.Version.__str__),
+//     preserving the release tuple length (e.g. "5.0" stays "5.0", "02.32.3" becomes "2.32.3").
+//   - eqKey: PEP 440 equality key with trailing zero release components stripped so
+//     equivalent versions like "1.0", "1.0.0", "v1.0.0", and "0!1.0" produce the same key.
+func canonicalizePEP440(raw string) (canonical, eqKey string, ok bool) {
+	if raw == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= 0x80 {
+			return "", "", false
+		}
+	}
+	m := pep440VersionRE.FindStringSubmatch(raw)
+	if m == nil {
+		return "", "", false
+	}
+
+	var prefix strings.Builder
+	if m[1] != "" {
+		epoch := stripLeadingZeros(m[1])
+		if epoch != "0" {
+			prefix.WriteString(epoch)
+			prefix.WriteByte('!')
+		}
+	}
+
+	relParts := strings.Split(m[2], ".")
+	for i, part := range relParts {
+		relParts[i] = stripLeadingZeros(part)
+	}
+	eqRel := relParts
+	for len(eqRel) > 1 && eqRel[len(eqRel)-1] == "0" {
+		eqRel = eqRel[:len(eqRel)-1]
+	}
+
+	var suffix strings.Builder
+	if m[3] != "" {
+		switch strings.ToLower(m[3]) {
+		case "a", "alpha":
+			suffix.WriteByte('a')
+		case "b", "beta":
+			suffix.WriteByte('b')
+		default:
+			suffix.WriteString("rc")
+		}
+		if m[4] != "" {
+			suffix.WriteString(stripLeadingZeros(m[4]))
+		} else {
+			suffix.WriteByte('0')
+		}
+	}
+	if m[5] != "" {
+		suffix.WriteString(".post")
+		suffix.WriteString(stripLeadingZeros(m[5]))
+	} else if m[6] != "" {
+		suffix.WriteString(".post")
+		if m[7] != "" {
+			suffix.WriteString(stripLeadingZeros(m[7]))
+		} else {
+			suffix.WriteByte('0')
+		}
+	}
+	if m[8] != "" {
+		suffix.WriteString(".dev")
+		if m[9] != "" {
+			suffix.WriteString(stripLeadingZeros(m[9]))
+		} else {
+			suffix.WriteByte('0')
+		}
+	}
+	if m[10] != "" {
+		suffix.WriteByte('+')
+		segs := strings.FieldsFunc(strings.ToLower(m[10]), func(r rune) bool {
+			return r == '-' || r == '_' || r == '.'
+		})
+		for i, seg := range segs {
+			if i > 0 {
+				suffix.WriteByte('.')
+			}
+			if isAllASCIIDigits(seg) {
+				suffix.WriteString(stripLeadingZeros(seg))
+			} else {
+				suffix.WriteString(seg)
+			}
+		}
+	}
+
+	pfx := prefix.String()
+	sfx := suffix.String()
+	return pfx + strings.Join(relParts, ".") + sfx, pfx + strings.Join(eqRel, ".") + sfx, true
 }
 
 // poetryGitSource joins the parts of a git source that select the installed code.
@@ -483,10 +635,11 @@ type poetryFileSplit struct {
 	rest      []ArtifactFile // names no locked version, so it may belong to any
 }
 
-func splitPoetryFiles(files []ArtifactFile, versions map[string]bool) poetryFileSplit {
+func splitPoetryFiles(files []ArtifactFile, pkgName string, versions map[string]bool) poetryFileSplit {
 	s := poetryFileSplit{byVersion: map[string][]ArtifactFile{}}
+	wantName := pypiNormalizeName(pkgName)
 	for _, f := range files {
-		if v := distFileVersion(f.Name); versions[v] {
+		if v := distFileVersion(wantName, f.Name); versions[v] {
 			s.byVersion[v] = append(s.byVersion[v], f)
 		} else {
 			s.rest = append(s.rest, f)
@@ -495,19 +648,38 @@ func splitPoetryFiles(files []ArtifactFile, versions map[string]bool) poetryFile
 	return s
 }
 
-// distFileVersion returns the version field of a wheel, egg or sdist file name, or "".
-func distFileVersion(name string) string {
+// distFileVersion returns the PEP 440 equality key of a wheel, egg, or sdist file name
+// belonging to wantName (PEP 503 normalized), or "".
+func distFileVersion(wantName, name string) string {
 	for _, ext := range []string{".whl", ".egg"} {
 		if stem, ok := strings.CutSuffix(name, ext); ok {
-			if parts := strings.Split(stem, "-"); len(parts) > 2 {
-				return parts[1]
+			parts := strings.Split(stem, "-")
+			if len(parts) <= 2 {
+				return ""
+			}
+			for k := 1; k < len(parts)-1; k++ {
+				if pypiNormalizeName(strings.Join(parts[:k], "-")) == wantName {
+					if _, eq, ok := canonicalizePEP440(parts[k]); ok {
+						return eq
+					}
+				}
 			}
 			return ""
 		}
 	}
 	for _, ext := range pypiSdistExts {
 		if stem, ok := strings.CutSuffix(name, ext); ok {
-			return stem[strings.LastIndexByte(stem, '-')+1:]
+			for i := 0; i < len(stem); i++ {
+				if stem[i] != '-' {
+					continue
+				}
+				if pypiNormalizeName(stem[:i]) == wantName {
+					if _, eq, ok := canonicalizePEP440(stem[i+1:]); ok {
+						return eq
+					}
+				}
+			}
+			return ""
 		}
 	}
 	return ""

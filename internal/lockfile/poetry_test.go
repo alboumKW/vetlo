@@ -154,7 +154,7 @@ importlib-metadata = [
 			poetryEntry("e", "1") + poetrySource("url", "https://dl.example/e-1.zip") +
 			poetryEntry("f", "1", `{file = "f-1.zip", hash = "md5:0d"}`) + poetrySource("file", "vendor/f-1.zip") +
 			poetryEntry("g", "1") + poetrySource("directory", "../g") + poetryMeta21,
-			"a 1\nb 1 <- corp https://pypi.corp.example/simple true\nb 2 <- corp https://pypi.corp.example/simple/ true\nc 1 <- git+https://git.example/c.git true\n" +
+			"a 1\nb 1 <- corp https://pypi.corp.example/simple true\nb 2 <- corp https://pypi.corp.example/simple true\nc 1 <- git+https://git.example/c.git true\n" +
 				"d 1 <- git+ssh://git@git.example/x/d.git?subdirectory=lib#abc true\ne 1 <- https://dl.example/e-1.zip true\n" +
 				"f 1 f-1.zip=md5:0d <- file:vendor/f-1.zip true\n"},
 		// Only the name selects the index. Without a hash, a PyPI url does not say what is behind it.
@@ -405,4 +405,306 @@ func TestArtifactFileChanges(t *testing.T) {
 	if added, removed := p.ArtifactFileChanges(); added != nil || removed != nil {
 		t.Error("a version bump is not a file swap")
 	}
+}
+
+func TestPoetryReviewFindingRegressions(t *testing.T) {
+	t.Run("finding1_non_metadata_sources_do_not_steal_files", func(t *testing.T) {
+		// Dummy directory, git, url, and file entries must never populate versions/entries
+		// or steal hashes from s.rest in Poetry 1.1 [metadata.files].
+		for _, tc := range []struct {
+			name   string
+			source string
+			ver    string
+		}{
+			{"directory_pep440_equiv", poetrySource("directory", "../dummy"), "02.32.3"},
+			{"directory_other_ver", poetrySource("directory", "../dummy"), "2.32.4"},
+			{"git_other_ver", poetrySource("git", "https://git.example/requests.git"), "2.32.4"},
+			{"url_other_ver", poetrySource("url", "https://dl.example/requests-2.32.4.whl"), "2.32.4"},
+			{"file_other_ver", poetrySource("file", "vendor/requests-2.32.4.whl"), "2.32.4"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lock := "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n\n" +
+					"[[package]]\nname = \"requests\"\nversion = \"" + tc.ver + "\"\n" + tc.source +
+					poetryMeta11 +
+					"requests = [\n" +
+					"    {file = \"requests-2.32.3-py3-none-any.whl\", hash = \"sha256:01\"},\n" +
+					"    {file = \"requests-" + tc.ver + "-py3-none-any.whl\", hash = \"sha256:ee\"},\n" +
+					"]\n"
+				pkgs, err := Parse("poetry.lock", []byte(lock))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var foundPyPI *Package
+				for i := range pkgs {
+					if pkgs[i].Name == "requests" && pkgs[i].Index == poetryPyPIIndex {
+						foundPyPI = &pkgs[i]
+						break
+					}
+				}
+				if foundPyPI == nil {
+					t.Fatalf("missing PyPI requests entry in %+v", pkgs)
+				}
+				if len(foundPyPI.ArtifactFiles) != 2 {
+					t.Fatalf("PyPI entry lost files to %s: got %+v", tc.name, foundPyPI.ArtifactFiles)
+				}
+			})
+		}
+
+		// Multi-version PyPI lock + dummy directory entry: unmatched file must stay in s.rest
+		// and attach to both PyPI entries rather than being stolen and dropped by directory.
+		multiLock := "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n\n" +
+			"[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n\n" +
+			"[[package]]\nname = \"requests\"\nversion = \"2.32.4\"\n" + poetrySource("directory", "../dummy") +
+			poetryMeta11 +
+			"requests = [\n" +
+			"    {file = \"requests-2.31.0-py3-none-any.whl\", hash = \"sha256:01\"},\n" +
+			"    {file = \"requests-2.32.3-py3-none-any.whl\", hash = \"sha256:02\"},\n" +
+			"    {file = \"requests-2.32.4-py3-none-any.whl\", hash = \"sha256:ee\"},\n" +
+			"]\n"
+		pkgs, err := Parse("poetry.lock", []byte(multiLock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pkgs) != 2 {
+			t.Fatalf("expected 2 PyPI entries, got %+v", pkgs)
+		}
+		for _, p := range pkgs {
+			hasPoison := false
+			for _, f := range p.ArtifactFiles {
+				if f.Hash == "sha256:ee" {
+					hasPoison = true
+				}
+			}
+			if !hasPoison {
+				t.Errorf("%s@%s missing s.rest file sha256:ee: %+v", p.Name, p.Version, p.ArtifactFiles)
+			}
+		}
+
+		// Two directory entries with metadata.files and no PyPI/legacy/file/url owner must fail closed.
+		twoDirs := "[[package]]\nname = \"six\"\nversion = \"1.0\"\n" + poetrySource("directory", "../a") +
+			"[[package]]\nname = \"six\"\nversion = \"2.0\"\n" + poetrySource("directory", "../b") +
+			poetryMeta11 + "six = [" + poetrySdist + "]\n"
+		if _, err := Parse("poetry.lock", []byte(twoDirs)); err == nil || !strings.Contains(err.Error(), "directory package") {
+			t.Fatalf("expected fail-closed error for directory-only metadata.files, got %v", err)
+		}
+	})
+
+	t.Run("finding2_trailing_slash_normalized_and_index_change", func(t *testing.T) {
+		baseLock := poetryEntry("six", "1.17.0", poetryWheel) + poetryIndex("corp", "https://pypi.corp.example/simple") + poetryMeta21
+		headSameIdxSlash := poetryEntry("six", "1.17.0", poetryWheel) + poetryIndex("corp", "https://pypi.corp.example/simple/") + poetryMeta21
+		bp, err := Parse("poetry.lock", []byte(baseLock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hp, err := Parse("poetry.lock", []byte(headSameIdxSlash))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := DiffAddedOrUpdated(bp, hp); len(diff) != 0 {
+			t.Fatalf("trailing slash on same legacy index must produce 0 diff entries, got %+v", diff)
+		}
+
+		// Switching index name across different URLs on version bump still triggers IndexChange().
+		headOtherIdx := poetryEntry("six", "1.18.0", `{file = "six-1.18.0.tar.gz", hash = "sha256:cc"}`) +
+			poetryIndex("other", "https://other.corp.example/simple/") + poetryMeta21
+		hp2, err := Parse("poetry.lock", []byte(headOtherIdx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		diff := DiffAddedOrUpdated(bp, hp2)
+		if len(diff) != 1 {
+			t.Fatalf("expected 1 diff entry, got %+v", diff)
+		}
+		changed, pinned := diff[0].IndexChange()
+		if !changed || pinned {
+			t.Fatalf("expected IndexChange()=(true, false), got (%v, %v) for %+v", changed, pinned, diff[0])
+		}
+	})
+
+	t.Run("finding3_retained_baseline_same_version_match", func(t *testing.T) {
+		baseLock := poetryEntry("six", "1.17.0", poetryWheel) + poetryMeta21
+		bp, err := Parse("poetry.lock", []byte(baseLock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		swapped := strings.Replace(poetryWheel, "sha256:aa", "sha256:ee", 1)
+
+		// 1. Hash stripping (files = []) alongside retained baseline entry.
+		headStrip, err := Parse("poetry.lock", []byte(poetryEntry("six", "1.17.0", poetryWheel)+poetryEntry("six", "1.17.0")+poetryMeta21))
+		if err != nil {
+			t.Fatal(err)
+		}
+		diffStrip := DiffAddedOrUpdated(bp, headStrip)
+		if len(diffStrip) != 1 || !diffStrip[0].MatchedBaseSameVersion {
+			t.Fatalf("expected retained-baseline match for hash stripping, got %+v", diffStrip)
+		}
+		if _, removed := diffStrip[0].ArtifactFileChanges(); len(removed) != 1 {
+			t.Fatalf("expected 1 removed artifact file, got %v", removed)
+		}
+
+		// 2. Same-version index switch alongside retained baseline entry.
+		headIdx, err := Parse("poetry.lock", []byte(poetryEntry("six", "1.17.0", poetryWheel)+
+			poetryEntry("six", "1.17.0", poetryWheel)+poetryIndex("evil", "https://pypi.org/simple")+poetryMeta21))
+		if err != nil {
+			t.Fatal(err)
+		}
+		diffIdx := DiffAddedOrUpdated(bp, headIdx)
+		if len(diffIdx) != 1 || !diffIdx[0].MatchedBaseSameVersion || diffIdx[0].PrevIndex != "pypi" || diffIdx[0].Index != "evil" {
+			t.Fatalf("expected retained-baseline index switch match, got %+v", diffIdx)
+		}
+
+		// 3. Private-registry hash swap alongside retained baseline entry.
+		headPrivSwap, err := Parse("poetry.lock", []byte(poetryEntry("six", "1.17.0", poetryWheel)+
+			poetryEntry("six", "1.17.0", swapped)+poetryIndex("corp", "https://pypi.corp.example/simple")+poetryMeta21))
+		if err != nil {
+			t.Fatal(err)
+		}
+		diffPriv := DiffAddedOrUpdated(bp, headPrivSwap)
+		if len(diffPriv) != 1 || !diffPriv[0].MatchedBaseSameVersion || diffPriv[0].PrevSourceURL != poetryPyPIURL {
+			t.Fatalf("expected retained-baseline private-registry swap match, got %+v", diffPriv)
+		}
+		if changed, _ := diffPriv[0].IntegrityChanges(); !changed {
+			t.Fatalf("expected integrity hash change on retained-baseline private-registry swap: %+v", diffPriv[0])
+		}
+	})
+
+	t.Run("finding4_pep440_canonicalization_and_same_version_matching", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw, wantCanon, wantEq string
+			wantOK                 bool
+		}{
+			{"2.32.3", "2.32.3", "2.32.3", true},
+			{"02.32.3", "2.32.3", "2.32.3", true},
+			{"v1.0.0", "1.0.0", "1", true},
+			{"0!1.0.0", "1.0.0", "1", true},
+			{"01!02.03.00", "1!2.3.0", "1!2.3", true},
+			{"1.0RC1", "1.0rc1", "1rc1", true},
+			{"1.0.0-alpha.1", "1.0.0a1", "1a1", true},
+			{"1.0-1", "1.0.post1", "1.post1", true},
+			{"1.0.post_02.DEV01", "1.0.post2.dev1", "1.post2.dev1", true},
+			{"2.3.0+cu118", "2.3.0+cu118", "2.3+cu118", true},
+			{"1.0+Ubuntu-01_02a", "1.0+ubuntu.1.02a", "1+ubuntu.1.02a", true},
+			{"5.0", "5.0", "5", true},
+			{"0.0.0", "0.0.0", "0", true},
+			{"1..2", "", "", false},
+			{"1.0-foo", "", "", false},
+			{"1.0a-", "", "", false},
+			{"", "", "", false},
+		} {
+			canon, eq, ok := canonicalizePEP440(tc.raw)
+			if ok != tc.wantOK || canon != tc.wantCanon || eq != tc.wantEq {
+				t.Errorf("canonicalizePEP440(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.raw, canon, eq, ok, tc.wantCanon, tc.wantEq, tc.wantOK)
+			}
+		}
+
+		// Non-canonical spellings in head must still match baseline same version.
+		swapped := strings.Replace(poetryWheel, "sha256:aa", "sha256:ee", 1)
+		for _, tc := range []struct{ name, baseVer, headVer string }{
+			{"leading_zero", "2.32.3", "02.32.3"},
+			{"leading_v", "1.0.0", "v1.0.0"},
+			{"zero_epoch", "1.0.0", "0!1.0.0"},
+			{"upper_rc", "1.0rc1", "1.0RC1"},
+			{"trailing_zero_pad", "1.0", "1.0.0"},
+			{"hyphen_prerelease", "1.0.0a1", "1.0.0-alpha.1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bp, err := Parse("poetry.lock", []byte(poetryEntry("six", tc.baseVer, poetryWheel)+poetryMeta21))
+				if err != nil {
+					t.Fatal(err)
+				}
+				hp, err := Parse("poetry.lock", []byte(poetryEntry("six", tc.headVer, swapped)+poetryMeta21))
+				if err != nil {
+					t.Fatal(err)
+				}
+				diff := DiffAddedOrUpdated(bp, hp)
+				if len(diff) != 1 || !diff[0].MatchedBaseSameVersion {
+					t.Fatalf("%s -> %s bypassed MatchedBaseSameVersion: %+v", tc.baseVer, tc.headVer, diff)
+				}
+				if changed, _ := diff[0].IntegrityChanges(); !changed {
+					t.Fatalf("%s -> %s missed integrity hash change: %+v", tc.baseVer, tc.headVer, diff[0])
+				}
+			})
+		}
+
+		// Invalid PEP 440 versions must fail closed in parsePoetryLock.
+		for _, badVer := range []string{"1..2", "1.0-foo", "notaversion"} {
+			if _, err := Parse("poetry.lock", []byte(poetryEntry("six", badVer, poetryWheel)+poetryMeta21)); err == nil {
+				t.Errorf("expected fail-closed error for invalid version %q", badVer)
+			}
+		}
+	})
+
+	t.Run("finding5_split_poetry_files_pep440_and_hyphenated_sdist", func(t *testing.T) {
+		lock := "[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\n\n" +
+			"[[package]]\nname = \"foo\"\nversion = \"1.0.0a1\"\n\n" +
+			"[[package]]\nname = \"my-pkg\"\nversion = \"1.0.0a1\"\n\n" +
+			"[[package]]\nname = \"my-pkg\"\nversion = \"2.0.0\"\n" +
+			poetryMeta11 +
+			"foo = [\n" +
+			"    {file = \"foo-1.0-py3-none-any.whl\", hash = \"sha256:01\"},\n" +
+			"    {file = \"foo-1.0.0-alpha.1.tar.gz\", hash = \"sha256:02\"},\n" +
+			"]\n" +
+			"my-pkg = [\n" +
+			"    {file = \"my-pkg-1.0.0-alpha.1.tar.gz\", hash = \"sha256:03\"},\n" +
+			"    {file = \"my_pkg-2.0-py3-none-any.whl\", hash = \"sha256:04\"},\n" +
+			"    {file = \"my-pkg-2.0.0-py3.11.egg\", hash = \"sha256:05\"},\n" +
+			"]\n"
+		pkgs, err := Parse("poetry.lock", []byte(lock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := describePoetry(pkgs)
+		want := "foo 1.0.0 foo-1.0-py3-none-any.whl=sha256:01\n" +
+			"foo 1.0.0a1 foo-1.0.0-alpha.1.tar.gz=sha256:02\n" +
+			"my-pkg 1.0.0a1 my-pkg-1.0.0-alpha.1.tar.gz=sha256:03\n" +
+			"my-pkg 2.0.0 my-pkg-2.0.0-py3.11.egg=sha256:05 my_pkg-2.0-py3-none-any.whl=sha256:04\n"
+		if got != want {
+			t.Fatalf("got:\n%swant:\n%s", got, want)
+		}
+	})
+
+	t.Run("finding6_single_line_triple_quotes_and_unicode_index_names", func(t *testing.T) {
+		// Single-line descriptions containing ''' or """ inside another quote or comment must parse cleanly.
+		benign := "[[package]]\n" +
+			"name = \"six\"\n" +
+			"version = \"1.17.0\"\n" +
+			"description = \"Handles '''triple''' quotes and \\\"\\\"\\\"escaped\\\"\\\"\\\" quotes\" # comment ''' \"\"\"\n" +
+			"files = [" + poetrySdist + "]\n\n" +
+			"[[package]]\n" +
+			"name = \"attrs\"\n" +
+			"version = \"24.2.0\"\n" +
+			"description = 'Handles \"\"\"triple\"\"\" double quotes'\n" +
+			"files = [{file = \"attrs-24.2.0.tar.gz\", hash = \"sha256:cc\"}]\n" +
+			poetryMeta21
+		pkgs, err := Parse("poetry.lock", []byte(benign))
+		if err != nil {
+			t.Fatalf("expected valid single-line descriptions to parse, got %v", err)
+		}
+		if len(pkgs) != 2 {
+			t.Fatalf("expected 2 packages, got %+v", pkgs)
+		}
+		// Actual triple-quoted literal string must still fail closed.
+		realTriple := "[[package]]\nname = \"six\"\nversion = \"1.17.0\"\ndescription = '''\nhello\n'''\nfiles = []\n" + poetryMeta21
+		if _, err := Parse("poetry.lock", []byte(realTriple)); err == nil || !strings.Contains(err.Error(), "triple-quoted") {
+			t.Fatalf("expected triple-quoted failure, got %v", err)
+		}
+
+		// Unicode index names must fold with strings.ToLower (matching Python str.lower).
+		conflictUnicode := poetryEntry("a", "1") + poetryIndex("ÜBER", "https://a.example/simple") +
+			poetryEntry("b", "1") + poetryIndex("über", "https://b.example/simple") + poetryMeta21
+		if _, err := Parse("poetry.lock", []byte(conflictUnicode)); err == nil || !strings.Contains(err.Error(), "another url") {
+			t.Fatalf("expected Unicode case-variant index conflict to fail closed, got %v", err)
+		}
+		baseU, err := Parse("poetry.lock", []byte(poetryEntry("a", "1", poetrySdist)+poetryIndex("ÜBER", "https://a.example/simple")+poetryMeta21))
+		if err != nil {
+			t.Fatal(err)
+		}
+		headU, err := Parse("poetry.lock", []byte(poetryEntry("a", "1", poetrySdist)+poetryIndex("über", "https://a.example/simple/")+poetryMeta21))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := DiffAddedOrUpdated(baseU, headU); len(diff) != 0 {
+			t.Fatalf("Unicode case-only index spelling change must produce 0 diff entries, got %+v", diff)
+		}
+	})
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alboumKW/vetlo/internal/config"
+	"github.com/alboumKW/vetlo/internal/finding"
 	"github.com/alboumKW/vetlo/internal/lockfile"
 )
 
@@ -84,4 +86,138 @@ func TestPoetryLockDiffOutcomes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPoetryLockFinding1AndPyProjectSourceDiff(t *testing.T) {
+	t.Run("finding1_dummy_directory_cannot_hide_metadata_file_in_diff", func(t *testing.T) {
+		dir, git, write := initTestRepo(t)
+		const meta11 = "\n[metadata]\nlock-version = \"1.1\"\npython-versions = \"*\"\ncontent-hash = \"00\"\n\n[metadata.files]\n"
+		baseLock := "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n" + meta11 +
+			"requests = [\n    {file = \"requests-2.32.3-py3-none-any.whl\", hash = \"sha256:aa\"},\n]\n"
+		write("poetry.lock", baseLock)
+		git("add", ".")
+		git("commit", "-m", "base")
+		git("branch", "base")
+
+		headLock := "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n\n" +
+			"[[package]]\nname = \"requests\"\nversion = \"02.32.3\"\n[package.source]\ntype = \"directory\"\nurl = \"../dummy\"\n" +
+			meta11 +
+			"requests = [\n" +
+			"    {file = \"requests-2.32.3-py3-none-any.whl\", hash = \"sha256:aa\"},\n" +
+			"    {file = \"requests-02.32.3-py3-none-any.whl\", hash = \"sha256:ee\"},\n" +
+			"]\n"
+		write("poetry.lock", headLock)
+		git("add", ".")
+		git("commit", "-m", "head")
+
+		rng, err := ParseRange("base...HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Analyze(dir, rng)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Close()
+		if len(res.NewPackages) != 1 || res.NewPackages[0].Name != "requests" || !res.NewPackages[0].MatchedBaseSameVersion {
+			t.Fatalf("expected same-version diff package for requests, got %+v", res.NewPackages)
+		}
+		added, _ := res.NewPackages[0].ArtifactFileChanges()
+		if !slices.Equal(added, []string{"requests-02.32.3-py3-none-any.whl"}) {
+			t.Fatalf("expected poisoned wheel in ArtifactFileChanges, got %v", added)
+		}
+	})
+
+	t.Run("finding2_pyproject_poetry_source_diff", func(t *testing.T) {
+		dir, git, write := initTestRepo(t)
+		basePyProject := "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n" +
+			"[[tool.poetry.source]]\nname = \"corp\"\nurl = \"https://pypi.corp.example/simple\"\npriority = \"supplemental\"\n"
+		write("pyproject.toml", basePyProject)
+		git("add", ".")
+		git("commit", "-m", "base")
+		git("branch", "base")
+
+		for _, tc := range []struct {
+			name           string
+			head           string
+			wantRule       string
+			wantSource     string
+			wantNoAllow    bool
+			wantSuppressed bool
+		}{
+			{
+				name:       "add_evil_source",
+				head:       basePyProject + "\n[[tool.poetry.source]]\nname = \"pypi-public\"\nurl = \"https://evil.example/simple\"\n",
+				wantRule:   "VLT004",
+				wantSource: "https://evil.example",
+			},
+			{
+				name:           "add_approved_mirror_suppressible",
+				head:           basePyProject + "\n[[tool.poetry.source]]\nname = \"corp2\"\nurl = \"https://mirror.corp.example/simple\"\n",
+				wantRule:       "VLT004",
+				wantSource:     "https://mirror.corp.example",
+				wantSuppressed: true,
+			},
+			{
+				name:        "redirect_private_source_to_pypi",
+				head:        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[tool.poetry.source]]\nname = \"corp\"\nurl = \"https://pypi.org/simple\"\n",
+				wantRule:    "VLT004",
+				wantSource:  "https://pypi.org",
+				wantNoAllow: true,
+			},
+			{
+				name:        "remove_private_source",
+				head:        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+				wantRule:    "VLT004",
+				wantSource:  "https://pypi.org",
+				wantNoAllow: true,
+			},
+			{
+				name: "benign_add_default_pypi_source",
+				head: basePyProject + "\n[[tool.poetry.source]]\nname = \"pypi-public\"\nurl = \"https://pypi.org/simple\"\n",
+			},
+			{
+				name: "benign_trailing_slash_on_existing_source",
+				head: strings.Replace(basePyProject, "https://pypi.corp.example/simple", "https://pypi.corp.example/simple/", 1),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				git("checkout", "-q", "-f", "-B", "head", "base")
+				write("pyproject.toml", tc.head)
+				git("add", ".")
+				git("commit", "-m", tc.name)
+
+				rng, err := ParseRange("base...head")
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := Analyze(dir, rng)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Close()
+
+				if tc.wantRule == "" {
+					if len(res.NewFindings) != 0 {
+						t.Fatalf("expected 0 findings, got %+v", res.NewFindings)
+					}
+					return
+				}
+				if len(res.NewFindings) != 1 {
+					t.Fatalf("expected 1 finding, got %+v", res.NewFindings)
+				}
+				f := res.NewFindings[0]
+				if f.RuleID != tc.wantRule || f.Severity != finding.SeverityHigh || f.Source != tc.wantSource || f.NoRegistryAllow != tc.wantNoAllow {
+					t.Fatalf("unexpected finding: %+v", f)
+				}
+				kept, _ := config.Config{AllowRegistries: []string{"*.corp.example", "pypi.org"}}.Filter(res.NewFindings)
+				if tc.wantSuppressed && len(kept) != 0 {
+					t.Fatalf("expected approved mirror finding to be suppressed, got %+v", kept)
+				}
+				if !tc.wantSuppressed && len(kept) != 1 {
+					t.Fatalf("expected finding to survive allow_registries, got %+v", kept)
+				}
+			})
+		}
+	})
 }

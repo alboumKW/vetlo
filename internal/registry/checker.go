@@ -316,13 +316,33 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			}
 		}
 
-		// poetry.lock selects an index by name, so it can switch to another one without a new URL.
-		// allow_registries does not apply, because the URL is not what changed.
+		if hasSwap && sameVer {
+			findings = append(findings, finding.Finding{
+				RuleID:    "VLT004",
+				Severity:  finding.SeverityCritical,
+				Title:     fmt.Sprintf("Package source changed for %s@%s (version unchanged): %s -> %s", safeName, safeVer, oldHost, newHost),
+				Detail:    fmt.Sprintf("source origin changed from %s to %s while version stayed %s", oldOrigin, newOrigin, safeVer),
+				File:      p.File,
+				Ecosystem: string(p.Ecosystem),
+				Package:   safeName,
+				Version:   safeVer,
+				Source:    newOrigin,
+				RawSource: p.SourceURL,
+			})
+			continue
+		}
+
+		// poetry.lock selects an index by name, so switching to another index must always be
+		// flagged (unless sameVer && hasSwap already emitted Critical above). allow_registries
+		// does not apply because the index name itself is resolved through pyproject.toml.
 		if changed, pinned := p.IndexChange(); changed {
 			indexes := safeIndexName(p.PrevIndex) + " -> " + safeIndexName(p.Index)
 			sev := finding.SeverityHigh
 			title := fmt.Sprintf("Package index changed for %s@%s: %s", safeName, safeVer, indexes)
 			detail := fmt.Sprintf("the lockfile now takes this package from another index, although its recorded URL is still at %s", newOrigin)
+			if hasSwap && oldOrigin != newOrigin {
+				detail = fmt.Sprintf("the lockfile now takes this package from another index (%s -> %s)", oldOrigin, newOrigin)
+			}
 			if pinned {
 				sev = finding.SeverityMedium
 				title = fmt.Sprintf("Package index changed for %s@%s (version and hashes unchanged): %s", safeName, safeVer, indexes)
@@ -342,21 +362,6 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			})
 		}
 
-		if hasSwap && sameVer {
-			findings = append(findings, finding.Finding{
-				RuleID:    "VLT004",
-				Severity:  finding.SeverityCritical,
-				Title:     fmt.Sprintf("Package source changed for %s@%s (version unchanged): %s -> %s", safeName, safeVer, oldHost, newHost),
-				Detail:    fmt.Sprintf("source origin changed from %s to %s while version stayed %s", oldOrigin, newOrigin, safeVer),
-				File:      p.File,
-				Ecosystem: string(p.Ecosystem),
-				Package:   safeName,
-				Version:   safeVer,
-				Source:    newOrigin,
-				RawSource: p.SourceURL,
-			})
-			continue
-		}
 		if p.NonStandardSource {
 			title := fmt.Sprintf("Non-standard package source for %s@%s", safeName, safeVer)
 			detail := fmt.Sprintf("resolved from origin %s instead of the default %s registry", newOrigin, p.Ecosystem)
@@ -390,16 +395,17 @@ func (c *Client) CheckPackagesWithStats(ctx context.Context, pkgs []lockfile.Pac
 			newKnown := isConfirmedRegistryURL(p.Ecosystem, p.SourceURL)
 			if oldKnown && newKnown && oldOrigin != newOrigin {
 				findings = append(findings, finding.Finding{
-					RuleID:    "VLT004",
-					Severity:  finding.SeverityHigh,
-					Title:     fmt.Sprintf("Package source changed to default registry for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost),
-					Detail:    fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersion(p.PrevVersion), newOrigin),
-					File:      p.File,
-					Ecosystem: string(p.Ecosystem),
-					Package:   safeName,
-					Version:   safeVer,
-					Source:    newOrigin,
-					RawSource: p.SourceURL,
+					RuleID:          "VLT004",
+					Severity:        finding.SeverityHigh,
+					Title:           fmt.Sprintf("Package source changed to default registry for %s@%s (%s -> %s)", safeName, safeVer, oldHost, newHost),
+					Detail:          fmt.Sprintf("source origin changed from %s (%s) to %s (verify package was not redirected from private registry to public registry)", oldOrigin, redactVersion(p.PrevVersion), newOrigin),
+					File:            p.File,
+					Ecosystem:       string(p.Ecosystem),
+					Package:         safeName,
+					Version:         safeVer,
+					Source:          newOrigin,
+					RawSource:       p.SourceURL,
+					NoRegistryAllow: true,
 				})
 			}
 		}

@@ -58,6 +58,7 @@ func TestPoetryLockDiffOutcomes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer res.Close()
 			var packages, findings []string
 			for _, p := range res.NewPackages {
 				id := p.Name + "@" + p.Version

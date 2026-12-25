@@ -181,6 +181,7 @@ func TestOpenCodePackageEntries(t *testing.T) {
 		{name: "directory mapping", in: `{"exports": {"./": "./lib/", "./tui": null, "./rpc": null}}`, want: "p/lib/server p/lib/tui p/lib/rpc p/lib/gui-experimental"},
 		{name: "pattern with a suffix", in: `{"exports": {"./s*r": "./lib/*.js", "./*.css": "./css/*"}}`, want: "p/lib/erve.js"},
 		{name: "backslash on Windows", in: `{"main": "src\\x.ts"}`, windows: true, want: "p/src/x.ts"},
+		{name: "backslash in other fields on Windows", in: `{"module": ".\\lib\\a.ts", "exports": {"./server": ".\\lib\\b.ts"}}`, windows: true, want: "p/lib/a.ts p/lib/b.ts"},
 		{name: "path back into the repository", in: `{"module": "../x.ts"}`, want: "x.ts"},
 		{name: "path out of the repository", in: `{"exports": {"./server": "../../x.ts", ".": "./a.js"}}`, want: "p/a.js", wantErr: outside},
 		{name: "absolute path", in: `{"module": "/x.ts"}`, wantErr: outside},

@@ -343,7 +343,7 @@ func checkOpenCodePlaceholders(text string, root any) error {
 	if !placeholdersKeepStructure(text, openCodeEnvPlaceholder, false) ||
 		!placeholdersKeepStructure(withoutEnv, openCodeFilePlaceholder, true) ||
 		hasPlaceholderKey(root) {
-		return errors.New("an {env:} or {file:} placeholder can change the structure of the file")
+		return errors.New("an {env:} or {file:} placeholder can change the structure of the file, or its name contains a quote, backslash, or control character")
 	}
 	return nil
 }

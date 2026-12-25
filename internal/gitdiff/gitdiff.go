@@ -5531,7 +5531,7 @@ func resolveNodeModuleAtSnapshot(
 	fileExts := nodeStockFileExts
 	indexExts := nodeStockIndexExts
 	switch runtime {
-	case "bun", "opencode":
+	case "bun":
 		fileExts = bunEntryFileExts
 		indexExts = bunEntryIndexExts
 	case "tsx":

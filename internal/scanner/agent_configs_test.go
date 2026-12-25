@@ -212,7 +212,7 @@ func TestScanCodexConfig(t *testing.T) {
 func TestScanOpenCodeConfig(t *testing.T) {
 	const (
 		parse     = "VLT014 Malformed opencode.json could not be parsed | parse error: "
-		structure = parse + "an {env:} or {file:} placeholder can change the structure of the file"
+		structure = parse + "an {env:} or {file:} placeholder can change the structure of the file, or its name contains a quote, backslash, or control character"
 		value     = "VLT014 Unexpected value in opencode.json could not be analyzed | "
 	)
 	runAgentConfigCases(t, "opencode.json", []agentConfigCase{
@@ -263,6 +263,10 @@ func TestScanOpenCodeConfig(t *testing.T) {
 				`HIGH formatter.prettier.environment.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | formatter.prettier.environment sets sensitive environment variable NODE_OPTIONS (value omitted)`,
 				`HIGH formatter.x | OpenCode formatter "x" runs local command | command: "./fmt $FILE"`,
 			},
+		},
+		{
+			name: "language server environment", in: `{"lsp": {"gopls": {"env": {"PATH": "./x", "A": "b"}}}}`,
+			want: []string{`HIGH lsp.gopls.env.PATH | Repository agent settings override sensitive env var PATH | lsp.gopls.env sets sensitive environment variable PATH (value omitted)`},
 		},
 		{
 			name: "shell, identity and provider",
@@ -337,6 +341,14 @@ func TestScanZedConfig(t *testing.T) {
 				`HIGH lsp.ra.binary | Zed language server "ra" runs local command | command: "./ra -v"`,
 				`HIGH lsp.ts.binary.env.NODE_OPTIONS | Repository agent settings override sensitive env var NODE_OPTIONS | lsp.ts.binary.env sets sensitive environment variable NODE_OPTIONS (value omitted)`,
 				`HIGH dap.d.binary | Zed debug adapter "d" runs local command | command: "./dbg"`,
+			},
+		},
+		{
+			name: "environment without a program",
+			in:   `{"dap": {"d": {"env": {"PATH": "./bin", "A": "b"}}}, "terminal": {"env": {"PATH": "./bin:$PATH"}}}`,
+			want: []string{
+				`HIGH dap.d.binary.env.PATH | Repository agent settings override sensitive env var PATH | dap.d.binary.env sets sensitive environment variable PATH (value omitted)`,
+				`HIGH terminal.env.PATH | Repository agent settings override sensitive env var PATH | terminal.env sets sensitive environment variable PATH (value omitted)`,
 			},
 		},
 		{
@@ -432,6 +444,7 @@ func TestAgentConfigApprovals(t *testing.T) {
 		{"opencode formatter with environment", "opencode.json", `{"formatter": {"x": {"command": ["gofmt"], "environment": {"A": "b"}}}}`, "formatter.x", `stdio-args:["gofmt"]`, false},
 		{"opencode plugin", "opencode.json", `{"plugin": ["x@1.0.0"]}`, "plugin[x@1.0.0]", "x@1.0.0", false},
 		{"zed server", ".zed/settings.json", `{"context_servers": {"x": {"source": "custom", "command": "node", "args": ["a"]}}}`, "context_servers.x", `stdio-args:["node","a"]`, true},
+		{"zed server without arguments", ".zed/settings.json", `{"context_servers": {"x": {"command": "srv"}}}`, "context_servers.x", "stdio:srv", true},
 		{"zed legacy server with environment", ".zed/settings.json", `{"context_servers": {"x": {"command": {"path": "node", "args": ["a"], "env": {}}}}}`, "context_servers.x", `stdio-args:["node","a"]`, false},
 		{"zed binary", ".zed/settings.json", `{"lsp": {"x": {"binary": {"path": "ra"}}}}`, "lsp.x.binary", `stdio-args:["ra"]`, true},
 		{"zed arguments", ".zed/settings.json", `{"lsp": {"x": {"binary": {"arguments": ["--background-index"]}}}}`, "lsp.x.binary", `args:["--background-index"]`, true},
@@ -618,7 +631,7 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 		},
 		{
 			name: "opencode placeholder in a key", path: "opencode.json", in: `{"m{env:X}cp": {}}`,
-			wantErr: "parse opencode.json: an {env:} or {file:} placeholder can change the structure of the file",
+			wantErr: "parse opencode.json: an {env:} or {file:} placeholder can change the structure of the file, or its name contains a quote, backslash, or control character",
 		},
 		{
 			name: "zed settings", path: "pkg/.zed/settings.json",

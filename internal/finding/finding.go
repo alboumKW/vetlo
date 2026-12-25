@@ -120,19 +120,6 @@ func Sort(findings []Finding) {
 	})
 }
 
-func ExceedsThreshold(findings []Finding, threshold Severity) bool {
-	if threshold == "" {
-		return false
-	}
-	minRank := threshold.Rank()
-	for _, f := range findings {
-		if f.Severity.Rank() >= minRank {
-			return true
-		}
-	}
-	return false
-}
-
 func CountBySeverity(findings []Finding) map[Severity]int {
 	counts := map[Severity]int{
 		SeverityCritical: 0,

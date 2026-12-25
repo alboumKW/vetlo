@@ -38,6 +38,8 @@ var (
 	// Shapes that Yarn Classic writes for a local package name and a uid.
 	yarnClassicNameRE = regexp.MustCompile(`^(?:@[^/\\]+/)?[^./\\][^/\\]*$`)
 	yarnClassicUIDRE  = regexp.MustCompile(`^[0-9A-Za-z.+-]*$`)
+	// A Berry bin is a relative path inside its package, and Yarn writes it with '/'.
+	yarnBadBinPathRE = regexp.MustCompile(`^(?:/|[A-Za-z]:)|\\|(?:^|/)\.\.(?:/|$)`)
 	// Paths Yarn Classic resolves on disk and writes without a `resolved` field.
 	yarnLocalRangeRE = regexp.MustCompile(`^(?:link:|file:|\.{1,2}/|/|[A-Za-z]:[\\/])`)
 )
@@ -72,6 +74,7 @@ type yarnEntry struct {
 	keys   []string // Classic patterns or Berry descriptors
 	fields map[string]string
 	deps   []string // Classic only: the pattern of each dependency
+	badBin bool     // Berry only: a malformed name or path in the bin section
 }
 
 func (e *yarnEntry) isMetadata() bool {
@@ -216,6 +219,9 @@ func readYarnEntries(lines []string, syntax *yarnSyntax) ([]yarnEntry, error) {
 		case indent == 4 && syntax.maps[section] && isScalar:
 			if !syntax.berry && (section == "dependencies" || section == "optionalDependencies") {
 				cur.deps = append(cur.deps, key+"@"+value)
+			}
+			if section == "bin" && (strings.Contains(key, `\`) || yarnBadBinPathRE.MatchString(value)) {
+				cur.badBin = true
 			}
 		case indent == 6 && nested && isScalar:
 		default:
@@ -684,6 +690,10 @@ func yarnBerryEntryPackage(e yarnEntry) (pkg Package, isPatch, ok bool, err erro
 	protocol := yarnProtocol(ref)
 	if !valid {
 		return pkg, false, false, fmt.Errorf("missing or malformed resolution")
+	}
+	// The bin of a workspace may be a file elsewhere in the repository.
+	if e.badBin && protocol != "workspace" {
+		return pkg, false, false, fmt.Errorf("malformed bin path")
 	}
 	isPatch = protocol == "patch"
 	if name, ref, err = unwrapYarnPatch(name, ref); err != nil {

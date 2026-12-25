@@ -208,6 +208,8 @@ func TestParseYarnFailClosed(t *testing.T) {
 		}
 		return strings.Replace(doc, old, repl, 1)
 	}
+	withBin := func(doc, bin string) string { return sub(doc, "  languageName", "  bin:\n    "+bin+"\n  languageName") }
+	patch := yarnBerryLock("10c0", yarnBerryEntry("x@patch:x@npm%3A1.0.0#./x.patch", "x@patch:x@npm%3A1.0.0#./x.patch::version=1.0.0&hash=b5f058", "1.0.0", ""))
 	for name, raw := range map[string]string{
 		"classic conflict":                    sub(c, "lodash@^4.0.0:", "<<<<<<< HEAD\nlodash@^4.0.0:") + "=======\n>>>>>>> other\n",
 		"berry conflict":                      sub(b, "\"lodash@", "<<<<<<< HEAD\n\"lodash@"),
@@ -277,6 +279,14 @@ func TestParseYarnFailClosed(t *testing.T) {
 		"registry range to a patch":           b + "\n" + yarnBerryEntry("x@npm:^1.0.0", "x@patch:x@npm%3A1.0.0#./x.patch::version=1.0.0&hash=b5f058", "1.0.0", ""),
 		"registry range to another workspace": b + "\n" + yarnBerryEntry("x@npm:^1.0.0", "y@workspace:packages/y", "0.0.0-use.local", ""),
 		"workspace hidden in a scope":         b + "\n" + yarnBerryEntry("@a@workspace:x/c@npm:1.0.0", "@a@workspace:x/c@npm:1.0.0", "1.0.0", ""),
+		"malformed bin path":                  withBin(b, "x: ../x.js"),
+		"malformed nested bin path":           withBin(b, "x: ./bin/../../x.js\n    y: y.js"),
+		"malformed second bin path":           withBin(b, "x: x.js\n    y: bin/.."),
+		"malformed bin path of a patch":       withBin(patch, "x: ../x.js"),
+		"absolute bin path":                   withBin(b, "x: /x.js"),
+		"bin path with a drive":               withBin(b, "x: \"C:/x.js\""),
+		"bin path with a backslash":           withBin(b, "x: \"bin\\\\x.js\""),
+		"bin name with a backslash":           withBin(b, "\"a\\\\x\": x.js"),
 		"patch without a source":              b + "\n" + yarnBerryEntry("x@patch:x@npm%3A1.0.0", "x@patch:x@npm%3A1.0.0", "1.0.0", ""),
 		"patch with a bad escape":             b + "\n" + yarnBerryEntry("x@patch:x@npm%3#./x.patch", "x@patch:x@npm%3#./x.patch", "1.0.0", ""),
 	} {
@@ -308,6 +318,8 @@ func TestParseYarnFailClosed(t *testing.T) {
 		"newer berry version":        sub(b, "version: 8", "version: 11"),
 		"plain long key (storybook)": sub(b, "lodash@npm:^4.0.0", longKey),
 		"explicit long key":          sub(b, "\"lodash@npm:^4.0.0\":", "? \""+longKey+"\"\n:"),
+		"berry bin paths":            withBin(b, "x: ./bin/x.js\n    x-y: dist/..x/y..js\n    z: \"./lib/a:b.js\""),
+		"berry bin of a workspace":   b + "\n" + withBin(yarnBerryEntry("app@workspace:packages/app", "app@workspace:packages/app", "0.0.0-use.local", ""), "app: ../../scripts/app.js"),
 		"all berry sections":         sub(b, "  languageName", "  dependencies:\n    \"@babel/types\": \"npm:^7.0.0\"\n    ms: ^2.1.3\n  peerDependencies:\n    react: \"*\"\n  dependenciesMeta:\n    ms:\n      optional: true\n  peerDependenciesMeta:\n    react:\n      optional: true\n  bin:\n    x: bin/x.js\n  conditions: os=darwin & cpu=arm64\n  languageName"),
 	} {
 		pkgs, err := Parse("yarn.lock", []byte(raw))

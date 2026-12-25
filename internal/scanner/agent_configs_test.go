@@ -41,7 +41,8 @@ func TestAgentConfigPathsRegistered(t *testing.T) {
 
 func TestAgentConfigDirSymlinksFailClosed(t *testing.T) {
 	for _, dir := range []string{".codex", ".opencode", ".zed"} {
-		if !IsSecurityRelevantSymlink(dir) || !IsSecurityRelevantSymlink("apps/x/"+dir) || !IsHookConfigDir(dir) {
+		if !IsSecurityRelevantSymlink(dir) || !IsSecurityRelevantSymlink("apps/x/"+dir) ||
+			!IsHookConfigDir(dir) || !slices.Contains(HookConfigDirNames(), dir) {
 			t.Errorf("%s is not registered as a security-relevant directory", dir)
 		}
 		root := t.TempDir()
@@ -493,6 +494,17 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 			},
 		},
 		{
+			name: "codex Windows working directory", path: ".codex/config.toml",
+			in:   "[mcp_servers.a]\ncommand = \"node\"\nargs = [\"x.js\"]\ncwd = 'srv\\sub'\n",
+			want: []string{"mcp_servers.a -> srv/sub/x.js (module)", "mcp_servers.a -> x.js (module)"},
+		},
+		{
+			name: "codex working directory outside the repository", path: ".codex/config.toml",
+			in:      "[mcp_servers.a]\ncommand = \"node\"\nargs = [\"x.js\"]\ncwd = 'C:\\srv'\n",
+			want:    []string{"mcp_servers.a -> x.js (module)"},
+			wantErr: "hook working directory \"C:\\\\srv\" could not be resolved within repository",
+		},
+		{
 			name: "codex computed path", path: ".codex/config.toml",
 			in:      "hooks.Stop = [{ hooks = [{ type = \"command\", command = \"bash \\\"$(dirname x)/stop.sh\\\"\" }] }]",
 			wantErr: ".codex/config.toml: hooks.Stop runs a file whose path is computed when it starts",
@@ -553,7 +565,8 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 		},
 		{
 			name: "zed arguments", path: "pkg/.zed/settings.json",
-			in: `{"lsp": {"a": {"binary": {"arguments": ["--require", "./hook", "tools/a.js"]}}, "b": {"binary": {"arguments": ["--import=./b.mjs", "--stdio"]}}},
+			in: `{"lsp": {"a": {"binary": {"arguments": ["--require", "./hook", "tools/a.js"]}}, "b": {"binary": {"arguments": ["--import=./b.mjs", "--stdio"]}},
+					"c": {"binary": {"arguments": ["-r./c.rb", "-remote=./c.sock"]}}},
 				"dap": {"GDB": {"args": ["-i=dap", "-x", "tools/x.gdb", "--command=y.gdb"]}}}`,
 			want: []string{
 				"dap.GDB.binary -> pkg/dap",
@@ -566,12 +579,29 @@ func TestExtractAgentConfigHookRefs(t *testing.T) {
 				"lsp.a.binary -> pkg/tools/a.js (module)",
 				"lsp.b.binary -> pkg/b.mjs",
 				"lsp.b.binary -> pkg/b.mjs (module)",
+				"lsp.c.binary -> pkg/c.rb (module)",
+				"lsp.c.binary -> pkg/c.sock",
 			},
 		},
 		{
 			name: "zed flags cause no coverage error", path: ".zed/settings.json",
 			in:   `{"lsp": {"clangd": {"binary": {"arguments": ["--background-index", "-j=4", "--header-insertion=never", "--query-driver=/usr/bin/*"]}}, "ra": {"binary": {"arguments": ["-v"]}}, "x": {"binary": {"arguments": ["--stdio"]}}}}`,
 			want: []string{"lsp.clangd.binary -> 4", "lsp.clangd.binary -> never"},
+		},
+		{
+			name: "zed flags that start with r", path: ".zed/settings.json",
+			in: `{"lsp": {"gopls": {"binary": {"arguments": ["-remote=auto", "-rpc.trace"]}}, "x": {"binary": {"arguments": ["-R=a", "-R", "b"]}}},
+				"dap": {"GDB": {"args": ["-i=dap", "-readnow"]}}}`,
+			want: []string{
+				"dap.GDB.binary -> dap", "lsp.gopls.binary -> auto",
+				"lsp.x.binary -> a", "lsp.x.binary -> b", "lsp.x.binary -> b (module)",
+			},
+		},
+		{
+			name: "zed preload of a package", path: ".zed/settings.json",
+			in:      `{"lsp": {"x": {"binary": {"arguments": ["-r", "hook", "--stdio"]}}}}`,
+			want:    []string{"lsp.x.binary -> hook"},
+			wantErr: "Node preload uses non-relative package, workspace, or inline module specifier (fail-closed)",
 		},
 		{
 			name: "opencode plugin at the repository root", path: ".opencode/opencode.json", in: `{"plugin": [".."]}`,

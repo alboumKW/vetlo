@@ -2656,7 +2656,8 @@ func TestAnalyzeAgentConfigScriptTracking(t *testing.T) {
 	}`)
 	writeFile(".codex/config.toml", "[mcp_servers.x]\ncommand = \"node\"\nargs = [\"tools/cx-mcp.js\"]\nenabled = false\n"+
 		"[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = 'python3 \"$(git rev-parse --show-toplevel)/tools/cx-hook.py\"'\n")
-	writeFile(".zed/settings.json", `{"formatter": {"external": {"command": "./tools/zed-fmt.sh"}}}`)
+	writeFile(".zed/settings.json", `{"formatter": {"external": {"command": "./tools/zed-fmt.sh"}},
+		"lsp": {"gopls": {"binary": {"arguments": ["-remote=auto"]}}}}`)
 	writeFile(".zed/tasks.json", `[{"label": "setup", "command": "$ZED_WORKTREE_ROOT/tools/zed-setup.sh", "hooks": ["create_worktree"]},
 		{"label": "manual", "command": "./tools/zed-manual.sh"}]`)
 	scripts := []string{

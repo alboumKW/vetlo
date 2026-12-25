@@ -962,7 +962,7 @@ func (c *agentConfig) zedProgram(hook, name string, table map[string]any, comman
 				detail:   fmt.Sprintf("arguments: %q", truncateText(redactArgvForDisplay(list), 140)),
 				raw:      table,
 				// Zed picks the program, so follow both what Node would run and plain paths.
-				argv:  append([]string{"node"}, list...),
+				argv:  append([]string{"node"}, slices.DeleteFunc(slices.Clone(list), isForeignRFlag)...),
 				paths: list,
 			}
 			if hasOnlyKeys(table, inert...) {
@@ -973,6 +973,14 @@ func (c *agentConfig) zedProgram(hook, name string, table map[string]any, comman
 		}
 	}
 	c.addRiskyEnv(hook+".env", env)
+}
+
+// isForeignRFlag matches flags such as "-remote=auto". Node accepts "-r" only as an argument of
+// its own, so these belong to another program and name no module. "-r./file" is kept because
+// other programs, such as Ruby, load that file.
+func isForeignRFlag(arg string) bool {
+	return arg != "-r" && strings.HasPrefix(strings.ToLower(arg), "-r") &&
+		!isRelativeNodeModuleSpecifier(arg[2:], true)
 }
 
 func (c *agentConfig) zedLanguage(prefix string, settings map[string]any) {

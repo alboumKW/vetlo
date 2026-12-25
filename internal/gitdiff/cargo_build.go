@@ -12,6 +12,7 @@ import (
 
 	"github.com/alboumKW/vetlo/internal/finding"
 	"github.com/alboumKW/vetlo/internal/lockfile"
+	"github.com/alboumKW/vetlo/internal/safefs"
 	"github.com/alboumKW/vetlo/internal/scanner"
 )
 
@@ -66,6 +67,10 @@ func (d *cargoBuildDiff) run(manifests []manifestQueueItem) []finding.Finding {
 	sort.Strings(links)
 	if len(links)+len(manifests) == 0 {
 		return nil
+	}
+	if d.head == "" {
+		d.rx.links = safefs.NewLinkFinder(d.rx.repoDir)
+		defer d.rx.links.Close()
 	}
 	d.covered = map[string]bool{}
 	for _, f := range d.reported {

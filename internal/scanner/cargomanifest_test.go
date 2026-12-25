@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -103,6 +104,33 @@ func TestScanRepoCargoBuildScripts(t *testing.T) {
 				t.Fatalf("got %q, want %q\n%+v", got, tc.want, res.Findings)
 			}
 		})
+	}
+}
+
+// Resolving a path must not open every directory from the root again for each of its prefixes.
+func TestScanRepoCargoBuildDeepScriptPaths(t *testing.T) {
+	dir := t.TempDir()
+	deep := strings.Repeat("a/", 50)
+	var paths []string
+	for i := range 64 {
+		paths = append(paths, fmt.Sprintf("%q", fmt.Sprintf("../%s%d.rs", deep, i)))
+	}
+	for _, sub := range []string{"p", deep} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(sub)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "p", "Cargo.toml"), []byte(cargoPackage("build = ["+strings.Join(paths, ", ")+"]")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(1, func() {
+		if res, err := ScanRepoWithOptions(dir, ScanOptions{}); err != nil || len(res.Findings) != 0 {
+			t.Errorf("unexpected result: %+v, %v", res.Findings, err)
+		}
+	})
+	t.Logf("%.0f allocations", allocs)
+	if allocs > 500_000 {
+		t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
 	}
 }
 

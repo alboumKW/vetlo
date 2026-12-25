@@ -43,6 +43,7 @@ type repoExec struct {
 	ctx     context.Context
 	repoDir *safefs.Dir
 	blobs   *diffBlobBatch
+	links   *safefs.LinkFinder // optional, for a caller that resolves many working-tree paths
 }
 
 func newRepoExec(ctx context.Context, repoDir *safefs.Dir) repoExec {
@@ -50,6 +51,13 @@ func newRepoExec(ctx context.Context, repoDir *safefs.Dir) repoExec {
 		ctx = context.Background()
 	}
 	return repoExec{ctx: ctx, repoDir: repoDir}
+}
+
+func (rx repoExec) isSymlink(rel string) bool {
+	if rx.links != nil {
+		return rx.links.IsSymlink(rel)
+	}
+	return rx.repoDir.IsSymlink(rel)
 }
 
 func (rx repoExec) runGit(args ...string) ([]byte, error) {
@@ -2581,7 +2589,7 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 					linkPath = prefix
 				}
 			} else if workTreeRoot != nil {
-				if workTreeRoot.IsSymlink(prefix) {
+				if rx.isSymlink(prefix) {
 					linkPath = prefix
 				}
 			}

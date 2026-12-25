@@ -1,6 +1,7 @@
 package gitdiff
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,5 +137,39 @@ func TestDiffCargoBuildScripts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Resolving a path must not open every directory from the root again for each of its prefixes.
+func TestDiffCargoBuildDeepScriptPaths(t *testing.T) {
+	dir, git, write := initTestRepo(t)
+	deep := "../" + strings.Repeat("a/", 50)
+	var paths []string
+	for i := range 64 {
+		paths = append(paths, fmt.Sprintf("%q", fmt.Sprintf("%s%d.rs", deep, i)))
+	}
+	write("p/Cargo.toml", "[package]\nname = \"p\"\nbuild = ["+strings.Join(paths, ", ")+"]\n")
+	write("p/"+deep+"x", "1")
+	git("add", "-A")
+	git("commit", "-q", "-m", "base")
+	write("p/"+deep+"x", "2")
+	rng, err := ParseRange("HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(1, func() {
+		res, err := Analyze(dir, rng)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		res.Close()
+		if len(res.NewFindings) != 0 {
+			t.Errorf("unexpected findings: %+v", res.NewFindings)
+		}
+	})
+	t.Logf("%.0f allocations", allocs)
+	if allocs > 500_000 {
+		t.Errorf("%.0f allocations for %d script paths", allocs, len(paths))
 	}
 }

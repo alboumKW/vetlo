@@ -612,6 +612,8 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 		}
 	}
 
+	links := safefs.NewLinkFinder(safeDir)
+	defer links.Close()
 	var out []finding.Finding
 	fail := func(t cargoBuildTarget, file, title string, err error) {
 		if failed[file] {
@@ -631,7 +633,7 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 		if i > 0 && t.path == targets[i-1].path {
 			continue
 		}
-		files, err := resolveCargoScriptPath(safeDir, t.path, filesByLower, symlinksByLower)
+		files, err := resolveCargoScriptPath(safeDir, links, t.path, filesByLower, symlinksByLower)
 		if err != nil {
 			fail(t, t.path, "Cargo build script is behind a symlink that cannot be followed safely", err)
 		}
@@ -667,12 +669,12 @@ func scanCargoBuildTargets(safeDir *safefs.Dir, targets []cargoBuildTarget, walk
 // resolveCargoScriptPath returns the regular files a script path can mean: with exact names,
 // as on Linux, and with letter case ignored, as on Windows and macOS. Both are needed, because
 // a harmless case variant could otherwise hide the file that Cargo runs.
-func resolveCargoScriptPath(safeDir *safefs.Dir, p string, filesByLower, symlinksByLower map[string][]string) ([]string, error) {
+func resolveCargoScriptPath(safeDir *safefs.Dir, finder *safefs.LinkFinder, p string, filesByLower, symlinksByLower map[string][]string) ([]string, error) {
 	if os.PathSeparator == '\\' {
 		p = strings.ReplaceAll(p, `\`, "/")
 	}
-	exact, err := followCargoScriptLinks(safeDir, p, nil)
-	folded, foldErr := followCargoScriptLinks(safeDir, p, symlinksByLower)
+	exact, err := followCargoScriptLinks(safeDir, finder, p, nil)
+	folded, foldErr := followCargoScriptLinks(safeDir, finder, p, symlinksByLower)
 	if err == nil {
 		err = foldErr
 	}
@@ -696,7 +698,7 @@ func resolveCargoScriptPath(safeDir *safefs.Dir, p string, filesByLower, symlink
 
 // followCargoScriptLinks replaces the symlinks in a path with their targets. It reads only the
 // links themselves, so the file opened afterwards is a regular file inside the repository.
-func followCargoScriptLinks(safeDir *safefs.Dir, p string, symlinksByLower map[string][]string) (string, error) {
+func followCargoScriptLinks(safeDir *safefs.Dir, finder *safefs.LinkFinder, p string, symlinksByLower map[string][]string) (string, error) {
 	const maxHops = 8
 	rest := strings.Split(p, "/")
 	var done []string
@@ -719,7 +721,7 @@ func followCargoScriptLinks(safeDir *safefs.Dir, p string, symlinksByLower map[s
 			return "", errors.New("symlinks differ only in letter case")
 		} else if len(links) == 1 {
 			link = links[0]
-		} else if !safeDir.IsSymlink(filepath.FromSlash(link)) {
+		} else if !finder.IsSymlink(filepath.FromSlash(link)) {
 			continue
 		}
 		if hops++; hops > maxHops {
